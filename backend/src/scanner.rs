@@ -1,0 +1,988 @@
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use image::imageops::FilterType;
+use image::{GenericImageView, ImageFormat};
+use rayon::prelude::*;
+use regex::Regex;
+use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Instant;
+use walkdir::WalkDir;
+
+use crate::config::{
+    discover_default_scan_roots, final_prompts_md, is_image_ext, roster_md, thumb_dir,
+    ARCHIVE_DIR_NAME, COLLECTION_DIR_NAME,
+};
+use crate::db::{init_db, open_conn, rebuild_fts, utc_now_iso};
+use crate::models::ScanStats;
+
+fn hex_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"#[0-9A-Fa-f]{6}\b").unwrap())
+}
+
+fn version_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(?:^|[-_])v(\d+)(?:$|[-_.])").unwrap())
+}
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+fn aspect_ratio_label(w: u32, h: u32) -> String {
+    if w == 0 || h == 0 {
+        return "unknown".to_string();
+    }
+    let r = w as f64 / h as f64;
+    if (r - 16.0 / 9.0).abs() < 0.08 {
+        return "16:9".to_string();
+    }
+    if (r - 9.0 / 16.0).abs() < 0.08 {
+        return "9:16".to_string();
+    }
+    if (r - 21.0 / 9.0).abs() < 0.12 {
+        return "21:9".to_string();
+    }
+    if (r - 4.0 / 3.0).abs() < 0.08 {
+        return "4:3".to_string();
+    }
+    if (r - 3.0 / 4.0).abs() < 0.08 {
+        return "3:4".to_string();
+    }
+    if (r - 1.0).abs() < 0.06 {
+        return "1:1".to_string();
+    }
+    let g = gcd(w, h);
+    format!("{}:{}", w / g, h / g)
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn extract_dominant_colors(img: &image::DynamicImage) -> Vec<String> {
+    let small = img.resize_exact(48, 48, FilterType::Triangle).to_rgb8();
+    let mut buckets: HashMap<(u8, u8, u8), (u64, u64, u64, u64)> = HashMap::new();
+    for px in small.pixels() {
+        let r = px[0];
+        let g = px[1];
+        let b = px[2];
+        let key = (r >> 4, g >> 4, b >> 4);
+        let entry = buckets.entry(key).or_insert((0, 0, 0, 0));
+        entry.0 += 1;
+        entry.1 += r as u64;
+        entry.2 += g as u64;
+        entry.3 += b as u64;
+    }
+    let mut ranked: Vec<_> = buckets.into_values().collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut colors: Vec<String> = Vec::new();
+    let mut chosen_rgb: Vec<(i32, i32, i32)> = Vec::new();
+    for (cnt, sr, sg, sb) in ranked {
+        if cnt == 0 {
+            continue;
+        }
+        let r = (sr / cnt) as i32;
+        let g = (sg / cnt) as i32;
+        let b = (sb / cnt) as i32;
+        // Keep colors visually distinct when possible
+        let too_close = chosen_rgb.iter().any(|(cr, cg, cb)| {
+            (r - cr).abs() + (g - cg).abs() + (b - cb).abs() < 60
+        });
+        if too_close && colors.len() >= 2 {
+            continue;
+        }
+        chosen_rgb.push((r, g, b));
+        colors.push(format!("#{:02X}{:02X}{:02X}", r, g, b));
+        if colors.len() >= 5 {
+            break;
+        }
+    }
+    colors
+}
+
+fn ensure_thumb_and_meta(path: &Path, digest: &str, need_image_meta: bool) -> Result<(u32, u32, Vec<String>, String)> {
+    let thumb_name = format!("{}.webp", &digest[..16]);
+    let thumb_path = thumb_dir().join(&thumb_name);
+    if !need_image_meta && thumb_path.exists() {
+        return Ok((0, 0, vec![], thumb_name));
+    }
+    let img = image::open(path)?;
+    let (w, h) = img.dimensions();
+    let colors = extract_dominant_colors(&img);
+    if !thumb_path.exists() {
+        let thumb = img.thumbnail(520, 520);
+        let tmp_path = thumb_dir().join(format!(".tmp-{}.webp", &digest[..16]));
+        thumb.save_with_format(&tmp_path, ImageFormat::WebP)?;
+        let _ = fs::rename(&tmp_path, &thumb_path);
+    }
+    Ok((w, h, colors, thumb_name))
+}
+
+#[derive(Debug, Clone)]
+struct SidecarData {
+    prompt: String,
+    negative_prompt: String,
+    model: String,
+    seed: String,
+    parent_path: String,
+    ref_paths: Vec<String>,
+    note: String,
+    source_doc: String,
+    raw_json: String,
+}
+
+fn read_sidecar(path: &Path) -> Option<SidecarData> {
+    let json_path = path.with_extension("asset.json");
+    if json_path.exists() {
+        if let Ok(raw) = fs::read_to_string(&json_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let ref_paths = v
+                    .get("ref_paths")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|s| s.as_str().map(|st| st.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Some(SidecarData {
+                    prompt: v.get("prompt").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
+                    negative_prompt: v.get("negative_prompt").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
+                    model: v.get("model").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    seed: v.get("seed").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    parent_path: v.get("parent_path").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    ref_paths,
+                    note: v.get("note").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    source_doc: json_path.to_string_lossy().to_string(),
+                    raw_json: raw,
+                });
+            }
+        }
+    }
+
+    let txt_candidates = [
+        path.with_extension("txt"),
+        path.parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("{}-meta.txt", path.file_stem()?.to_string_lossy())),
+    ];
+    for cand in txt_candidates {
+        if cand.exists() {
+            if let Ok(txt) = fs::read_to_string(&cand) {
+                let trimmed = txt.trim().to_string();
+                if !trimmed.is_empty() {
+                    return Some(SidecarData {
+                        prompt: trimmed,
+                        negative_prompt: String::new(),
+                        model: String::new(),
+                        seed: String::new(),
+                        parent_path: String::new(),
+                        ref_paths: vec![],
+                        note: String::new(),
+                        source_doc: cand.to_string_lossy().to_string(),
+                        raw_json: "{}".to_string(),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn infer_engine(path: &Path) -> String {
+    let s = path.to_string_lossy().to_ascii_lowercase();
+    if s.contains("krea2") || s.contains("prose210") {
+        "krea2".to_string()
+    } else if s.contains("mflux") || s.contains("flux") {
+        "mflux".to_string()
+    } else if s.contains("sdxl") || s.contains("animagine") || s.contains("hassaku") {
+        "sdxl".to_string()
+    } else if s.contains("codex") || s.contains("seaside") || s.contains("freeform") || s.contains("精选定稿") {
+        "codex".to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+fn infer_asset_type(path: &Path) -> String {
+    let full = path.to_string_lossy();
+    let lower = full.to_ascii_lowercase();
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    static NUM_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let num_re = NUM_PREFIX_RE.get_or_init(|| Regex::new(r"^\d{2}-[a-z]+").unwrap());
+
+    if full.contains("02-角色设定表")
+        || fname.contains("sheet")
+        || full.contains("设定表")
+        || full.contains("角色定妆")
+        || lower.contains("anime-protagonists-collection")
+    {
+        return "sheet".to_string();
+    }
+    if full.contains("01-精选定稿") && num_re.is_match(&fname) {
+        return "sheet".to_string();
+    }
+    if full.contains("04-早期概念")
+        || lower.contains("charisma")
+        || lower.contains("5themes")
+        || lower.contains("bottle")
+    {
+        return "concept".to_string();
+    }
+    if lower.contains("painterly")
+        || lower.contains("anti-ai")
+        || lower.contains("pilot")
+        || lower.contains("styleab")
+        || full.contains("选型调研")
+    {
+        return "pilot".to_string();
+    }
+    "wallpaper".to_string()
+}
+
+fn infer_style_line(path: &Path) -> String {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("painterly") || lower.contains("luminous-oil") || lower.contains("gouache") {
+        "painterly-oil".to_string()
+    } else if lower.contains("anti-ai") || lower.contains("editorial") {
+        "editorial-film".to_string()
+    } else if lower.contains("charisma") || lower.contains("5themes") {
+        "epic-oc".to_string()
+    } else if lower.contains("krea2") || lower.contains("prose210") {
+        "krea2-illust".to_string()
+    } else {
+        "cel-anime".to_string()
+    }
+}
+
+fn infer_version_and_stack(path: &Path, asset_type: &str, matched_slugs: &[String]) -> (String, i64) {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    static ARCHIVE_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let ap_re = ARCHIVE_PREFIX_RE.get_or_init(|| {
+        Regex::new(r"^(?:b\d+(?:-v\d+)?-|0\d-(?:scene|painterly|anti-ai|freeform|seaside|5themes|charisma\d|pureanime|softmanga)-)").unwrap()
+    });
+    let clean = ap_re.replace(&stem, "").to_string();
+    let clean = clean.strip_prefix("wall-").unwrap_or(&clean).to_string();
+
+    let vm = version_re().captures(&clean);
+    let mut vnum: i64 = vm
+        .as_ref()
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(1);
+
+    if asset_type == "sheet" && !matched_slugs.is_empty() {
+        let slug = &matched_slugs[0];
+        if vm.is_none() && (clean.contains("moe") || (clean.contains("codex") && stem.contains("v2"))) {
+            vnum = 2;
+        }
+        return (format!("sheet:{}", slug), vnum);
+    }
+
+    if clean.contains("seaside-01-morning") || clean.contains("nagi-morning") {
+        return ("scene:nagi-seaside-morning".to_string(), vnum);
+    }
+    if clean.contains("seaside-cottage") || clean.contains("nagi-cottage") {
+        return ("scene:nagi-seaside-cottage".to_string(), vnum);
+    }
+    if clean.contains("freeform-02-nagi") {
+        return ("scene:nagi-freeform-station".to_string(), vnum);
+    }
+    if clean.contains("scene-01-tsuyu") || clean.contains("tsuyu-seaside") {
+        return ("scene:tsuyu-hydrangea".to_string(), vnum);
+    }
+    if clean.contains("scene-02-ren") || clean.contains("ren-sunlit-window") {
+        return ("scene:ren-patisserie".to_string(), vnum);
+    }
+    if clean.contains("seaside-02-golden-sunset") || clean.contains("nagi-sunset") {
+        return ("scene:nagi-seaside-sunset".to_string(), vnum);
+    }
+    if clean.contains("seaside-03-blue-hour") || clean.contains("nagi-blue-hour") {
+        return ("scene:nagi-seaside-blue-hour".to_string(), vnum);
+    }
+
+    static TAIL_V_RE: OnceLock<Regex> = OnceLock::new();
+    let tail_v = TAIL_V_RE.get_or_init(|| Regex::new(r"[-_]v\d+.*$").unwrap());
+    static TAIL_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let tail_tag = TAIL_TAG_RE.get_or_init(|| Regex::new(r"[-_](?:final|clean|minimal)$").unwrap());
+
+    let base = tail_v.replace(&clean, "").to_string();
+    let base = tail_tag.replace(&base, "").to_string();
+    let key = if base.is_empty() { stem } else { base };
+    (key.chars().take(64).collect(), vnum)
+}
+
+fn detect_characters(path: &Path, char_lookup: &[(i64, String, String)]) -> Vec<i64> {
+    let fname = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let parent = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let combined_raw = format!("{} {}", fname, parent);
+    let combined_lower = combined_raw.to_ascii_lowercase();
+
+    let mut matched = Vec::new();
+    for (cid, slug, name_zh) in char_lookup {
+        let compact_zh = name_zh.replace(' ', "");
+        let pat = format!(r"(?:^|[-_\s/]){}(?:$|[-_\s/.])", regex::escape(slug));
+        let slug_hit = Regex::new(&pat)
+            .map(|re| re.is_match(&combined_lower))
+            .unwrap_or(false);
+        if slug_hit || (!compact_zh.is_empty() && combined_raw.contains(&compact_zh)) {
+            matched.push(*cid);
+        }
+    }
+    matched
+}
+
+fn parse_roster_markdown(conn: &Connection) -> Result<usize> {
+    let now = utc_now_iso();
+    let mut synced = 0usize;
+
+    if let Ok(text) = fs::read_to_string(roster_md()) {
+        let header_re = Regex::new(r"^(\d+)\s*[·•]\s*([^（(]+?)[（(]([A-Za-z0-9_-]+)[）)]\s*[—–-]\s*(.+)$")?;
+        let sections: Vec<&str> = text.split("\n## 主角 ").collect();
+        for sec in sections.iter().skip(1) {
+            let mut lines = sec.lines();
+            let Some(first) = lines.next() else {
+                continue;
+            };
+            let Some(caps) = header_re.captures(first.trim()) else {
+                continue;
+            };
+            let code = caps[1].trim().to_string();
+            let name_zh = caps[2].trim().to_string();
+            let name_en = caps[3].trim().to_string();
+            let archetype = caps[4].trim().to_string();
+            let slug = name_en.to_ascii_lowercase();
+            let body: String = lines.collect::<Vec<_>>().join("\n");
+
+            let extract_field = |label: &str| -> String {
+                let pat = format!(r"\*\*{}\*\*[：:]\s*(.+)", regex::escape(label));
+                Regex::new(&pat)
+                    .ok()
+                    .and_then(|re| re.captures(&body))
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().trim().to_string())
+                    .unwrap_or_default()
+            };
+
+            let visual_hooks = extract_field("视觉记忆点");
+            let outfit = extract_field("常服穿搭");
+            let scene_fit = extract_field("适配壁纸场景");
+
+            let mut hexes: Vec<String> = Vec::new();
+            for m in hex_re().find_iter(&body) {
+                let h = m.as_str().to_ascii_uppercase();
+                if !hexes.contains(&h) {
+                    hexes.push(h);
+                }
+            }
+
+            let existing: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT id, palette_json FROM characters WHERE slug = ?",
+                    [&slug],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+
+            if let Some((cid, old_pal_str)) = existing {
+                let old_pal: Vec<String> = serde_json::from_str(&old_pal_str).unwrap_or_default();
+                let merged = if hexes.is_empty() { old_pal } else { hexes };
+                conn.execute(
+                    "UPDATE characters SET code=?1, name_zh=?2, name_en=?3, archetype=?4, visual_hooks=?5, outfit=?6, scene_fit=?7, palette_json=?8, updated_at=?9 WHERE id=?10",
+                    params![
+                        code,
+                        name_zh,
+                        name_en,
+                        archetype,
+                        visual_hooks,
+                        outfit,
+                        scene_fit,
+                        serde_json::to_string(&merged)?,
+                        now,
+                        cid
+                    ],
+                )?;
+            } else {
+                conn.execute(
+                    "INSERT INTO characters (code, slug, name_zh, name_en, archetype, visual_hooks, outfit, scene_fit, palette_json, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    params![
+                        code,
+                        slug,
+                        name_zh,
+                        name_en,
+                        archetype,
+                        visual_hooks,
+                        outfit,
+                        scene_fit,
+                        serde_json::to_string(&hexes)?,
+                        now,
+                        now
+                    ],
+                )?;
+            }
+            synced += 1;
+        }
+    }
+
+    if let Ok(text) = fs::read_to_string(final_prompts_md()) {
+        let neg_re = Regex::new(r"(?s)##\s*通用负向提示词.*?```text\s*(.*?)```")?;
+        let global_neg = neg_re
+            .captures(&text)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_string())
+            .unwrap_or_default();
+
+        let slug_re = Regex::new(r"[（(]([A-Za-z]+)")?;
+        let code_re = Regex::new(r"(?s)```text\s*(.*?)```")?;
+        let split_re = Regex::new(r"(?m)^##\s+\d+\.\s+")?;
+
+        for blk in split_re.split(&text).skip(1) {
+            let first_line = blk.lines().next().unwrap_or("");
+            let Some(sc) = slug_re.captures(first_line) else {
+                continue;
+            };
+            let Some(pc) = code_re.captures(blk) else {
+                continue;
+            };
+            let slug = sc[1].to_ascii_lowercase();
+            let prompt_text = pc[1].trim().to_string();
+
+            let existing: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT id, palette_json FROM characters WHERE slug = ?",
+                    [&slug],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            if let Some((cid, old_pal_str)) = existing {
+                let mut pal: Vec<String> = serde_json::from_str(&old_pal_str).unwrap_or_default();
+                for m in hex_re().find_iter(&prompt_text) {
+                    let h = m.as_str().to_ascii_uppercase();
+                    if !pal.contains(&h) {
+                        pal.push(h);
+                    }
+                }
+                conn.execute(
+                    "UPDATE characters SET baseline_prompt=?1, negative_prompt=?2, palette_json=?3, updated_at=?4 WHERE id=?5",
+                    params![prompt_text, global_neg, serde_json::to_string(&pal)?, now, cid],
+                )?;
+            }
+        }
+    }
+
+    Ok(synced)
+}
+
+fn ensure_default_scan_roots(conn: &Connection) -> Result<()> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM scan_roots", [], |r| r.get(0))?;
+    if count > 0 {
+        return Ok(());
+    }
+    for (path_str, label) in discover_default_scan_roots() {
+        conn.execute(
+            "INSERT OR IGNORE INTO scan_roots (path, label, enabled) VALUES (?1, ?2, 1)",
+            params![path_str, label],
+        )?;
+    }
+    Ok(())
+}
+
+struct ScannedFileWork {
+    path: PathBuf,
+    digest: String,
+    width: u32,
+    height: u32,
+    colors: Vec<String>,
+    thumb_rel: String,
+    file_size: i64,
+    mtime_iso: String,
+    sidecar: Option<SidecarData>,
+}
+
+pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
+    let t0 = Instant::now();
+    init_db()?;
+    let now = utc_now_iso();
+
+    let mut conn = open_conn()?;
+    ensure_default_scan_roots(&conn)?;
+    let characters_synced = parse_roster_markdown(&conn)?;
+
+    let roots: Vec<(i64, String)> = if let Some(rid) = only_root_id {
+        let mut s = conn.prepare("SELECT id, path FROM scan_roots WHERE id = ?1 AND enabled = 1")?;
+        let x = s
+            .query_map([rid], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|x| x.ok())
+            .collect();
+        x
+    } else {
+        let mut s = conn.prepare("SELECT id, path FROM scan_roots WHERE enabled = 1 ORDER BY id")?;
+        let x = s
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|x| x.ok())
+            .collect();
+        x
+    };
+
+    let known_digests: HashSet<String> = {
+        let mut s = conn.prepare("SELECT sha256 FROM assets")?;
+        let x = s
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(|x| x.ok())
+            .collect();
+        x
+    };
+
+    // Collect all candidate image files
+    let mut candidate_files: Vec<PathBuf> = Vec::new();
+    for (_, root_str) in &roots {
+        let root_path = Path::new(root_str);
+        if !root_path.exists() {
+            continue;
+        }
+        for entry in WalkDir::new(root_path).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if fname.starts_with("._") || fname.starts_with('.') {
+                continue;
+            }
+            if !is_image_ext(p) {
+                continue;
+            }
+            candidate_files.push(p.to_path_buf());
+        }
+    }
+    candidate_files.sort();
+    let scanned_files = candidate_files.len();
+
+    // Parallel Rayon pass: SHA-256 + image thumbnail/palette + sidecar read
+    let work_results: Vec<ScannedFileWork> = candidate_files
+        .par_iter()
+        .filter_map(|p| {
+            let digest = sha256_file(p).ok()?;
+            let need_meta = !known_digests.contains(&digest);
+            let (width, height, colors, thumb_rel) = ensure_thumb_and_meta(p, &digest, need_meta).ok()?;
+            let meta = fs::metadata(p).ok()?;
+            let mtime_iso = meta
+                .modified()
+                .ok()
+                .map(|st| {
+                    let dt: DateTime<Utc> = st.into();
+                    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+                })
+                .unwrap_or_else(utc_now_iso);
+            let sidecar = read_sidecar(p);
+            Some(ScannedFileWork {
+                path: p.clone(),
+                digest,
+                width,
+                height,
+                colors,
+                thumb_rel,
+                file_size: meta.len() as i64,
+                mtime_iso,
+                sidecar,
+            })
+        })
+        .collect();
+
+    // Single fast SQLite transaction for all writes
+    let mut new_assets = 0usize;
+    let mut dedup_aliases = 0usize;
+    let mut prompts_imported = 0usize;
+    let mut lineage_edges_created = 0usize;
+
+    let char_lookup: Vec<(i64, String, String)> = {
+        let mut s = conn.prepare("SELECT id, slug, name_zh FROM characters ORDER BY code, id")?;
+        let x = s
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .filter_map(|x| x.ok())
+            .collect();
+        x
+    };
+    let id_to_slug: HashMap<i64, String> = char_lookup
+        .iter()
+        .map(|(id, slug, _)| (*id, slug.clone()))
+        .collect();
+
+    let mut path_to_asset_id: HashMap<String, i64> = {
+        let mut s = conn.prepare("SELECT file_path, asset_id FROM asset_aliases")?;
+        let x = s
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|x| x.ok())
+            .collect();
+        x
+    };
+
+    let tx = conn.transaction()?;
+    let mut pending_sidecars: Vec<(i64, SidecarData)> = Vec::new();
+
+    for item in work_results {
+        let file_str = item.path.to_string_lossy().to_string();
+        let filename = item
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let folder_name = item
+            .path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        let is_archive: i64 =
+            if file_str.contains(ARCHIVE_DIR_NAME) || file_str.contains(COLLECTION_DIR_NAME) {
+                1
+            } else {
+                0
+            };
+        let is_final_hint = file_str.contains("01-精选定稿")
+            || file_str.contains(COLLECTION_DIR_NAME)
+            || filename.to_ascii_lowercase().contains("final");
+
+        let matched_cids = detect_characters(&item.path, &char_lookup);
+        let matched_slugs: Vec<String> = matched_cids
+            .iter()
+            .filter_map(|cid| id_to_slug.get(cid).cloned())
+            .collect();
+
+        let existing: Option<(i64, String, i64)> = tx
+            .query_row(
+                "SELECT id, status, manual_locked FROM assets WHERE sha256 = ?1",
+                [&item.digest],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+
+        let asset_id = if let Some((aid, status, locked)) = existing {
+            tx.execute(
+                "INSERT OR IGNORE INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at) VALUES (?1,?2,?3,?4,1,?5)",
+                params![aid, file_str, folder_name, is_archive, now],
+            )?;
+            tx.execute(
+                "UPDATE asset_aliases SET exists_on_disk = 1 WHERE file_path = ?1",
+                [&file_str],
+            )?;
+            if is_final_hint && locked == 0 && status != "final" {
+                tx.execute(
+                    "UPDATE assets SET status = 'final', updated_at = ?1 WHERE id = ?2",
+                    params![now, aid],
+                )?;
+            }
+            if file_str.contains("01-精选定稿") && locked == 0 {
+                tx.execute(
+                    "UPDATE assets SET primary_path = ?1, filename = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![file_str, filename, now, aid],
+                )?;
+            }
+            dedup_aliases += 1;
+            aid
+        } else {
+            let asset_type = infer_asset_type(&item.path);
+            let style_line = infer_style_line(&item.path);
+            let engine = infer_engine(&item.path);
+            let (stack_key, version_num) =
+                infer_version_and_stack(&item.path, &asset_type, &matched_slugs);
+            let status = if is_final_hint { "final" } else { "draft" };
+            let colors_json = serde_json::to_string(&item.colors)?;
+
+            tx.execute(
+                r#"
+                INSERT INTO assets (
+                    sha256, primary_path, filename, folder_name, width, height, aspect_ratio,
+                    file_size, asset_type, style_line, engine, status, rating, stack_key,
+                    version_num, dominant_colors_json, thumb_rel, created_at, updated_at
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0,?13,?14,?15,?16,?17,?18)
+                "#,
+                params![
+                    item.digest,
+                    file_str,
+                    filename,
+                    folder_name,
+                    item.width as i64,
+                    item.height as i64,
+                    aspect_ratio_label(item.width, item.height),
+                    item.file_size,
+                    asset_type,
+                    style_line,
+                    engine,
+                    status,
+                    stack_key,
+                    version_num,
+                    colors_json,
+                    item.thumb_rel,
+                    item.mtime_iso,
+                    now
+                ],
+            )?;
+            let aid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT OR IGNORE INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at) VALUES (?1,?2,?3,?4,1,?5)",
+                params![aid, file_str, folder_name, is_archive, now],
+            )?;
+            new_assets += 1;
+            aid
+        };
+
+        path_to_asset_id.insert(file_str, asset_id);
+
+        for cid in matched_cids {
+            tx.execute(
+                "INSERT OR IGNORE INTO asset_characters (asset_id, character_id) VALUES (?1, ?2)",
+                params![asset_id, cid],
+            )?;
+        }
+
+        if let Some(sc) = item.sidecar {
+            if !sc.prompt.is_empty() && !sc.source_doc.is_empty() {
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM prompt_records WHERE asset_id = ?1 AND source_doc = ?2",
+                        params![asset_id, sc.source_doc],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false);
+                if !exists {
+                    tx.execute(
+                        "INSERT INTO prompt_records (asset_id, prompt_text, negative_prompt, model_name, seed, params_json, source_doc, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                        params![
+                            asset_id,
+                            sc.prompt,
+                            sc.negative_prompt,
+                            sc.model,
+                            sc.seed,
+                            sc.raw_json,
+                            sc.source_doc,
+                            now
+                        ],
+                    )?;
+                    prompts_imported += 1;
+                }
+            }
+            if !sc.parent_path.is_empty() || !sc.ref_paths.is_empty() {
+                pending_sidecars.push((asset_id, sc));
+            }
+        }
+    }
+
+    for (rid, _) in &roots {
+        tx.execute(
+            "UPDATE scan_roots SET last_scanned_at = ?1 WHERE id = ?2",
+            params![now, rid],
+        )?;
+    }
+
+    // Bind canonical sheet for each character + baseline prompt
+    let final_p_src = final_prompts_md().to_string_lossy().to_string();
+    for (cid, _, _) in &char_lookup {
+        let best: Option<(i64, String)> = tx
+            .query_row(
+                r#"
+                SELECT a.id, a.dominant_colors_json
+                FROM assets a
+                JOIN asset_characters ac ON ac.asset_id = a.id
+                WHERE ac.character_id = ?1 AND a.asset_type = 'sheet' AND a.is_removed = 0
+                ORDER BY (a.status = 'final') DESC, a.version_num DESC, a.updated_at DESC
+                LIMIT 1
+                "#,
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+
+        if let Some((best_id, dom_colors)) = best {
+            tx.execute(
+                "UPDATE characters SET canonical_asset_id = ?1 WHERE id = ?2",
+                params![best_id, cid],
+            )?;
+            let cinfo: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT baseline_prompt, negative_prompt, palette_json FROM characters WHERE id = ?1",
+                    [cid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok();
+            if let Some((bp, np, pal_str)) = cinfo {
+                let pal: Vec<String> = serde_json::from_str(&pal_str).unwrap_or_default();
+                if pal.is_empty() {
+                    tx.execute(
+                        "UPDATE characters SET palette_json = ?1 WHERE id = ?2",
+                        params![dom_colors, cid],
+                    )?;
+                }
+                if !bp.is_empty() {
+                    let exists: bool = tx
+                        .query_row(
+                            "SELECT 1 FROM prompt_records WHERE asset_id = ?1 AND source_doc = ?2",
+                            params![best_id, final_p_src],
+                            |_| Ok(true),
+                        )
+                        .unwrap_or(false);
+                    if !exists {
+                        tx.execute(
+                            "INSERT INTO prompt_records (asset_id, prompt_text, negative_prompt, model_name, source_doc, created_at) VALUES (?1,?2,?3,'codex-image-gen',?4,?5)",
+                            params![best_id, bp, np, final_p_src, now],
+                        )?;
+                        prompts_imported += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Apply explicit sidecar lineage links
+    for (child_id, sc) in pending_sidecars {
+        if !sc.parent_path.is_empty() {
+            if let Some(&pid) = path_to_asset_id.get(&sc.parent_path) {
+                if pid != child_id {
+                    lineage_edges_created += tx.execute(
+                        "INSERT OR IGNORE INTO lineage_edges (parent_asset_id, child_asset_id, relation_type, note, created_at) VALUES (?1,?2,'evolved_from',?3,?4)",
+                        params![pid, child_id, sc.note, now],
+                    )?;
+                }
+            }
+        }
+        for ref_p in sc.ref_paths {
+            if let Some(&pid) = path_to_asset_id.get(&ref_p) {
+                if pid != child_id {
+                    lineage_edges_created += tx.execute(
+                        "INSERT OR IGNORE INTO lineage_edges (parent_asset_id, child_asset_id, relation_type, note, created_at) VALUES (?1,?2,'ref_character','参考图',?3)",
+                        params![pid, child_id, now],
+                    )?;
+                }
+            }
+        }
+    }
+
+    // Auto-infer version evolution edges within each stack_key
+    let stacks: Vec<String> = {
+        let mut s = tx.prepare(
+            "SELECT stack_key FROM assets WHERE stack_key != '' AND is_removed = 0 GROUP BY stack_key HAVING COUNT(*) > 1",
+        )?;
+        let x = s.query_map([], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
+        x
+    };
+    for sk in stacks {
+        let items: Vec<(i64, i64)> = {
+            let mut s = tx.prepare(
+                "SELECT id, version_num FROM assets WHERE stack_key = ?1 AND is_removed = 0 ORDER BY version_num ASC, created_at ASC, id ASC",
+            )?;
+            let x = s
+                .query_map([&sk], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .filter_map(|x| x.ok())
+                .collect();
+            x
+        };
+        for pair in items.windows(2) {
+            let (p_id, p_v) = pair[0];
+            let (c_id, c_v) = pair[1];
+            if p_id != c_id {
+                lineage_edges_created += tx.execute(
+                    "INSERT OR IGNORE INTO lineage_edges (parent_asset_id, child_asset_id, relation_type, note, created_at) VALUES (?1,?2,'evolved_from',?3,?4)",
+                    params![p_id, c_id, format!("V{} → V{}", p_v, c_v), now],
+                )?;
+            }
+        }
+    }
+
+    // Auto-infer canonical sheet -> scene/pilot root asset
+    let char_sheets: Vec<(i64, i64)> = {
+        let mut s = tx.prepare(
+            "SELECT id, canonical_asset_id FROM characters WHERE canonical_asset_id IS NOT NULL",
+        )?;
+        let x = s
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|x| x.ok())
+            .collect();
+        x
+    };
+    for (cid, sheet_id) in char_sheets {
+        let derived: Vec<(i64, String, i64)> = {
+            let mut s = tx.prepare(
+                r#"
+                SELECT a.id, a.stack_key, a.version_num
+                FROM assets a
+                JOIN asset_characters ac ON ac.asset_id = a.id
+                WHERE ac.character_id = ?1 AND a.asset_type IN ('wallpaper', 'pilot') AND a.is_removed = 0
+                "#,
+            )?;
+            let x = s
+                .query_map([cid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .filter_map(|x| x.ok())
+                .collect();
+            x
+        };
+        let mut by_stack: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+        for (aid, sk, vnum) in derived {
+            let k = if sk.is_empty() {
+                format!("single:{}", aid)
+            } else {
+                sk
+            };
+            by_stack.entry(k).or_default().push((aid, vnum));
+        }
+        for mut grp in by_stack.into_values() {
+            grp.sort_by_key(|(id, v)| (*v, *id));
+            if let Some(&(root_id, _)) = grp.first() {
+                if root_id != sheet_id {
+                    lineage_edges_created += tx.execute(
+                        "INSERT OR IGNORE INTO lineage_edges (parent_asset_id, child_asset_id, relation_type, note, created_at) VALUES (?1,?2,'ref_character','主角定妆参考',?3)",
+                        params![sheet_id, root_id, now],
+                    )?;
+                }
+            }
+        }
+    }
+
+    rebuild_fts(&tx)?;
+    tx.commit()?;
+
+    Ok(ScanStats {
+        scanned_files,
+        new_assets,
+        dedup_aliases,
+        prompts_imported,
+        lineage_edges_created,
+        characters_synced,
+        elapsed_ms: t0.elapsed().as_millis(),
+    })
+}

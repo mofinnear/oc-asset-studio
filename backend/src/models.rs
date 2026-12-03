@@ -1,0 +1,226 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanStats {
+    pub scanned_files: usize,
+    pub new_assets: usize,
+    pub dedup_aliases: usize,
+    pub prompts_imported: usize,
+    pub lineage_edges_created: usize,
+    pub characters_synced: usize,
+    pub elapsed_ms: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SummaryStats {
+    pub total_assets: i64,
+    pub final_assets: i64,
+    pub total_aliases: i64,
+    pub duplicate_copies: i64,
+    pub total_characters: i64,
+    pub total_prompts: i64,
+    pub total_edges: i64,
+    pub total_packs: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanRoot {
+    pub id: i64,
+    pub path: String,
+    pub label: String,
+    pub enabled: bool,
+    pub last_scanned_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CharacterBrief {
+    pub id: i64,
+    pub code: String,
+    pub slug: String,
+    pub name_zh: String,
+    pub name_en: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CharacterItem {
+    pub id: i64,
+    pub code: String,
+    pub slug: String,
+    pub name_zh: String,
+    pub name_en: String,
+    pub archetype: String,
+    pub visual_hooks: String,
+    pub outfit: String,
+    pub scene_fit: String,
+    pub palette: Vec<String>,
+    pub baseline_prompt: String,
+    pub negative_prompt: String,
+    pub canonical_asset_id: Option<i64>,
+    pub canonical_thumb: Option<String>,
+    pub canonical_path: Option<String>,
+    pub sheet_count: i64,
+    pub wallpaper_count: i64,
+    pub total_assets: i64,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetAlias {
+    pub id: i64,
+    pub file_path: String,
+    pub folder_name: String,
+    pub is_archived_copy: bool,
+    pub exists_on_disk: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptRecord {
+    pub id: i64,
+    pub asset_id: i64,
+    pub prompt_text: String,
+    pub negative_prompt: String,
+    pub model_name: String,
+    pub seed: String,
+    pub source_doc: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetItem {
+    pub id: i64,
+    pub sha256: String,
+    pub primary_path: String,
+    pub filename: String,
+    pub folder_name: String,
+    pub width: i64,
+    pub height: i64,
+    pub aspect_ratio: String,
+    pub file_size: i64,
+    pub asset_type: String,
+    pub style_line: String,
+    pub engine: String,
+    pub status: String,
+    pub rating: i64,
+    pub stack_key: String,
+    pub version_num: i64,
+    pub stack_count: i64,
+    pub iteration_note: String,
+    pub dominant_colors: Vec<String>,
+    pub thumb_url: String,
+    pub raw_url: String,
+    pub alias_count: i64,
+    pub has_prompt: bool,
+    pub characters: Vec<CharacterBrief>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetDetail {
+    pub asset: AssetItem,
+    pub aliases: Vec<AssetAlias>,
+    pub prompts: Vec<PromptRecord>,
+    pub parents: Vec<LineageLinkNode>,
+    pub children: Vec<LineageLinkNode>,
+    pub stack_siblings: Vec<AssetItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineageLinkNode {
+    pub edge_id: i64,
+    pub relation_type: String,
+    pub note: String,
+    pub asset: AssetItem,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineageEdgeDto {
+    pub id: i64,
+    pub parent_asset_id: i64,
+    pub child_asset_id: i64,
+    pub relation_type: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineageGraph {
+    pub focus_asset_id: i64,
+    pub nodes: Vec<AssetItem>,
+    pub edges: Vec<LineageEdgeDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackRecord {
+    pub id: i64,
+    pub master_asset_id: Option<i64>,
+    pub title: String,
+    pub slug: String,
+    pub output_dir: String,
+    pub status: String,
+    pub log_text: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateAssetReq {
+    pub asset_type: Option<String>,
+    pub style_line: Option<String>,
+    pub engine: Option<String>,
+    pub status: Option<String>,
+    pub rating: Option<i64>,
+    pub stack_key: Option<String>,
+    pub version_num: Option<i64>,
+    pub iteration_note: Option<String>,
+    pub character_ids: Option<Vec<i64>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddPromptReq {
+    pub prompt_text: String,
+    pub negative_prompt: Option<String>,
+    pub model_name: Option<String>,
+    pub seed: Option<String>,
+    pub source_doc: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddLineageReq {
+    pub parent_asset_id: i64,
+    pub child_asset_id: i64,
+    pub relation_type: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchClaimReq {
+    pub asset_ids: Vec<i64>,
+    pub character_ids: Option<Vec<i64>>,
+    pub parent_asset_id: Option<i64>,
+    pub relation_type: Option<String>,
+    pub asset_type: Option<String>,
+    pub status: Option<String>,
+    pub prompt_text: Option<String>,
+    pub stack_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SafeRemoveReq {
+    pub reason: String,
+    pub remove_all_aliases: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddScanRootReq {
+    pub path: String,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BuildPackReq {
+    pub master_asset_id: i64,
+    pub title: String,
+    pub slug: String,
+    pub iphone_asset_id: Option<i64>,
+    pub ultrawide_asset_id: Option<i64>,
+    pub brand: Option<String>,
+    pub store_url: Option<String>,
+}

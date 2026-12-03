@@ -1,0 +1,146 @@
+export interface SummaryStats {
+  total_assets: number;
+  final_assets: number;
+  total_aliases: number;
+  duplicate_copies: number;
+  total_characters: number;
+  total_prompts: number;
+  total_edges: number;
+  total_packs: number;
+}
+
+export interface ScanStats {
+  scanned_files: number;
+  new_assets: number;
+  dedup_aliases: number;
+  prompts_imported: number;
+  lineage_edges_created: number;
+  characters_synced: number;
+  elapsed_ms: number;
+}
+
+export interface ScanRoot {
+  id: number;
+  path: string;
+  label: string;
+  enabled: boolean;
+  last_scanned_at: string | null;
+}
+
+export interface CharacterBrief {
+  id: number;
+  code: string;
+  slug: string;
+  name_zh: string;
+  name_en: string;
+}
+
+export interface CharacterItem {
+  id: number;
+  code: string;
+  slug: string;
+  name_zh: string;
+  name_en: string;
+  archetype: string;
+  visual_hooks: string;
+  outfit: string;
+  scene_fit: string;
+  palette: string[];
+  baseline_prompt: string;
+  negative_prompt: string;
+  canonical_asset_id: number | null;
+  canonical_thumb: string | null;
+  canonical_path: string | null;
+  sheet_count: number;
+  wallpaper_count: number;
+  total_assets: number;
+  notes: string;
+}
+
+export interface AssetItem {
+  id: number;
+  sha256: string;
+  primary_path: string;
+  filename: string;
+  folder_name: string;
+  width: number;
+  height: number;
+  aspect_ratio: string;
+  file_size: number;
+  asset_type: string;
+  style_line: string;
+  engine: string;
+  status: string;
+  rating: number;
+  stack_key: string;
+  version_num: number;
+  stack_count: number;
+  iteration_note: string;
+  dominant_colors: string[];
+  thumb_url: string;
+  raw_url: string;
+  alias_count: number;
+  has_prompt: boolean;
+  characters: CharacterBrief[];
+  created_at: string;
+}
+
+export interface AssetAlias {
+  id: number;
+  file_path: string;
+  folder_name: string;
+  is_archived_copy: boolean;
+  exists_on_disk: boolean;
+}
+
+export interface PromptRecord {
+  id: number;
+  asset_id: number;
+  prompt_text: string;
+  negative_prompt: string;
+  model_name: string;
+  seed: string;
+  source_doc: string;
+  created_at: string;
+}
+
+export interface LineageLinkNode {
+  edge_id: number;
+  relation_type: string;
+  note: string;
+  asset: AssetItem;
+}
+
+export interface AssetDetail {
+  asset: AssetItem;
+  aliases: AssetAlias[];
+  prompts: PromptRecord[];
+  parents: LineageLinkNode[];
+  children: LineageLinkNode[];
+  stack_siblings: AssetItem[];
+}
+
+export interface LineageEdgeDto {
+  id: number;
+  parent_asset_id: number;
+  child_asset_id: number;
+  relation_type: string;
+  note: string;
+}
+
+export interface LineageGraph {
+  focus_asset_id: number;
+  nodes: AssetItem[];
+  edges: LineageEdgeDto[];
+}
+
+export interface PackRecord {
+  id: number;
+  master_asset_id: number | null;
+  title: string;
+  slug: string;
+  output_dir: string;
+  status: string;
+  log_text: string;
+  created_at: string;
+}

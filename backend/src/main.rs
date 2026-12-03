@@ -5,18 +5,22 @@ use axum::{
     routing::{delete, get, patch, post},
     Json, Router,
 };
+use oc_asset_studio::agent::{
+    execute_tool, restore_pending_delete, run_agent_chat, stage_assets_for_deletion,
+    tool_definitions_openai,
+};
 use oc_asset_studio::config::{
     build_pack_script, dist_dir, host, port, thumb_dir, OUTPUT_ROOT, SAFE_RM_BIN,
 };
 use oc_asset_studio::db::{
-    get_asset_detail, get_lineage_graph, get_summary, init_db, list_characters, list_collections,
-    list_packs, list_scan_roots, list_tags, open_conn, query_assets, rebuild_fts, utc_now_iso,
-    AssetFilter,
+    get_asset_detail, get_lineage_graph, get_summary, init_db, list_agent_providers,
+    list_characters, list_collections, list_packs, list_pending_deletes, list_scan_roots,
+    list_tags, open_conn, query_assets, rebuild_fts, utc_now_iso, AssetFilter,
 };
 use oc_asset_studio::models::{
-    AddLineageReq, AddPromptReq, AddScanRootReq, BatchClaimReq, BatchUpdateReq, BuildPackReq,
-    CollectionAssetsReq, CreateCollectionReq, CreateTagReq, ExportCollectionReq, SafeRemoveReq,
-    UpdateAssetReq,
+    AddLineageReq, AddPromptReq, AddScanRootReq, AgentChatReq, BatchClaimReq, BatchUpdateReq,
+    BuildPackReq, CollectionAssetsReq, CreateCollectionReq, CreateTagReq, ExportCollectionReq,
+    SafeRemoveReq, SaveAgentProviderReq, StageDeleteReq, UpdateAssetReq,
 };
 use oc_asset_studio::scanner::run_scan;
 use rusqlite::params;
@@ -955,6 +959,174 @@ async fn api_reveal_in_finder(AxumPath(id): AxumPath<i64>) -> Response {
     Json(json!({ "ok": true, "path": path_str })).into_response()
 }
 
+async fn api_list_agent_providers() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        list_agent_providers(&conn)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_save_agent_provider(Json(req): Json<SaveAgentProviderReq>) -> Response {
+    let name = req.name.trim().to_string();
+    if name.is_empty() || req.base_url.trim().is_empty() || req.model.trim().is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "名称、Base URL 和模型名不能为空");
+    }
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        let make_active = req.is_active.unwrap_or(false);
+        if make_active {
+            conn.execute("UPDATE agent_providers SET is_active = 0", [])?;
+        }
+        if let Some(pid) = req.id {
+            if let Some(ref key) = req.api_key {
+                if !key.trim().is_empty() {
+                    conn.execute(
+                        "UPDATE agent_providers SET name=?1, provider_kind=?2, api_format=?3, base_url=?4, model=?5, api_key=?6, is_active=CASE WHEN ?7 THEN 1 ELSE is_active END WHERE id=?8",
+                        params![name, req.provider_kind, req.api_format, req.base_url.trim(), req.model.trim(), key.trim(), make_active, pid],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE agent_providers SET name=?1, provider_kind=?2, api_format=?3, base_url=?4, model=?5, is_active=CASE WHEN ?6 THEN 1 ELSE is_active END WHERE id=?7",
+                        params![name, req.provider_kind, req.api_format, req.base_url.trim(), req.model.trim(), make_active, pid],
+                    )?;
+                }
+            } else {
+                conn.execute(
+                    "UPDATE agent_providers SET name=?1, provider_kind=?2, api_format=?3, base_url=?4, model=?5, is_active=CASE WHEN ?6 THEN 1 ELSE is_active END WHERE id=?7",
+                    params![name, req.provider_kind, req.api_format, req.base_url.trim(), req.model.trim(), make_active, pid],
+                )?;
+            }
+            Ok(json!({ "ok": true, "id": pid }))
+        } else {
+            conn.execute(
+                "INSERT INTO agent_providers (name, provider_kind, api_format, base_url, model, api_key, is_active, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    name,
+                    req.provider_kind,
+                    req.api_format,
+                    req.base_url.trim(),
+                    req.model.trim(),
+                    req.api_key.unwrap_or_default().trim(),
+                    if make_active { 1 } else { 0 },
+                    now
+                ],
+            )?;
+            Ok(json!({ "ok": true, "id": conn.last_insert_rowid() }))
+        }
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_delete_agent_provider(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        conn.execute("DELETE FROM agent_providers WHERE id = ?1", [id])?;
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_agent_chat(Json(req): Json<AgentChatReq>) -> Response {
+    if req.message.trim().is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "指令不能为空");
+    }
+    match run_agent_chat(
+        req.message.trim().to_string(),
+        req.provider_id,
+        req.history.unwrap_or_default(),
+    )
+    .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_agent_tools() -> Response {
+    Json(json!({
+        "service": "OC Asset Studio Agent API",
+        "safety_policy": "HARD_DELETE_FORBIDDEN: 任何 Agent 均不可真删除文件，仅可调用 stage_for_deletion 将资产移入 99_待删除/ 等待用户亲自审查或还原。",
+        "execute_endpoint": "POST /api/agent/execute-tool",
+        "tools": tool_definitions_openai()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecuteToolReq {
+    tool: String,
+    args: Option<Value>,
+    actor: Option<String>,
+}
+
+async fn api_agent_execute_tool(Json(req): Json<ExecuteToolReq>) -> Response {
+    let tool = req.tool.trim().to_string();
+    let args = req.args.unwrap_or_else(|| json!({}));
+    let actor = req.actor.unwrap_or_else(|| "external-agent".to_string());
+    match tokio::task::spawn_blocking(move || execute_tool(&tool, &args, &actor)).await {
+        Ok(Ok((result, summary))) => Json(json!({ "ok": true, "summary": summary, "result": result })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_list_pending_deletes() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        list_pending_deletes(&conn)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_stage_pending_deletes(Json(req): Json<StageDeleteReq>) -> Response {
+    let actor = req.requested_by.unwrap_or_else(|| "user".to_string());
+    match tokio::task::spawn_blocking(move || {
+        stage_assets_for_deletion(&req.asset_ids, &req.reason, &actor)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_restore_pending_delete(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || restore_pending_delete(id)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_open_trash_folder() -> Response {
+    let trash_dir = "/Volumes/JD_SSD/99_待删除";
+    let _ = Command::new("open").arg(trash_dir).spawn();
+    Json(json!({ "ok": true, "path": trash_dir })).into_response()
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_db()?;
@@ -982,6 +1154,16 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/assets/{id}/prompts", post(api_add_prompt))
         .route("/api/assets/{id}/safe-remove", post(api_safe_remove))
         .route("/api/assets/{id}/reveal", post(api_reveal_in_finder))
+        .route("/api/agent/providers", get(api_list_agent_providers))
+        .route("/api/agent/providers", post(api_save_agent_provider))
+        .route("/api/agent/providers/{id}", delete(api_delete_agent_provider))
+        .route("/api/agent/chat", post(api_agent_chat))
+        .route("/api/agent/tools", get(api_agent_tools))
+        .route("/api/agent/execute-tool", post(api_agent_execute_tool))
+        .route("/api/pending-deletes", get(api_list_pending_deletes))
+        .route("/api/pending-deletes/stage", post(api_stage_pending_deletes))
+        .route("/api/pending-deletes/{id}/restore", post(api_restore_pending_delete))
+        .route("/api/pending-deletes/open-trash", post(api_open_trash_folder))
         .route("/api/lineage/{id}", get(api_lineage))
         .route("/api/lineage", post(api_add_lineage))
         .route("/api/lineage/{id}", delete(api_delete_lineage))

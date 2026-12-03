@@ -3,6 +3,7 @@ export interface SummaryStats {
   final_assets: number;
   untagged_assets: number;
   duplicate_assets: number;
+  pending_delete_assets: number;
   total_aliases: number;
   duplicate_copies: number;
   total_characters: number;
@@ -11,6 +12,44 @@ export interface SummaryStats {
   total_packs: number;
   total_tags: number;
   total_collections: number;
+}
+
+export interface AgentProvider {
+  id: number;
+  name: string;
+  provider_kind: string;
+  api_format: string;
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  is_active: boolean;
+}
+
+export interface PendingDeleteItem {
+  id: number;
+  asset_id: number;
+  filename: string;
+  thumb_url: string;
+  original_path: string;
+  trash_path: string;
+  reason: string;
+  requested_by: string;
+  created_at: string;
+}
+
+export interface AgentChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  traces?: { tool: string; args: unknown; result_summary: string }[];
+  meta?: string;
+}
+
+export interface AgentChatResp {
+  reply: string;
+  provider_name: string;
+  model: string;
+  tool_traces: { tool: string; args: unknown; result_summary: string }[];
 }
 
 export interface TagItem {

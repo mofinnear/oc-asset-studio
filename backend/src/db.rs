@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::config::{db_path, ensure_runtime_dirs};
 use crate::models::{
-    AssetAlias, AssetDetail, AssetItem, CharacterBrief, CharacterItem, CollectionItem,
-    LineageEdgeDto, LineageGraph, LineageLinkNode, PackRecord, PromptRecord, ScanRoot,
-    SummaryStats, TagBrief, TagItem,
+    AgentProvider, AssetAlias, AssetDetail, AssetItem, CharacterBrief, CharacterItem,
+    CollectionItem, LineageEdgeDto, LineageGraph, LineageLinkNode, PackRecord, PendingDeleteItem,
+    PromptRecord, ScanRoot, SummaryStats, TagBrief, TagItem,
 };
 
 pub fn utc_now_iso() -> String {
@@ -159,6 +159,29 @@ CREATE TABLE IF NOT EXISTS collection_assets (
     PRIMARY KEY (collection_id, asset_id)
 );
 
+CREATE TABLE IF NOT EXISTS agent_providers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    provider_kind TEXT NOT NULL,
+    api_format TEXT NOT NULL DEFAULT 'openai_compat',
+    base_url TEXT NOT NULL,
+    model TEXT NOT NULL,
+    api_key TEXT NOT NULL DEFAULT '',
+    is_active INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pending_deletes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    original_path TEXT NOT NULL,
+    trash_path TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    requested_by TEXT NOT NULL DEFAULT 'agent',
+    restored INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
     asset_id UNINDEXED,
     filename,
@@ -221,6 +244,25 @@ fn seed_starter_taxonomy(conn: &Connection) -> Result<()> {
             conn.execute(
                 "INSERT OR IGNORE INTO collections (name, description, color, created_at) VALUES (?1,?2,?3,?4)",
                 params![name, desc, color, now],
+            )?;
+        }
+    }
+    let prov_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM agent_providers", [], |r| r.get(0))?;
+    if prov_cnt == 0 {
+        let presets = [
+            ("OpenAI / GPT", "openai", "openai_compat", "https://api.openai.com/v1", "gpt-4.1", 1),
+            ("Anthropic Claude", "anthropic", "anthropic", "https://api.anthropic.com", "claude-sonnet-4-5", 0),
+            ("Google Gemini", "gemini", "openai_compat", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash", 0),
+            ("DeepSeek", "deepseek", "openai_compat", "https://api.deepseek.com/v1", "deepseek-chat", 0),
+            ("Kimi (Moonshot)", "kimi", "openai_compat", "https://api.moonshot.cn/v1", "kimi-k2-0711-preview", 0),
+            ("智谱 GLM", "glm", "openai_compat", "https://open.bigmodel.cn/api/paas/v4", "glm-4.5", 0),
+            ("MiniMax", "minimax", "openai_compat", "https://api.minimax.chat/v1", "MiniMax-M1", 0),
+            ("OpenCode / OpenRouter / 自定义", "opencode", "openai_compat", "https://openrouter.ai/api/v1", "openai/gpt-4.1-mini", 0),
+        ];
+        for (name, kind, fmt, url, model, active) in presets {
+            conn.execute(
+                "INSERT OR IGNORE INTO agent_providers (name, provider_kind, api_format, base_url, model, api_key, is_active, created_at) VALUES (?1,?2,?3,?4,?5,'',?6,?7)",
+                params![name, kind, fmt, url, model, active, now],
             )?;
         }
     }
@@ -291,6 +333,11 @@ pub fn get_summary(conn: &Connection) -> Result<SummaryStats> {
         [],
         |r| r.get(0),
     )?;
+    let pending_delete_assets: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pending_deletes WHERE restored = 0",
+        [],
+        |r| r.get(0),
+    )?;
     let total_aliases: i64 = conn.query_row(
         "SELECT COUNT(*) FROM asset_aliases aa JOIN assets a ON a.id = aa.asset_id WHERE a.is_removed = 0 AND aa.exists_on_disk = 1",
         [],
@@ -312,6 +359,7 @@ pub fn get_summary(conn: &Connection) -> Result<SummaryStats> {
         final_assets,
         untagged_assets,
         duplicate_assets,
+        pending_delete_assets,
         total_aliases,
         duplicate_copies: (total_aliases - total_assets).max(0),
         total_characters,
@@ -321,6 +369,91 @@ pub fn get_summary(conn: &Connection) -> Result<SummaryStats> {
         total_tags,
         total_collections,
     })
+}
+
+fn mask_key(k: &str) -> String {
+    let trimmed = k.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.len() <= 8 {
+        return "••••••••".to_string();
+    }
+    format!("{}••••{}", &trimmed[..4], &trimmed[trimmed.len() - 4..])
+}
+
+pub fn list_agent_providers(conn: &Connection) -> Result<Vec<AgentProvider>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, provider_kind, api_format, base_url, model, api_key, is_active FROM agent_providers ORDER BY id ASC",
+    )?;
+    let list = stmt
+        .query_map([], |r| {
+            let key: String = r.get(6)?;
+            Ok(AgentProvider {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                provider_kind: r.get(2)?,
+                api_format: r.get(3)?,
+                base_url: r.get(4)?,
+                model: r.get(5)?,
+                has_api_key: !key.trim().is_empty(),
+                api_key_masked: mask_key(&key),
+                is_active: r.get::<_, i64>(7)? != 0,
+            })
+        })?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(list)
+}
+
+pub fn get_provider_with_secret(conn: &Connection, provider_id: Option<i64>) -> Result<Option<(i64, String, String, String, String, String)>> {
+    let sql = if provider_id.is_some() {
+        "SELECT id, name, api_format, base_url, model, api_key FROM agent_providers WHERE id = ?1"
+    } else {
+        "SELECT id, name, api_format, base_url, model, api_key FROM agent_providers WHERE is_active = 1 LIMIT 1"
+    };
+    let row = if let Some(pid) = provider_id {
+        conn.query_row(sql, [pid], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })
+        .ok()
+    } else {
+        conn.query_row(sql, [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })
+        .ok()
+    };
+    Ok(row)
+}
+
+pub fn list_pending_deletes(conn: &Connection) -> Result<Vec<PendingDeleteItem>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT pd.id, pd.asset_id, a.filename, a.thumb_rel, pd.original_path, pd.trash_path, pd.reason, pd.requested_by, pd.created_at
+        FROM pending_deletes pd
+        JOIN assets a ON a.id = pd.asset_id
+        WHERE pd.restored = 0
+        ORDER BY pd.id DESC
+        "#,
+    )?;
+    let list = stmt
+        .query_map([], |r| {
+            let thumb: String = r.get(3)?;
+            Ok(PendingDeleteItem {
+                id: r.get(0)?,
+                asset_id: r.get(1)?,
+                filename: r.get(2)?,
+                thumb_url: format!("/media/thumb/{}", thumb),
+                original_path: r.get(4)?,
+                trash_path: r.get(5)?,
+                reason: r.get(6)?,
+                requested_by: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(list)
 }
 
 pub fn list_tags(conn: &Connection) -> Result<Vec<TagItem>> {

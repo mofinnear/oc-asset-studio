@@ -1,0 +1,634 @@
+use anyhow::{bail, Result};
+use regex::Regex;
+use rusqlite::params;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::Command;
+
+use crate::config::SAFE_RM_BIN;
+use crate::db::{
+    get_provider_with_secret, get_summary, list_characters, list_collections, list_tags, open_conn,
+    query_assets, rebuild_fts, utc_now_iso, AssetFilter,
+};
+use crate::models::{AgentChatMessage, AgentChatResp, AgentToolTrace};
+
+/// Hard safety gate: NEVER hard-delete! Always move via `safe-rm` into `99_待删除/`
+/// and record in `pending_deletes` so the user can review or one-click restore.
+pub fn stage_assets_for_deletion(
+    asset_ids: &[i64],
+    reason: &str,
+    requested_by: &str,
+) -> Result<Value> {
+    let conn = open_conn()?;
+    let now = utc_now_iso();
+    let safe_reason = format!(
+        "[{}] {}",
+        requested_by,
+        if reason.trim().is_empty() {
+            "Agent 标记待删，等待用户确认"
+        } else {
+            reason.trim()
+        }
+    );
+
+    let arrow_re = Regex::new(r"已挪：(.+?)\s*→\s*(.+?)(?:（|$)")?;
+    let mut staged = Vec::new();
+    let mut errors = Vec::new();
+
+    for &aid in asset_ids {
+        let primary_path: Option<String> = conn
+            .query_row(
+                "SELECT primary_path FROM assets WHERE id = ?1 AND is_removed = 0",
+                [aid],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(orig_path) = primary_path else {
+            errors.push(format!("资产 #{} 不存在或已在待删队列", aid));
+            continue;
+        };
+
+        let mut trash_path = String::new();
+        if PathBuf::from(&orig_path).exists() {
+            let out = Command::new(SAFE_RM_BIN)
+                .arg("--原因")
+                .arg(&safe_reason)
+                .arg(&orig_path)
+                .output()?;
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if !out.status.success() {
+                errors.push(format!("safe-rm 拒绝移动 #{}: {}", aid, text.trim()));
+                continue;
+            }
+            if let Some(caps) = arrow_re.captures(&text) {
+                trash_path = caps[2].trim().to_string();
+            }
+        }
+
+        conn.execute(
+            "UPDATE asset_aliases SET exists_on_disk = 0 WHERE file_path = ?1",
+            [&orig_path],
+        )?;
+        conn.execute(
+            "INSERT INTO pending_deletes (asset_id, original_path, trash_path, reason, requested_by, restored, created_at) VALUES (?1,?2,?3,?4,?5,0,?6)",
+            params![aid, orig_path, trash_path, reason.trim(), requested_by, now],
+        )?;
+
+        let remaining: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM asset_aliases WHERE asset_id = ?1 AND exists_on_disk = 1",
+            [aid],
+            |r| r.get(0),
+        )?;
+        if remaining == 0 {
+            conn.execute(
+                "UPDATE assets SET is_removed = 1, updated_at = ?1 WHERE id = ?2",
+                params![now, aid],
+            )?;
+        } else if let Ok(next_primary) = conn.query_row::<String, _, _>(
+            "SELECT file_path FROM asset_aliases WHERE asset_id = ?1 AND exists_on_disk = 1 LIMIT 1",
+            [aid],
+            |r| r.get(0),
+        ) {
+            conn.execute(
+                "UPDATE assets SET primary_path = ?1, updated_at = ?2 WHERE id = ?3",
+                params![next_primary, now, aid],
+            )?;
+        }
+
+        staged.push(json!({
+            "asset_id": aid,
+            "original_path": orig_path,
+            "trash_path": trash_path
+        }));
+    }
+
+    rebuild_fts(&conn)?;
+    Ok(json!({
+        "ok": true,
+        "staged_count": staged.len(),
+        "staged": staged,
+        "errors": errors,
+        "notice": "所有文件均已通过 safe-rm 安全移入 99_待删除/，未经用户亲自确认不会真删除。"
+    }))
+}
+
+pub fn restore_pending_delete(pending_id: i64) -> Result<Value> {
+    let conn = open_conn()?;
+    let now = utc_now_iso();
+    let (asset_id, orig_path, trash_path): (i64, String, String) = conn.query_row(
+        "SELECT asset_id, original_path, trash_path FROM pending_deletes WHERE id = ?1 AND restored = 0",
+        [pending_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+
+    if !trash_path.is_empty() && PathBuf::from(&trash_path).exists() {
+        let out = Command::new(SAFE_RM_BIN)
+            .arg("--撤销")
+            .arg(&trash_path)
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "safe-rm --撤销 失败: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    conn.execute("UPDATE pending_deletes SET restored = 1 WHERE id = ?1", [pending_id])?;
+    conn.execute(
+        "UPDATE asset_aliases SET exists_on_disk = 1 WHERE file_path = ?1",
+        [&orig_path],
+    )?;
+    conn.execute(
+        "UPDATE assets SET is_removed = 0, primary_path = ?1, updated_at = ?2 WHERE id = ?3",
+        params![orig_path, now, asset_id],
+    )?;
+    rebuild_fts(&conn)?;
+
+    Ok(json!({
+        "ok": true,
+        "asset_id": asset_id,
+        "restored_path": orig_path
+    }))
+}
+
+pub fn tool_definitions_openai() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "get_library_overview",
+                "description": "获取素材库总览：资产数、17位主角ID与名称、现有标签列表、现有合集列表",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_assets",
+                "description": "按关键词、角色ID、类型、状态、智能视图检索素材，返回精简列表（含 asset_id、文件名、角色、标签、副本数）",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "q": { "type": "string", "description": "关键词（文件名/角色/标签/Prompt）" },
+                        "character_id": { "type": "integer" },
+                        "asset_type": { "type": "string", "enum": ["sheet", "wallpaper", "pilot", "concept"] },
+                        "status": { "type": "string", "enum": ["final", "candidate", "draft"] },
+                        "smart_view": { "type": "string", "enum": ["all", "finals", "untagged", "unclaimed", "duplicates", "top_rated"] },
+                        "limit": { "type": "integer", "default": 30 }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "tag_assets",
+                "description": "为一批资产打上或移除标签（若标签名不存在会自动创建）",
+                "parameters": {
+                    "type": "object",
+                    "required": ["asset_ids", "tag_names"],
+                    "properties": {
+                        "asset_ids": { "type": "array", "items": { "type": "integer" } },
+                        "tag_names": { "type": "array", "items": { "type": "string" } },
+                        "action": { "type": "string", "enum": ["add", "remove"], "default": "add" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "manage_collection",
+                "description": "创建或查找合集，并将一批资产加入或移出该合集",
+                "parameters": {
+                    "type": "object",
+                    "required": ["collection_name", "asset_ids"],
+                    "properties": {
+                        "collection_name": { "type": "string" },
+                        "description": { "type": "string" },
+                        "asset_ids": { "type": "array", "items": { "type": "integer" } },
+                        "action": { "type": "string", "enum": ["add", "remove"], "default": "add" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "update_assets_meta",
+                "description": "批量修改资产的状态(final/candidate/draft)、星级(0-5)、类型、关联角色ID或迭代备注",
+                "parameters": {
+                    "type": "object",
+                    "required": ["asset_ids"],
+                    "properties": {
+                        "asset_ids": { "type": "array", "items": { "type": "integer" } },
+                        "status": { "type": "string", "enum": ["final", "candidate", "draft"] },
+                        "rating": { "type": "integer", "minimum": 0, "maximum": 5 },
+                        "asset_type": { "type": "string", "enum": ["sheet", "wallpaper", "pilot", "concept"] },
+                        "add_character_ids": { "type": "array", "items": { "type": "integer" } },
+                        "iteration_note": { "type": "string" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "stage_for_deletion",
+                "description": "安全移入待删除文件夹（99_待删除/）。严格禁止真删除！所有需要清理/淘汰的图片必须调用此工具移入待删区，由用户亲自审查确认或一键还原。",
+                "parameters": {
+                    "type": "object",
+                    "required": ["asset_ids", "reason"],
+                    "properties": {
+                        "asset_ids": { "type": "array", "items": { "type": "integer" } },
+                        "reason": { "type": "string", "description": "清晰的移入待删理由，供用户审查" }
+                    }
+                }
+            }
+        }
+    ])
+}
+
+fn tool_definitions_anthropic() -> Value {
+    let openai = tool_definitions_openai();
+    let arr = openai.as_array().cloned().unwrap_or_default();
+    let mapped: Vec<Value> = arr
+        .into_iter()
+        .map(|item| {
+            let f = &item["function"];
+            json!({
+                "name": f["name"],
+                "description": f["description"],
+                "input_schema": f["parameters"]
+            })
+        })
+        .collect();
+    Value::Array(mapped)
+}
+
+pub fn execute_tool(name: &str, args: &Value, actor: &str) -> Result<(Value, String)> {
+    match name {
+        "get_library_overview" => {
+            let conn = open_conn()?;
+            let summary = get_summary(&conn)?;
+            let chars: Vec<Value> = list_characters(&conn)?
+                .into_iter()
+                .map(|c| json!({ "id": c.id, "code": c.code, "name_zh": c.name_zh, "slug": c.slug, "total_assets": c.total_assets }))
+                .collect();
+            let tags: Vec<Value> = list_tags(&conn)?
+                .into_iter()
+                .map(|t| json!({ "id": t.id, "name": t.name, "count": t.asset_count }))
+                .collect();
+            let cols: Vec<Value> = list_collections(&conn)?
+                .into_iter()
+                .map(|c| json!({ "id": c.id, "name": c.name, "count": c.asset_count }))
+                .collect();
+            let res = json!({ "summary": summary, "characters": chars, "tags": tags, "collections": cols });
+            Ok((res, format!("读取总览：{} 资产，{} 主角，{} 标签，{} 合集", summary.total_assets, chars.len(), tags.len(), cols.len())))
+        }
+        "search_assets" => {
+            let conn = open_conn()?;
+            let filter = AssetFilter {
+                q: args.get("q").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                character_id: args.get("character_id").and_then(|v| v.as_i64()),
+                asset_type: args.get("asset_type").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                status: args.get("status").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                smart_view: args.get("smart_view").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                limit: args.get("limit").and_then(|v| v.as_i64()).unwrap_or(30).min(60),
+                ..Default::default()
+            };
+            let (items, total) = query_assets(&conn, &filter)?;
+            let brief: Vec<Value> = items
+                .into_iter()
+                .map(|a| {
+                    json!({
+                        "id": a.id,
+                        "filename": a.filename,
+                        "folder": a.folder_name,
+                        "type": a.asset_type,
+                        "status": a.status,
+                        "rating": a.rating,
+                        "version": a.version_num,
+                        "stack": a.stack_key,
+                        "alias_count": a.alias_count,
+                        "characters": a.characters.into_iter().map(|c| c.name_zh).collect::<Vec<_>>(),
+                        "tags": a.tags.into_iter().map(|t| t.name).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let shown = brief.len();
+            Ok((json!({ "total": total, "items": brief }), format!("命中 {} 项（返回前 {} 项）", total, shown)))
+        }
+        "tag_assets" => {
+            let conn = open_conn()?;
+            let now = utc_now_iso();
+            let asset_ids: Vec<i64> = args["asset_ids"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+                .unwrap_or_default();
+            let tag_names: Vec<String> = args["tag_names"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+                .unwrap_or_default();
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("add");
+
+            let mut tag_ids = Vec::new();
+            for tn in &tag_names {
+                conn.execute(
+                    "INSERT OR IGNORE INTO tags (name, color, group_name, created_at) VALUES (?1, '#67E8F9', 'AI标签', ?2)",
+                    params![tn, now],
+                )?;
+                let tid: i64 = conn.query_row("SELECT id FROM tags WHERE name = ?1", [tn], |r| r.get(0))?;
+                tag_ids.push(tid);
+            }
+            for aid in &asset_ids {
+                for tid in &tag_ids {
+                    if action == "remove" {
+                        conn.execute("DELETE FROM asset_tags WHERE asset_id = ?1 AND tag_id = ?2", params![aid, tid])?;
+                    } else {
+                        conn.execute("INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)", params![aid, tid])?;
+                    }
+                }
+            }
+            rebuild_fts(&conn)?;
+            let summary = format!("对 {} 项资产{}标签 [{}]", asset_ids.len(), if action == "remove" { "移除" } else { "添加" }, tag_names.join(", "));
+            Ok((json!({ "ok": true, "updated_assets": asset_ids.len(), "tags": tag_names }), summary))
+        }
+        "manage_collection" => {
+            let conn = open_conn()?;
+            let now = utc_now_iso();
+            let cname = args["collection_name"].as_str().unwrap_or("").trim().to_string();
+            if cname.is_empty() {
+                bail!("collection_name 不能为空");
+            }
+            let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("add");
+            let asset_ids: Vec<i64> = args["asset_ids"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+                .unwrap_or_default();
+
+            conn.execute(
+                "INSERT OR IGNORE INTO collections (name, description, color, created_at) VALUES (?1,?2,'#A78BFA',?3)",
+                params![cname, desc, now],
+            )?;
+            let col_id: i64 = conn.query_row("SELECT id FROM collections WHERE name = ?1", [&cname], |r| r.get(0))?;
+            for aid in &asset_ids {
+                if action == "remove" {
+                    conn.execute("DELETE FROM collection_assets WHERE collection_id = ?1 AND asset_id = ?2", params![col_id, aid])?;
+                } else {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO collection_assets (collection_id, asset_id, sort_order, added_at) VALUES (?1,?2,0,?3)",
+                        params![col_id, aid, now],
+                    )?;
+                }
+            }
+            let summary = format!("合集「{}」{} {} 项资产", cname, if action == "remove" { "移出" } else { "加入" }, asset_ids.len());
+            Ok((json!({ "ok": true, "collection_id": col_id, "collection_name": cname, "count": asset_ids.len() }), summary))
+        }
+        "update_assets_meta" => {
+            let conn = open_conn()?;
+            let now = utc_now_iso();
+            let asset_ids: Vec<i64> = args["asset_ids"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+                .unwrap_or_default();
+            for aid in &asset_ids {
+                if let Some(st) = args.get("status").and_then(|v| v.as_str()) {
+                    conn.execute("UPDATE assets SET status=?1, manual_locked=1, updated_at=?2 WHERE id=?3", params![st, now, aid])?;
+                }
+                if let Some(r) = args.get("rating").and_then(|v| v.as_i64()) {
+                    conn.execute("UPDATE assets SET rating=?1, updated_at=?2 WHERE id=?3", params![r.clamp(0, 5), now, aid])?;
+                }
+                if let Some(at) = args.get("asset_type").and_then(|v| v.as_str()) {
+                    conn.execute("UPDATE assets SET asset_type=?1, manual_locked=1, updated_at=?2 WHERE id=?3", params![at, now, aid])?;
+                }
+                if let Some(note) = args.get("iteration_note").and_then(|v| v.as_str()) {
+                    conn.execute("UPDATE assets SET iteration_note=?1, updated_at=?2 WHERE id=?3", params![note, now, aid])?;
+                }
+                if let Some(cids) = args.get("add_character_ids").and_then(|v| v.as_array()) {
+                    for cid in cids.iter().filter_map(|x| x.as_i64()) {
+                        conn.execute("INSERT OR IGNORE INTO asset_characters (asset_id, character_id) VALUES (?1,?2)", params![aid, cid])?;
+                    }
+                }
+            }
+            rebuild_fts(&conn)?;
+            let summary = format!("批量更新 {} 项资产属性", asset_ids.len());
+            Ok((json!({ "ok": true, "updated": asset_ids.len() }), summary))
+        }
+        "stage_for_deletion" => {
+            let asset_ids: Vec<i64> = args["asset_ids"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+                .unwrap_or_default();
+            let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("Agent 建议淘汰");
+            let res = stage_assets_for_deletion(&asset_ids, reason, actor)?;
+            let cnt = res["staged_count"].as_u64().unwrap_or(0);
+            let summary = format!("安全移入待删除文件夹（99_待删除）{} 项，待用户亲自审阅", cnt);
+            Ok((res, summary))
+        }
+        _ => bail!("未知工具: {}", name),
+    }
+}
+
+const SYSTEM_PROMPT: &str = r#"你是 OC Asset Studio 的本地素材库 AI 管家，帮助用户高效整理日系原创角色设定表、场景壁纸、标签、合集与版本。
+硬性规则：
+1. 先查询再操作：在批量修改或清理前，务必先调用 `get_library_overview` 或 `search_assets` 确认准确 ID。
+2. 安全删除铁律：你绝对没有真删除权限；若用户要求删除/清理废稿或冗余图，只能调用 `stage_for_deletion` 将文件移入 `99_待删除/` 待删审阅区，并在回复中明确告知用户已移入待删区、可随时一键还原或亲自删除。
+3. 回复用简洁中文，清晰列出你执行了哪些操作和涉及的资产数量。"#;
+
+pub async fn run_agent_chat(
+    message: String,
+    provider_id: Option<i64>,
+    history: Vec<AgentChatMessage>,
+) -> Result<AgentChatResp> {
+    let prov = tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        get_provider_with_secret(&conn, provider_id)
+    })
+    .await??;
+
+    let Some((_pid, prov_name, api_format, base_url, model, api_key)) = prov else {
+        bail!("尚未配置激活的 AI 模型提供商，请先在「API 配置」中填入 API Key");
+    };
+    if api_key.trim().is_empty() && !base_url.contains("127.0.0.1") && !base_url.contains("localhost") {
+        bail!("当前模型「{}」尚未填写 API Key，请点击右上角齿轮先填入 Key", prov_name);
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(90))
+        .build()?;
+    let mut traces: Vec<AgentToolTrace> = Vec::new();
+    let actor = format!("AI:{}", prov_name);
+
+    if api_format == "anthropic" {
+        let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
+        let mut msgs: Vec<Value> = history
+            .into_iter()
+            .filter(|m| m.role == "user" || m.role == "assistant")
+            .map(|m| json!({ "role": m.role, "content": m.content }))
+            .collect();
+        msgs.push(json!({ "role": "user", "content": message }));
+
+        for _step in 0..6 {
+            let body = json!({
+                "model": model,
+                "max_tokens": 2048,
+                "system": SYSTEM_PROMPT,
+                "tools": tool_definitions_anthropic(),
+                "messages": msgs
+            });
+            let resp = client
+                .post(&url)
+                .header("x-api-key", api_key.trim())
+                .header("anthropic-version", "2023-06-01")
+                .json(&body)
+                .send()
+                .await?;
+            let status = resp.status();
+            let data: Value = resp.json().await?;
+            if !status.is_success() {
+                bail!("Anthropic API 错误 ({}): {}", status, data);
+            }
+
+            let blocks = data["content"].as_array().cloned().unwrap_or_default();
+            let mut text_parts = Vec::new();
+            let mut tool_uses = Vec::new();
+            for b in &blocks {
+                match b["type"].as_str() {
+                    Some("text") => {
+                        if let Some(t) = b["text"].as_str() {
+                            text_parts.push(t.to_string());
+                        }
+                    }
+                    Some("tool_use") => tool_uses.push(b.clone()),
+                    _ => {}
+                }
+            }
+
+            if tool_uses.is_empty() {
+                return Ok(AgentChatResp {
+                    reply: text_parts.join("\n"),
+                    provider_name: prov_name,
+                    model,
+                    tool_traces: traces,
+                });
+            }
+
+            msgs.push(json!({ "role": "assistant", "content": blocks }));
+            let mut tool_results = Vec::new();
+            for tu in tool_uses {
+                let tid = tu["id"].as_str().unwrap_or("").to_string();
+                let tname = tu["name"].as_str().unwrap_or("").to_string();
+                let targs = tu["input"].clone();
+                let actor_c = actor.clone();
+                let tname_c = tname.clone();
+                let targs_c = targs.clone();
+                let exec = tokio::task::spawn_blocking(move || execute_tool(&tname_c, &targs_c, &actor_c)).await?;
+                let (val, summary) = match exec {
+                    Ok(v) => v,
+                    Err(e) => (json!({ "error": e.to_string() }), format!("失败: {}", e)),
+                };
+                traces.push(AgentToolTrace {
+                    tool: tname,
+                    args: targs,
+                    result_summary: summary,
+                });
+                tool_results.push(json!({
+                    "type": "tool_result",
+                    "tool_use_id": tid,
+                    "content": val.to_string()
+                }));
+            }
+            msgs.push(json!({ "role": "user", "content": tool_results }));
+        }
+
+        return Ok(AgentChatResp {
+            reply: "已达到最大工具调用轮次，操作记录见上方轨迹。".to_string(),
+            provider_name: prov_name,
+            model,
+            tool_traces: traces,
+        });
+    }
+
+    // OpenAI-compatible protocol (GPT, Gemini, DeepSeek, Kimi, GLM, MiniMax, OpenCode/OpenRouter)
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let mut msgs: Vec<Value> = vec![json!({ "role": "system", "content": SYSTEM_PROMPT })];
+    for m in history {
+        if m.role == "user" || m.role == "assistant" {
+            msgs.push(json!({ "role": m.role, "content": m.content }));
+        }
+    }
+    msgs.push(json!({ "role": "user", "content": message }));
+
+    for _step in 0..6 {
+        let body = json!({
+            "model": model,
+            "messages": msgs,
+            "tools": tool_definitions_openai(),
+            "tool_choice": "auto"
+        });
+        let mut req_builder = client.post(&url).json(&body);
+        if !api_key.trim().is_empty() {
+            req_builder = req_builder.bearer_auth(api_key.trim());
+        }
+        let resp = req_builder.send().await?;
+        let status = resp.status();
+        let data: Value = resp.json().await?;
+        if !status.is_success() {
+            bail!("API 错误 ({}): {}", status, data);
+        }
+
+        let choice_msg = data["choices"][0]["message"].clone();
+        let tool_calls = choice_msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        if tool_calls.is_empty() {
+            let reply = choice_msg["content"].as_str().unwrap_or("").to_string();
+            return Ok(AgentChatResp {
+                reply,
+                provider_name: prov_name,
+                model,
+                tool_traces: traces,
+            });
+        }
+
+        msgs.push(choice_msg);
+        for tc in tool_calls {
+            let cid = tc["id"].as_str().unwrap_or("").to_string();
+            let tname = tc["function"]["name"].as_str().unwrap_or("").to_string();
+            let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
+            let targs: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+
+            let actor_c = actor.clone();
+            let tname_c = tname.clone();
+            let targs_c = targs.clone();
+            let exec = tokio::task::spawn_blocking(move || execute_tool(&tname_c, &targs_c, &actor_c)).await?;
+            let (val, summary) = match exec {
+                Ok(v) => v,
+                Err(e) => (json!({ "error": e.to_string() }), format!("失败: {}", e)),
+            };
+            traces.push(AgentToolTrace {
+                tool: tname,
+                args: targs,
+                result_summary: summary,
+            });
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": cid,
+                "content": val.to_string()
+            }));
+        }
+    }
+
+    Ok(AgentChatResp {
+        reply: "已完成多步工具调用，请查看上方执行记录。".to_string(),
+        provider_name: prov_name,
+        model,
+        tool_traces: traces,
+    })
+}

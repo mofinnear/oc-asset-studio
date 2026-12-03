@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { GitBranch, Images, Inbox, RefreshCw, Users } from 'lucide-react';
+import { Bot, GitBranch, Images, Inbox, RefreshCw, Users } from 'lucide-react';
 import { api } from './api';
+import { AgentDrawer } from './components/AgentDrawer';
 import { IngestPackView } from './components/IngestPackView';
 import { LibraryView } from './components/LibraryView';
 import { LineageWorkbench } from './components/LineageWorkbench';
@@ -18,6 +19,7 @@ export default function App() {
   const [focusAssetId, setFocusAssetId] = useState<number | null>(null);
   const [compareAssetId, setCompareAssetId] = useState<number | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [agentOpen, setAgentOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const notify = (msg: string) => {
@@ -50,7 +52,7 @@ export default function App() {
     setScanning(true);
     try {
       const st = await api.triggerScan();
-      notify(`Rust 扫描完成 (${st.elapsed_ms}ms)：${st.scanned_files} 文件，去重 ${st.dedup_aliases}`);
+      notify(`扫描完成 (${st.elapsed_ms}ms)：${st.scanned_files} 文件`);
       await refreshCore();
     } catch (e: any) {
       notify(`扫描失败: ${e.message}`);
@@ -70,46 +72,38 @@ export default function App() {
       <header className="topbar">
         <div className="brand">
           <div className="brand-mark">OC</div>
-          <div>
-            <div className="brand-title">OC Asset Studio</div>
-            <div className="brand-sub">Rust 原位素材库 · 标签 / 合集 / 角色谱系</div>
-          </div>
+          <div className="brand-title">OC Asset Studio</div>
         </div>
 
         <nav className="nav-tabs">
           <button className={`nav-tab ${tab === 'library' ? 'active' : ''}`} onClick={() => setTab('library')}>
-            <Images size={14} /> 素材库
+            <Images size={13} /> 素材库
           </button>
           <button className={`nav-tab ${tab === 'roster' ? 'active' : ''}`} onClick={() => setTab('roster')}>
-            <Users size={14} /> 角色图鉴
+            <Users size={13} /> 角色图鉴
           </button>
           <button className={`nav-tab ${tab === 'lineage' ? 'active' : ''}`} onClick={() => setTab('lineage')}>
-            <GitBranch size={14} /> 演进对比台
+            <GitBranch size={13} /> 演进对比台
           </button>
           <button className={`nav-tab ${tab === 'ingest' ? 'active' : ''}`} onClick={() => setTab('ingest')}>
-            <Inbox size={14} /> 扫描与打包
+            <Inbox size={13} /> 扫描打包
           </button>
         </nav>
 
-        <div className="topbar-stats">
-          {summary && (
-            <>
-              <span className="stat-pill">
-                资产 <b>{summary.total_assets}</b>
-              </span>
-              <span className="stat-pill">
-                标签 <b>{summary.total_tags}</b>
-              </span>
-              <span className="stat-pill">
-                合集 <b>{summary.total_collections}</b>
-              </span>
-              <span className="stat-pill">
-                血缘 <b>{summary.total_edges}</b>
-              </span>
-            </>
-          )}
-          <button className="btn btn-sm" onClick={handleQuickScan} disabled={scanning}>
-            <RefreshCw size={13} /> {scanning ? '扫描中' : '刷新扫描'}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <button
+            className={`btn btn-sm ${agentOpen ? 'btn-primary' : ''}`}
+            onClick={() => setAgentOpen((v) => !v)}
+          >
+            <Bot size={13} /> AI 管家
+          </button>
+          <button
+            className="icon-btn"
+            onClick={handleQuickScan}
+            disabled={scanning}
+            title="增量扫描本地目录"
+          >
+            <RefreshCw size={14} />
           </button>
         </div>
       </header>
@@ -144,6 +138,13 @@ export default function App() {
           <IngestPackView characters={characters} onNotify={notify} onRefreshAll={refreshCore} />
         )}
       </main>
+
+      <AgentDrawer
+        open={agentOpen}
+        onClose={() => setAgentOpen(false)}
+        onLibraryChanged={refreshCore}
+        onNotify={notify}
+      />
 
       {toast && <div className="toast">{toast}</div>}
     </div>

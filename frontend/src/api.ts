@@ -1,10 +1,13 @@
 import type {
+  AgentChatResp,
+  AgentProvider,
   AssetDetail,
   AssetItem,
   CharacterItem,
   CollectionItem,
   LineageGraph,
   PackRecord,
+  PendingDeleteItem,
   ScanRoot,
   ScanStats,
   SummaryStats,
@@ -58,6 +61,30 @@ export const api = {
     }),
   revealInFinder: (id: number) =>
     request<{ ok: boolean; path: string }>(`/api/assets/${id}/reveal`, { method: 'POST' }),
+  getAgentProviders: () => request<AgentProvider[]>('/api/agent/providers'),
+  saveAgentProvider: (body: Record<string, unknown>) =>
+    request<{ ok: boolean; id: number }>('/api/agent/providers', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteAgentProvider: (id: number) =>
+    request<{ ok: boolean }>(`/api/agent/providers/${id}`, { method: 'DELETE' }),
+  agentChat: (body: { message: string; provider_id?: number; history?: { role: string; content: string }[] }) =>
+    request<AgentChatResp>('/api/agent/chat', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getPendingDeletes: () => request<PendingDeleteItem[]>('/api/pending-deletes'),
+  stagePendingDelete: (asset_ids: number[], reason: string, requested_by = 'user') =>
+    request<{ ok: boolean; staged_count: number }>('/api/pending-deletes/stage', {
+      method: 'POST',
+      body: JSON.stringify({ asset_ids, reason, requested_by }),
+    }),
+  restorePendingDelete: (pendingId: number) =>
+    request<{ ok: boolean; restored_path: string }>(`/api/pending-deletes/${pendingId}/restore`, {
+      method: 'POST',
+    }),
+  openTrashFolder: () => request<{ ok: boolean; path: string }>('/api/pending-deletes/open-trash', { method: 'POST' }),
   getAssets: (params: Record<string, string | number | boolean | undefined>) => {
     const sp = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {

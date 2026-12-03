@@ -17,6 +17,7 @@ pub struct SummaryStats {
     pub final_assets: i64,
     pub untagged_assets: i64,
     pub duplicate_assets: i64,
+    pub pending_delete_assets: i64,
     pub total_aliases: i64,
     pub duplicate_copies: i64,
     pub total_characters: i64,
@@ -298,4 +299,77 @@ pub struct BuildPackReq {
     pub ultrawide_asset_id: Option<i64>,
     pub brand: Option<String>,
     pub store_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentProvider {
+    pub id: i64,
+    pub name: String,
+    pub provider_kind: String, // openai | anthropic | gemini | deepseek | kimi | glm | minimax | opencode | custom
+    pub api_format: String,    // openai_compat | anthropic
+    pub base_url: String,
+    pub model: String,
+    pub has_api_key: bool,
+    pub api_key_masked: String,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveAgentProviderReq {
+    pub id: Option<i64>,
+    pub name: String,
+    pub provider_kind: String,
+    pub api_format: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub is_active: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingDeleteItem {
+    pub id: i64,
+    pub asset_id: i64,
+    pub filename: String,
+    pub thumb_url: String,
+    pub original_path: String,
+    pub trash_path: String,
+    pub reason: String,
+    pub requested_by: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AgentChatReq {
+    pub message: String,
+    pub provider_id: Option<i64>,
+    pub history: Option<Vec<AgentChatMessage>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentToolTrace {
+    pub tool: String,
+    pub args: serde_json::Value,
+    pub result_summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentChatResp {
+    pub reply: String,
+    pub provider_name: String,
+    pub model: String,
+    pub tool_traces: Vec<AgentToolTrace>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StageDeleteReq {
+    pub asset_ids: Vec<i64>,
+    pub reason: String,
+    pub requested_by: Option<String>,
 }

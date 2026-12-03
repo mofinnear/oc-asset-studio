@@ -50,7 +50,16 @@ import type {
   TemplateEntityItem,
   WorkspaceTemplate,
 } from '../types';
-import { ContextMenu, ContextMenuItem, FolderTransferModal, RenameModal } from './ContextMenu';
+import {
+  BatchRenameModal,
+  BRIDGE_COLOR_LABELS,
+  colorLabelHex,
+  CompareReviewModal,
+  ContextMenu,
+  ContextMenuItem,
+  FolderTransferModal,
+  RenameModal,
+} from './ContextMenu';
 
 interface Props {
   summary: SummaryStats | null;
@@ -162,13 +171,17 @@ export const LibraryView: React.FC<Props> = ({
   const [noteInput, setNoteInput] = useState('');
   const [newPrompt, setNewPrompt] = useState('');
 
-  // Quick Look Lightbox
+  // Quick Look Lightbox + Loupe Zoom
   const [lightboxId, setLightboxId] = useState<number | null>(null);
+  const [lightboxZoom, setLightboxZoom] = useState<number>(1);
   const searchRef = useRef<HTMLInputElement>(null);
 
-  // Adobe Bridge-style Context Menu & File Action Modals
+  // Adobe Bridge-style Color Label filter, Context Menu & File Action Modals
+  const [activeColorLabel, setActiveColorLabel] = useState<string>('');
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; asset: AssetItem } | null>(null);
   const [renameTarget, setRenameTarget] = useState<AssetItem | null>(null);
+  const [batchRenameAssets, setBatchRenameAssets] = useState<AssetItem[] | null>(null);
+  const [compareAssets, setCompareAssets] = useState<AssetItem[] | null>(null);
   const [transferModal, setTransferModal] = useState<{ mode: 'move' | 'copy'; assets: AssetItem[] } | null>(null);
   const [quickDirs, setQuickDirs] = useState<{ label: string; path: string }[]>([]);
 
@@ -260,6 +273,7 @@ export const LibraryView: React.FC<Props> = ({
         tag_id: activeTagId ?? undefined,
         ai_tag: activeAiTag || undefined,
         color: activeColor || undefined,
+        color_label: activeColorLabel || undefined,
         media_kind: mediaKind,
         asset_type: assetType,
         engine,
@@ -310,6 +324,7 @@ export const LibraryView: React.FC<Props> = ({
     activeTagId,
     activeAiTag,
     activeColor,
+    activeColorLabel,
     mediaKind,
     assetType,
     engine,
@@ -381,6 +396,23 @@ export const LibraryView: React.FC<Props> = ({
         return;
       }
 
+      if (activeId && ['6', '7', '8', '9', '0'].includes(e.key)) {
+        const map: Record<string, { key: string; label: string }> = {
+          '6': { key: 'red', label: '红色 · 需修改' },
+          '7': { key: 'yellow', label: '黄色 · 待定' },
+          '8': { key: 'green', label: '绿色 · 已通过' },
+          '9': { key: 'blue', label: '蓝色 · 复核' },
+          '0': { key: '', label: '已清除颜色标签' },
+        };
+        const chosen = map[e.key];
+        api.updateAsset(activeId, { color_label: chosen.key }).then((d) => {
+          setDetail(d);
+          loadAssets();
+          onNotify(chosen.key ? `已标色：${chosen.label}` : chosen.label);
+        });
+        return;
+      }
+
       if (activeId && e.key.toLowerCase() === 'f') {
         const nextStatus = detail?.asset.status === 'final' ? 'draft' : 'final';
         api.updateAsset(activeId, { status: nextStatus }).then((d) => {
@@ -425,7 +457,14 @@ export const LibraryView: React.FC<Props> = ({
     setCtxMenu({ x: e.clientX, y: e.clientY, asset: a });
   };
 
-  const buildLibraryContextMenu = (asset: AssetItem): { header: string; items: ContextMenuItem[]; ratingBar: { current: number; onRate: (r: number) => void } } => {
+  const buildLibraryContextMenu = (
+    asset: AssetItem
+  ): {
+    header: string;
+    items: ContextMenuItem[];
+    ratingBar: { current: number; onRate: (r: number) => void };
+    colorLabelBar: { current: string; onSelect: (label: string) => void };
+  } => {
     const targetAssets =
       checkedIds.length > 1 && checkedIds.includes(asset.id)
         ? items.filter((it) => checkedIds.includes(it.id))
@@ -474,13 +513,22 @@ export const LibraryView: React.FC<Props> = ({
       },
       {
         id: 'rename',
-        label: '重命名…',
+        label: isMulti ? `批量重命名 (${targetAssets.length} 项)…` : '重命名…',
         icon: '✏️',
-        shortcut: 'F2',
+        shortcut: isMulti ? '' : 'F2',
         dividerBefore: true,
-        disabled: isMulti,
-        onClick: () => setRenameTarget(asset),
+        onClick: () => (isMulti ? setBatchRenameAssets(targetAssets) : setRenameTarget(asset)),
       },
+      ...(targetAssets.length >= 2 && targetAssets.length <= 4
+        ? [
+            {
+              id: 'compare-review',
+              label: `审片并排对比 (${targetAssets.length} 张)`,
+              icon: '⚖️',
+              onClick: () => setCompareAssets(targetAssets),
+            },
+          ]
+        : []),
       {
         id: 'duplicate',
         label: '创建副本',
@@ -632,6 +680,23 @@ export const LibraryView: React.FC<Props> = ({
             onNotify(rating === 0 ? '已清除评分' : `已评 ${rating} ★`);
           } catch (err) {
             onNotify(`评分失败: ${err}`);
+          }
+        },
+      },
+      colorLabelBar: {
+        current: asset.color_label || '',
+        onSelect: async (color_label) => {
+          try {
+            if (isMulti) {
+              await api.batchUpdateAssets({ asset_ids: targetIds, color_label });
+            } else {
+              const d = await api.updateAsset(asset.id, { color_label });
+              if (activeId === asset.id) setDetail(d);
+            }
+            loadAssets();
+            onNotify(color_label ? '已更新颜色标签' : '已清除颜色标签');
+          } catch (err) {
+            onNotify(`标色失败: ${err}`);
           }
         },
       },
@@ -1211,6 +1276,40 @@ export const LibraryView: React.FC<Props> = ({
                 ))}
             </div>
           )}
+
+          {/* Adobe Bridge Color Labels Filter */}
+          <div className="sidebar-section">
+            <div className="sidebar-heading-btn" style={{ cursor: 'default' }}>
+              <span>颜色标签 (6-9)</span>
+              {activeColorLabel && (
+                <button
+                  onClick={() => setActiveColorLabel('')}
+                  style={{ fontSize: 10, color: 'var(--accent)', background: 'none', border: 'none', cursor: 'pointer' }}
+                >
+                  清除
+                </button>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: 7, padding: '4px 10px 8px', alignItems: 'center' }}>
+              {BRIDGE_COLOR_LABELS.map((c) => (
+                <button
+                  key={c.key}
+                  title={c.shortcut ? `${c.name} (快捷键 ${c.shortcut})` : c.name}
+                  onClick={() => setActiveColorLabel(activeColorLabel === c.key ? '' : c.key)}
+                  style={{
+                    width: 18,
+                    height: 18,
+                    borderRadius: '50%',
+                    background: c.hex,
+                    border: activeColorLabel === c.key ? '2px solid #fff' : '1px solid rgba(255,255,255,0.2)',
+                    boxShadow: activeColorLabel === c.key ? `0 0 0 2px ${c.hex}55` : 'none',
+                    cursor: 'pointer',
+                    opacity: !activeColorLabel || activeColorLabel === c.key ? 1 : 0.35,
+                  }}
+                />
+              ))}
+            </div>
+          </div>
         </aside>
       )}
 
@@ -1643,8 +1742,19 @@ export const LibraryView: React.FC<Props> = ({
                         )}
                       </div>
                       <div className="dam-tile-footer">
-                        <div className="dam-tile-name" title={a.filename}>
-                          {a.filename}
+                        <div className="dam-tile-name" title={a.filename} style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                          {colorLabelHex(a.color_label) && (
+                            <span
+                              style={{
+                                width: 7,
+                                height: 7,
+                                borderRadius: '50%',
+                                background: colorLabelHex(a.color_label)!,
+                                flexShrink: 0,
+                              }}
+                            />
+                          )}
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{a.filename}</span>
                         </div>
                         <div className="dam-tile-sub">
                           <span>{a.characters[0]?.name_zh || a.aspect_ratio}</span>
@@ -1735,9 +1845,25 @@ export const LibraryView: React.FC<Props> = ({
               <Sparkles size={12} /> {aiTagging ? '识图中...' : 'AI 识图'}
             </button>
 
-            {checkedIds.length === 2 && (
-              <button className="btn btn-primary btn-sm" onClick={() => onOpenLineage(checkedIds[1], checkedIds[0])}>
-                <GitBranch size={12} /> 对比
+            <button
+              className="btn btn-sm"
+              onClick={() => {
+                const selected = items.filter((it) => checkedIds.includes(it.id));
+                if (selected.length > 0) setBatchRenameAssets(selected);
+              }}
+            >
+              批量重命名
+            </button>
+
+            {checkedIds.length >= 2 && checkedIds.length <= 4 && (
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  const selected = items.filter((it) => checkedIds.includes(it.id));
+                  if (selected.length >= 2) setCompareAssets(selected);
+                }}
+              >
+                <GitBranch size={12} /> 审片对比 ({checkedIds.length})
               </button>
             )}
 
@@ -2280,7 +2406,42 @@ export const LibraryView: React.FC<Props> = ({
             >
               <ChevronLeft size={22} />
             </button>
-            <img src={lightboxAsset.raw_url} alt={lightboxAsset.filename} />
+            <div
+              style={{ flex: 1, overflow: 'auto', display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative' }}
+              onWheel={(e) => {
+                e.preventDefault();
+                setLightboxZoom((z) => Math.min(4, Math.max(0.5, Number((z + (e.deltaY < 0 ? 0.2 : -0.2)).toFixed(2)))));
+              }}
+            >
+              <img
+                src={lightboxAsset.raw_url}
+                alt={lightboxAsset.filename}
+                style={{ transform: `scale(${lightboxZoom})`, transition: 'transform 100ms ease', cursor: lightboxZoom > 1 ? 'zoom-out' : 'zoom-in' }}
+                onClick={() => setLightboxZoom((z) => (z > 1 ? 1 : 2))}
+              />
+              <div
+                style={{
+                  position: 'fixed',
+                  bottom: 22,
+                  left: '50%',
+                  transform: 'translateX(-50%)',
+                  display: 'flex',
+                  gap: 6,
+                  padding: '5px 10px',
+                  borderRadius: 999,
+                  background: 'rgba(15,18,26,0.88)',
+                  border: '1px solid rgba(255,255,255,0.14)',
+                  fontSize: 12,
+                  zIndex: 110,
+                }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button className="btn btn-sm" onClick={() => setLightboxZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}>−</button>
+                <span className="mono" style={{ padding: '0 6px', lineHeight: '24px' }}>{Math.round(lightboxZoom * 100)}%</span>
+                <button className="btn btn-sm" onClick={() => setLightboxZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}>+</button>
+                <button className="btn btn-sm" onClick={() => setLightboxZoom(1)}>适配</button>
+              </div>
+            </div>
             <button
               className="lightbox-nav"
               style={{ right: 20 }}
@@ -2290,6 +2451,7 @@ export const LibraryView: React.FC<Props> = ({
                   const id = items[idx + 1].id;
                   loadDetail(id);
                   setLightboxId(id);
+                  setLightboxZoom(1);
                 }
               }}
             >
@@ -2307,10 +2469,48 @@ export const LibraryView: React.FC<Props> = ({
             header={cfg.header}
             items={cfg.items}
             ratingBar={cfg.ratingBar}
+            colorLabelBar={cfg.colorLabelBar}
             onClose={() => setCtxMenu(null)}
           />
         );
       })()}
+
+      {batchRenameAssets && (
+        <BatchRenameModal
+          items={batchRenameAssets.map((a) => ({ path: a.primary_path, filename: a.filename }))}
+          onConfirm={async (renames) => {
+            try {
+              const res = await api.batchRenameFs(renames);
+              loadAssets();
+              onRefreshAll();
+              onNotify(`批量重命名完成：成功 ${res.renamed_count} 项${res.errors.length ? `，失败 ${res.errors.length} 项` : ''}`);
+            } catch (err) {
+              onNotify(`批量重命名失败: ${err}`);
+            }
+          }}
+          onClose={() => setBatchRenameAssets(null)}
+        />
+      )}
+
+      {compareAssets && (
+        <CompareReviewModal
+          items={compareAssets.map((c) => items.find((i) => i.id === c.id) || c)}
+          onRate={async (id, rating) => {
+            await api.updateAsset(id, { rating });
+            loadAssets();
+          }}
+          onColorLabel={async (id, color_label) => {
+            await api.updateAsset(id, { color_label });
+            loadAssets();
+          }}
+          onToggleFinal={async (id, cur) => {
+            await api.updateAsset(id, { status: cur === 'final' ? 'draft' : 'final' });
+            loadAssets();
+            onRefreshAll();
+          }}
+          onClose={() => setCompareAssets(null)}
+        />
+      )}
 
       {renameTarget && (
         <RenameModal

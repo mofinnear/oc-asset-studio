@@ -151,6 +151,7 @@ pub struct AssetItem {
     pub engine: String,
     pub status: String,
     pub rating: i64,
+    pub color_label: String,
     pub stack_key: String,
     pub version_num: i64,
     pub stack_count: i64,
@@ -220,6 +221,7 @@ pub struct UpdateAssetReq {
     pub engine: Option<String>,
     pub status: Option<String>,
     pub rating: Option<i64>,
+    pub color_label: Option<String>,
     pub stack_key: Option<String>,
     pub version_num: Option<i64>,
     pub iteration_note: Option<String>,
@@ -264,6 +266,7 @@ pub struct BatchUpdateReq {
     pub add_character_ids: Option<Vec<i64>>,
     pub status: Option<String>,
     pub rating: Option<i64>,
+    pub color_label: Option<String>,
     pub asset_type: Option<String>,
     pub stack_key: Option<String>,
 }

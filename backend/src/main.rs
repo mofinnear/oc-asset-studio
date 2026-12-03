@@ -19,9 +19,10 @@ use oc_asset_studio::db::{
     query_assets, rebuild_fts, utc_now_iso, AssetFilter,
 };
 use oc_asset_studio::fs_browser::{
-    add_folder_to_library, annotate_fs_file, browse_directory, copy_fs_entries, duplicate_fs_entry,
-    export_directory_manifest, get_or_create_fs_thumb, list_os_roots, move_fs_entries,
-    open_path_with_os, rename_fs_entry, reveal_path_in_os, stage_delete_fs_file, FsAnnotateReq,
+    add_folder_to_library, annotate_fs_file, batch_rename_fs_entries, browse_directory,
+    copy_fs_entries, duplicate_fs_entry, export_directory_manifest, get_or_create_fs_thumb,
+    list_os_roots, move_fs_entries, open_path_with_os, rename_fs_entry, reveal_path_in_os,
+    stage_delete_fs_file, BatchRenameItem, FsAnnotateReq,
 };
 use oc_asset_studio::models::{
     AddAiTagReq, AddLineageReq, AddPromptReq, AddScanRootReq, AgentChatReq, BatchAiTagReq,
@@ -83,6 +84,7 @@ struct AssetsQuery {
     collection_id: Option<i64>,
     smart_view: Option<String>,
     color: Option<String>,
+    color_label: Option<String>,
     sort: Option<String>,
     entity_id: Option<i64>,
     media_kind: Option<String>,
@@ -106,6 +108,7 @@ async fn api_assets(Query(q): Query<AssetsQuery>) -> Response {
         collection_id: q.collection_id,
         smart_view: q.smart_view,
         color: q.color,
+        color_label: q.color_label,
         sort: q.sort,
         entity_id: q.entity_id,
         media_kind: q.media_kind,
@@ -163,6 +166,9 @@ async fn api_update_asset(AxumPath(id): AxumPath<i64>, Json(req): Json<UpdateAss
         }
         if let Some(v) = req.rating {
             conn.execute("UPDATE assets SET rating=?1, updated_at=?2 WHERE id=?3", params![v.clamp(0, 5), now, id])?;
+        }
+        if let Some(v) = req.color_label {
+            conn.execute("UPDATE assets SET color_label=?1, updated_at=?2 WHERE id=?3", params![v.trim(), now, id])?;
         }
         if let Some(v) = req.stack_key {
             conn.execute("UPDATE assets SET stack_key=?1, manual_locked=1, updated_at=?2 WHERE id=?3", params![v, now, id])?;
@@ -956,6 +962,9 @@ async fn api_batch_update(Json(req): Json<BatchUpdateReq>) -> Response {
             if let Some(r) = req.rating {
                 conn.execute("UPDATE assets SET rating=?1, updated_at=?2 WHERE id=?3", params![r.clamp(0, 5), now, aid])?;
             }
+            if let Some(ref cl) = req.color_label {
+                conn.execute("UPDATE assets SET color_label=?1, updated_at=?2 WHERE id=?3", params![cl.trim(), now, aid])?;
+            }
             if let Some(ref at) = req.asset_type {
                 if !at.is_empty() {
                     conn.execute("UPDATE assets SET asset_type=?1, manual_locked=1, updated_at=?2 WHERE id=?3", params![at, now, aid])?;
@@ -1186,6 +1195,19 @@ async fn api_fs_copy(Json(body): Json<FsTransferBody>) -> Response {
 
 async fn api_fs_move(Json(body): Json<FsTransferBody>) -> Response {
     match tokio::task::spawn_blocking(move || move_fs_entries(&body.paths, &body.dest_dir)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FsBatchRenameBody {
+    items: Vec<BatchRenameItem>,
+}
+
+async fn api_fs_batch_rename(Json(body): Json<FsBatchRenameBody>) -> Response {
+    match tokio::task::spawn_blocking(move || batch_rename_fs_entries(&body.items)).await {
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1882,6 +1904,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/fs/duplicate", post(api_fs_duplicate))
         .route("/api/fs/copy", post(api_fs_copy))
         .route("/api/fs/move", post(api_fs_move))
+        .route("/api/fs/batch-rename", post(api_fs_batch_rename))
         .route("/api/lineage/{id}", get(api_lineage))
         .route("/api/lineage", post(api_add_lineage))
         .route("/api/lineage/{id}", delete(api_delete_lineage))

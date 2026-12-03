@@ -196,6 +196,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ paths, dest_dir }),
     }),
+  batchRenameFs: (items: { path: string; new_name: string }[]) =>
+    request<{ ok: boolean; renamed_count: number; errors: string[] }>('/api/fs/batch-rename', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    }),
   syncFsManifest: (path: string) =>
     request<{ ok: boolean; manifest_path: string; count: number }>('/api/fs/sync-manifest', {
       method: 'POST',

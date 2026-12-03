@@ -32,7 +32,7 @@ import {
 } from 'lucide-react';
 import { api, type FsEntry } from '../api';
 import { t, type Lang } from '../i18n';
-import { ContextMenu, ContextMenuItem, FolderTransferModal, RenameModal } from './ContextMenu';
+import { BatchRenameModal, ContextMenu, ContextMenuItem, FolderTransferModal, RenameModal } from './ContextMenu';
 
 interface Props {
   lang: Lang;
@@ -76,6 +76,9 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
   const [showRight, setShowRight] = useState(true);
 
   const [selected, setSelected] = useState<FsEntry | null>(null);
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const [filterText, setFilterText] = useState('');
+  const [sortBy, setSortBy] = useState<'name' | 'mtime' | 'size' | 'ext' | 'rating'>('name');
   const [textPreview, setTextPreview] = useState<string>('');
   const [tagDraft, setTagDraft] = useState<string>('');
 
@@ -87,26 +90,85 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
     | null
   >(null);
   const [renameTarget, setRenameTarget] = useState<FsEntry | null>(null);
+  const [batchRenameEntries, setBatchRenameEntries] = useState<FsEntry[] | null>(null);
   const [transferModal, setTransferModal] = useState<{ mode: 'move' | 'copy'; entries: FsEntry[] } | null>(null);
+
+  const visibleFolders = React.useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    const list = q ? folders.filter((f) => f.name.toLowerCase().includes(q)) : [...folders];
+    return list.sort((a, b) =>
+      sortBy === 'mtime' ? b.modified_at.localeCompare(a.modified_at) : a.name.localeCompare(b.name, undefined, { numeric: true })
+    );
+  }, [folders, filterText, sortBy]);
+
+  const visibleFiles = React.useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    const list = q
+      ? files.filter(
+          (f) =>
+            f.name.toLowerCase().includes(q) ||
+            f.ext.toLowerCase().includes(q) ||
+            f.tags.some((tg) => tg.toLowerCase().includes(q))
+        )
+      : [...files];
+    return list.sort((a, b) => {
+      if (sortBy === 'mtime') return b.modified_at.localeCompare(a.modified_at);
+      if (sortBy === 'size') return b.size - a.size;
+      if (sortBy === 'ext') return a.ext.localeCompare(b.ext) || a.name.localeCompare(b.name);
+      if (sortBy === 'rating') return b.rating - a.rating || a.name.localeCompare(b.name);
+      return a.name.localeCompare(b.name, undefined, { numeric: true });
+    });
+  }, [files, filterText, sortBy]);
+
+  const handleFileClick = (f: FsEntry, e: React.MouseEvent) => {
+    setSelected(f);
+    if (e.metaKey || e.ctrlKey) {
+      setSelectedPaths((prev) => (prev.includes(f.path) ? prev.filter((p) => p !== f.path) : [...prev, f.path]));
+    } else if (e.shiftKey && selected) {
+      const i1 = visibleFiles.findIndex((x) => x.path === selected.path);
+      const i2 = visibleFiles.findIndex((x) => x.path === f.path);
+      if (i1 >= 0 && i2 >= 0) {
+        const [s, en] = i1 < i2 ? [i1, i2] : [i2, i1];
+        setSelectedPaths(visibleFiles.slice(s, en + 1).map((x) => x.path));
+      }
+    } else {
+      setSelectedPaths([f.path]);
+    }
+  };
+
+  useEffect(() => {
+    setSelectedPaths([]);
+  }, [currentPath]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-      if (!selected) return;
-      if (e.key === 'F2') {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
         e.preventDefault();
-        setRenameTarget(selected);
+        setSelectedPaths(visibleFiles.map((f) => f.path));
+        return;
+      }
+      if (!selected && selectedPaths.length === 0) return;
+      if (e.key === 'F2' && selected) {
+        e.preventDefault();
+        if (selectedPaths.length > 1) {
+          setBatchRenameEntries(visibleFiles.filter((f) => selectedPaths.includes(f.path)));
+        } else {
+          setRenameTarget(selected);
+        }
       } else if (e.key === 'Delete' || (e.key === 'Backspace' && (e.metaKey || e.ctrlKey))) {
         e.preventDefault();
-        if (window.confirm(`确认将「${selected.name}」安全移入待删除区（99_待删除）？\n（不会直接真删除，随时可还原）`)) {
-          api
-            .stageDeleteFs(selected.path, 'Bridge 快捷键移入待删')
+        const targets = selectedPaths.length > 0 ? selectedPaths : selected ? [selected.path] : [];
+        if (targets.length === 0) return;
+        if (window.confirm(`确认将选中的 ${targets.length} 项安全移入待删除区（99_待删除）？\n（不会直接真删除，随时可还原）`)) {
+          Promise.all(targets.map((p) => api.stageDeleteFs(p, 'Bridge 快捷键移入待删')))
             .then(() => {
               setSelected(null);
+              setSelectedPaths([]);
               navigateTo(currentPath, false);
               onRefreshLibrary();
-              onNotify(`已将「${selected.name}」安全移入待删除区`);
+              onNotify(`已将 ${targets.length} 项安全移入待删除区`);
             })
             .catch((err) => onNotify(`移入待删除区失败: ${err}`));
         }
@@ -114,12 +176,15 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selected, currentPath]);
+  }, [selected, selectedPaths, visibleFiles, currentPath]);
 
   const openFileCtx = (f: FsEntry, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     setSelected(f);
+    if (!selectedPaths.includes(f.path)) {
+      setSelectedPaths([f.path]);
+    }
     setCtxMenu({ kind: 'file', x: e.clientX, y: e.clientY, entry: f });
   };
 
@@ -420,25 +485,29 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
       )}
 
       <section className="dam-center">
-        <div className="dam-toolbar" style={{ justifyContent: 'space-between', padding: '7px 12px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 4, flex: 1, minWidth: 0 }}>
-            <button className="icon-btn" onClick={() => setShowLeft((v) => !v)}>
+        <div
+          className="dam-toolbar"
+          style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6, padding: '7px 12px', height: 'auto' }}
+        >
+          {/* Row 1: Navigation & Breadcrumbs */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, width: '100%', minWidth: 0 }}>
+            <button className="icon-btn" onClick={() => setShowLeft((v) => !v)} style={{ flexShrink: 0 }}>
               {showLeft ? <PanelLeftClose size={15} /> : <PanelLeftOpen size={15} />}
             </button>
-            <button className="icon-btn" onClick={handleBack} disabled={histIdx <= 0}>
+            <button className="icon-btn" onClick={handleBack} disabled={histIdx <= 0} style={{ flexShrink: 0 }}>
               <ArrowLeft size={14} />
             </button>
-            <button className="icon-btn" onClick={handleForward} disabled={histIdx >= history.length - 1}>
+            <button className="icon-btn" onClick={handleForward} disabled={histIdx >= history.length - 1} style={{ flexShrink: 0 }}>
               <ArrowRight size={14} />
             </button>
-            <button className="icon-btn" onClick={() => parentPath && navigateTo(parentPath)} disabled={!parentPath}>
+            <button className="icon-btn" onClick={() => parentPath && navigateTo(parentPath)} disabled={!parentPath} style={{ flexShrink: 0 }}>
               <ArrowUp size={14} />
             </button>
 
             {editingPath ? (
               <input
                 className="input mono"
-                style={{ flex: 1, padding: '4px 8px', fontSize: 12 }}
+                style={{ flex: 1, minWidth: 0, padding: '4px 8px', fontSize: 12 }}
                 value={pathInput}
                 onChange={(e) => setPathInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -493,55 +562,81 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                 ))}
               </div>
             )}
-          </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <button className="icon-btn" onClick={handleMkdir} title={t(lang, 'new_folder')}>
-              <FolderPlus size={14} />
-            </button>
-            <button
-              className={`icon-btn ${hasManifest ? 'active' : ''}`}
-              onClick={handleSyncManifest}
-              title={t(lang, 'sync_manifest')}
-            >
-              <FileCheck size={14} />
-            </button>
-            <button className="icon-btn" onClick={handleQuickIndex} title={t(lang, 'index_folder')}>
-              <Database size={14} />
-            </button>
-            <button className="icon-btn" onClick={() => navigateTo(currentPath, false)} title="刷新">
-              <RefreshCw size={13} />
-            </button>
-
-            <div className="segmented">
-              <button className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')} title={t(lang, 'view_grid')}>
-                <Grid size={13} />
-              </button>
-              <button className={viewMode === 'masonry' ? 'active' : ''} onClick={() => setViewMode('masonry')} title={t(lang, 'view_masonry')}>
-                <LayoutGrid size={13} />
-              </button>
-              <button className={viewMode === 'filmstrip' ? 'active' : ''} onClick={() => setViewMode('filmstrip')} title={t(lang, 'view_filmstrip')}>
-                <Film size={13} />
-              </button>
-              <button className={viewMode === 'list' ? 'active' : ''} onClick={() => setViewMode('list')} title={t(lang, 'view_list')}>
-                <List size={13} />
-              </button>
-            </div>
-
-            {(viewMode === 'grid' || viewMode === 'masonry') && (
-              <input
-                type="range"
-                min={140}
-                max={320}
-                value={tileSize}
-                onChange={(e) => setTileSize(Number(e.target.value))}
-                style={{ width: 64, accentColor: 'var(--accent)' }}
-              />
-            )}
-
-            <button className="icon-btn" onClick={() => setShowRight((v) => !v)}>
+            <button className="icon-btn" onClick={() => setShowRight((v) => !v)} style={{ flexShrink: 0 }}>
               {showRight ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
             </button>
+          </div>
+
+          {/* Row 2: Filter, Sort, Actions & View Switcher */}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+              <input
+                className="input"
+                style={{ width: 160, padding: '4px 8px', fontSize: 11.5 }}
+                placeholder="过滤当前目录…"
+                value={filterText}
+                onChange={(e) => setFilterText(e.target.value)}
+              />
+              <select
+                className="select"
+                style={{ padding: '4px 8px', fontSize: 11.5, minWidth: 82, whiteSpace: 'nowrap', flexShrink: 0 }}
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as any)}
+                title="排序方式"
+              >
+                <option value="name">名称</option>
+                <option value="mtime">修改时间</option>
+                <option value="size">大小</option>
+                <option value="ext">类型</option>
+                <option value="rating">星级</option>
+              </select>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button className="icon-btn" onClick={handleMkdir} title={t(lang, 'new_folder')}>
+                <FolderPlus size={14} />
+              </button>
+              <button
+                className={`icon-btn ${hasManifest ? 'active' : ''}`}
+                onClick={handleSyncManifest}
+                title={t(lang, 'sync_manifest')}
+              >
+                <FileCheck size={14} />
+              </button>
+              <button className="icon-btn" onClick={handleQuickIndex} title={t(lang, 'index_folder')}>
+                <Database size={14} />
+              </button>
+              <button className="icon-btn" onClick={() => navigateTo(currentPath, false)} title="刷新">
+                <RefreshCw size={13} />
+              </button>
+
+              <div className="segmented">
+                <button className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')} title={t(lang, 'view_grid')}>
+                  <Grid size={13} />
+                </button>
+                <button className={viewMode === 'masonry' ? 'active' : ''} onClick={() => setViewMode('masonry')} title={t(lang, 'view_masonry')}>
+                  <LayoutGrid size={13} />
+                </button>
+                <button className={viewMode === 'filmstrip' ? 'active' : ''} onClick={() => setViewMode('filmstrip')} title={t(lang, 'view_filmstrip')}>
+                  <Film size={13} />
+                </button>
+                <button className={viewMode === 'list' ? 'active' : ''} onClick={() => setViewMode('list')} title={t(lang, 'view_list')}>
+                  <List size={13} />
+                </button>
+              </div>
+
+              {(viewMode === 'grid' || viewMode === 'masonry') && (
+                <input
+                  type="range"
+                  min={140}
+                  max={320}
+                  value={tileSize}
+                  onChange={(e) => setTileSize(Number(e.target.value))}
+                  style={{ width: 64, accentColor: 'var(--accent)' }}
+                />
+              )}
+            </div>
           </div>
         </div>
 
@@ -551,7 +646,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
               {selected ? renderLargePreview(selected) : <div style={{ color: 'var(--text-dim)' }}>{t(lang, 'empty_dir')}</div>}
             </div>
             <div style={{ height: 140, borderTop: '1px solid var(--border)', background: 'var(--surface)', display: 'flex', gap: 8, padding: 10, overflowX: 'auto', alignItems: 'center' }}>
-              {folders.map((f) => (
+              {visibleFolders.map((f) => (
                 <div
                   key={f.path}
                   onDoubleClick={() => navigateTo(f.path)}
@@ -562,10 +657,10 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                   <div className="dam-tile-name" style={{ width: '100%', textAlign: 'center', fontSize: 11 }}>{f.name}</div>
                 </div>
               ))}
-              {files.map((f) => (
+              {visibleFiles.map((f) => (
                 <div
                   key={f.path}
-                  onClick={() => setSelected(f)}
+                  onClick={(e) => handleFileClick(f, e)}
                   onDoubleClick={() => api.openFsFile(f.path)}
                   onContextMenu={(e) => openFileCtx(f, e)}
                   style={{
@@ -575,7 +670,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                     borderRadius: 8,
                     overflow: 'hidden',
                     background: '#08090d',
-                    border: selected?.path === f.path ? '2px solid var(--accent)' : '1px solid var(--border)',
+                    border: selectedPaths.includes(f.path) || selected?.path === f.path ? '2px solid var(--accent)' : '1px solid var(--border)',
                     display: 'flex',
                     flexDirection: 'column',
                     cursor: 'pointer',
@@ -607,7 +702,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                 </tr>
               </thead>
               <tbody>
-                {folders.map((f) => (
+                {visibleFolders.map((f) => (
                   <tr
                     key={f.path}
                     onDoubleClick={() => navigateTo(f.path)}
@@ -624,15 +719,15 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                     <td style={{ padding: '7px 10px' }}>-</td>
                   </tr>
                 ))}
-                {files.map((f) => (
+                {visibleFiles.map((f) => (
                   <tr
                     key={f.path}
-                    onClick={() => setSelected(f)}
+                    onClick={(e) => handleFileClick(f, e)}
                     onDoubleClick={() => api.openFsFile(f.path)}
                     onContextMenu={(e) => openFileCtx(f, e)}
                     style={{
                       borderBottom: '1px solid rgba(255,255,255,0.04)',
-                      background: selected?.path === f.path ? 'rgba(103,232,249,0.09)' : 'transparent',
+                      background: selectedPaths.includes(f.path) || selected?.path === f.path ? 'rgba(103,232,249,0.09)' : 'transparent',
                       cursor: 'pointer',
                     }}
                   >
@@ -657,13 +752,14 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
         ) : (
           <div className="dam-canvas" onContextMenu={openBgCtx}>
             <div style={{ fontSize: 11.5, color: 'var(--text-dim)', marginBottom: 10 }}>
-              {loading ? '读取中...' : `${folders.length} ${t(lang, 'folders_count')} · ${files.length} ${t(lang, 'files_count')}`}
+              {loading ? '读取中...' : `${visibleFolders.length} ${t(lang, 'folders_count')} · ${visibleFiles.length} ${t(lang, 'files_count')}`}
+              {selectedPaths.length > 1 && ` · 已多选 ${selectedPaths.length} 项`}
               {hasManifest && ' · ✓ 已含 .studio-index.md'}
             </div>
 
-            {folders.length > 0 && (
+            {visibleFolders.length > 0 && (
               <div style={{ display: 'grid', gridTemplateColumns: `repeat(auto-fill, minmax(${Math.max(150, tileSize - 20)}px, 1fr))`, gap: 10, marginBottom: 16 }}>
-                {folders.map((f) => (
+                {visibleFolders.map((f) => (
                   <div
                     key={f.path}
                     onClick={() => navigateTo(f.path)}
@@ -694,11 +790,11 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                   : { gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))` }
               }
             >
-              {files.map((f) => (
+              {visibleFiles.map((f) => (
                 <div
                   key={f.path}
-                  className={`dam-tile ${selected?.path === f.path ? 'active' : ''}`}
-                  onClick={() => setSelected(f)}
+                  className={`dam-tile ${selected?.path === f.path ? 'active' : ''} ${selectedPaths.includes(f.path) ? 'checked' : ''}`}
+                  onClick={(e) => handleFileClick(f, e)}
                   onDoubleClick={() => api.openFsFile(f.path)}
                   onContextMenu={(e) => openFileCtx(f, e)}
                 >
@@ -846,31 +942,39 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
       {ctxMenu && (() => {
         if (ctxMenu.kind === 'file') {
           const f = ctxMenu.entry;
+          const batchEntries =
+            selectedPaths.length > 1 && selectedPaths.includes(f.path)
+              ? visibleFiles.filter((x) => selectedPaths.includes(x.path))
+              : [f];
+          const isMulti = batchEntries.length > 1;
           const items: ContextMenuItem[] = [
             {
               id: 'open',
               label: '用系统默认应用打开',
               icon: '↗',
+              disabled: isMulti,
               onClick: () => api.openFsFile(f.path),
             },
             {
               id: 'reveal',
               label: '在访达 / 资源管理器中显示',
               icon: '📂',
+              disabled: isMulti,
               onClick: () => api.revealFsPath(f.path),
             },
             {
               id: 'rename',
-              label: '重命名…',
+              label: isMulti ? `批量重命名 (${batchEntries.length} 项)…` : '重命名…',
               icon: '✏️',
               shortcut: 'F2',
               dividerBefore: true,
-              onClick: () => setRenameTarget(f),
+              onClick: () => (isMulti ? setBatchRenameEntries(batchEntries) : setRenameTarget(f)),
             },
             {
               id: 'duplicate',
               label: '创建副本',
               icon: '📄',
+              disabled: isMulti,
               onClick: async () => {
                 try {
                   const res = await api.duplicateFs(f.path);
@@ -884,23 +988,23 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
             },
             {
               id: 'move',
-              label: '移动到文件夹…',
+              label: isMulti ? `移动 ${batchEntries.length} 项到文件夹…` : '移动到文件夹…',
               icon: '📦',
-              onClick: () => setTransferModal({ mode: 'move', entries: [f] }),
+              onClick: () => setTransferModal({ mode: 'move', entries: batchEntries }),
             },
             {
               id: 'copy',
-              label: '复制到文件夹…',
+              label: isMulti ? `复制 ${batchEntries.length} 项到文件夹…` : '复制到文件夹…',
               icon: '📋',
-              onClick: () => setTransferModal({ mode: 'copy', entries: [f] }),
+              onClick: () => setTransferModal({ mode: 'copy', entries: batchEntries }),
             },
             {
               id: 'copy-path',
               label: '复制文件绝对路径',
               icon: '🔗',
               onClick: () => {
-                navigator.clipboard?.writeText(f.path);
-                onNotify('已复制文件路径');
+                navigator.clipboard?.writeText(batchEntries.map((x) => x.path).join('\n'));
+                onNotify(isMulti ? `已复制 ${batchEntries.length} 条路径` : '已复制文件路径');
               },
             },
             {
@@ -911,7 +1015,9 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
               onClick: async () => {
                 const nextStatus = f.status === 'final' ? 'draft' : 'final';
                 try {
-                  await api.annotateFs({ path: f.path, status: nextStatus, sync_manifest: hasManifest });
+                  await Promise.all(
+                    batchEntries.map((x) => api.annotateFs({ path: x.path, status: nextStatus, sync_manifest: hasManifest }))
+                  );
                   navigateTo(currentPath, false);
                   onRefreshLibrary();
                   onNotify(nextStatus === 'final' ? '已标记为精选定稿 ★' : '已取消定稿标记');
@@ -922,19 +1028,25 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
             },
             {
               id: 'safe-delete',
-              label: '移入待删除区（安全删除）',
+              label: isMulti ? `移入待删除区 (${batchEntries.length} 项)` : '移入待删除区（安全删除）',
               icon: '🗑️',
               shortcut: '⌘⌫',
               danger: true,
               dividerBefore: true,
               onClick: async () => {
-                if (!window.confirm(`确认将「${f.name}」安全移入待删除区（99_待删除）？\n（不会直接真删除，随时可还原）`)) return;
+                if (
+                  !window.confirm(
+                    `确认将 ${isMulti ? `选中的 ${batchEntries.length} 个文件` : `「${f.name}」`} 安全移入待删除区（99_待删除）？\n（不会直接真删除，随时可还原）`
+                  )
+                )
+                  return;
                 try {
-                  await api.stageDeleteFs(f.path, 'Bridge 右键菜单移入待删');
-                  if (selected?.path === f.path) setSelected(null);
+                  await Promise.all(batchEntries.map((x) => api.stageDeleteFs(x.path, 'Bridge 右键菜单移入待删')));
+                  setSelected(null);
+                  setSelectedPaths([]);
                   navigateTo(currentPath, false);
                   onRefreshLibrary();
-                  onNotify(`已安全移入待删除区：${f.name}`);
+                  onNotify(`已安全移入待删除区（${batchEntries.length} 项）`);
                 } catch (err) {
                   onNotify(`移入待删除区失败: ${err}`);
                 }
@@ -945,13 +1057,15 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
             <ContextMenu
               x={ctxMenu.x}
               y={ctxMenu.y}
-              header={f.name}
+              header={isMulti ? `已选中 ${batchEntries.length} 个文件` : f.name}
               items={items}
               ratingBar={{
                 current: f.rating,
                 onRate: async (rating) => {
                   try {
-                    await api.annotateFs({ path: f.path, rating, sync_manifest: hasManifest });
+                    await Promise.all(
+                      batchEntries.map((x) => api.annotateFs({ path: x.path, rating, sync_manifest: hasManifest }))
+                    );
                     navigateTo(currentPath, false);
                     onRefreshLibrary();
                     onNotify(rating === 0 ? '已清除评分' : `已评 ${rating} ★`);
@@ -1113,6 +1227,23 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
             }
           }}
           onClose={() => setTransferModal(null)}
+        />
+      )}
+      {batchRenameEntries && (
+        <BatchRenameModal
+          items={batchRenameEntries.map((e) => ({ path: e.path, filename: e.name }))}
+          onConfirm={async (renames) => {
+            try {
+              const res = await api.batchRenameFs(renames);
+              setSelectedPaths([]);
+              navigateTo(currentPath, false);
+              onRefreshLibrary();
+              onNotify(`批量重命名完成：成功 ${res.renamed_count} 项${res.errors.length ? `，失败 ${res.errors.length} 项` : ''}`);
+            } catch (err) {
+              onNotify(`批量重命名失败: ${err}`);
+            }
+          }}
+          onClose={() => setBatchRenameEntries(null)}
         />
       )}
     </div>

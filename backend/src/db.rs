@@ -278,6 +278,14 @@ pub fn init_db() -> Result<()> {
     if !has_media_kind {
         conn.execute("ALTER TABLE assets ADD COLUMN media_kind TEXT NOT NULL DEFAULT 'image'", [])?;
     }
+    let has_color_label: bool = conn
+        .prepare("PRAGMA table_info(assets)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|x| x.ok())
+        .any(|col| col == "color_label");
+    if !has_color_label {
+        conn.execute("ALTER TABLE assets ADD COLUMN color_label TEXT NOT NULL DEFAULT ''", [])?;
+    }
     let has_alias_mtime: bool = conn
         .prepare("PRAGMA table_info(asset_aliases)")?
         .query_map([], |r| r.get::<_, String>(1))?
@@ -973,7 +981,8 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
             a.created_at,
             (SELECT COUNT(*) FROM asset_aliases aa WHERE aa.asset_id = a.id AND aa.exists_on_disk = 1) AS alias_count,
             (SELECT COUNT(*) FROM prompt_records p WHERE p.asset_id = a.id) AS prompt_count,
-            COALESCE(a.media_kind, 'image') AS media_kind
+            COALESCE(a.media_kind, 'image') AS media_kind,
+            COALESCE(a.color_label, '') AS color_label
         FROM assets a
         WHERE a.is_removed = 0 AND a.id IN ({})
         ORDER BY (a.status = 'final') DESC, a.rating DESC, a.version_num DESC, a.created_at DESC
@@ -1009,6 +1018,7 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
                 engine: r.get(11)?,
                 status: r.get(12)?,
                 rating: r.get(13)?,
+                color_label: r.get(23)?,
                 stack_key,
                 version_num: r.get(15)?,
                 stack_count,
@@ -1039,6 +1049,7 @@ pub struct AssetFilter {
     pub collection_id: Option<i64>,
     pub smart_view: Option<String>,
     pub color: Option<String>,
+    pub color_label: Option<String>,
     pub sort: Option<String>,
     pub entity_id: Option<i64>,
     pub media_kind: Option<String>,
@@ -1172,6 +1183,12 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
             bind_vals.push(rusqlite::types::Value::Text(v.clone()));
         }
     }
+    if let Some(ref v) = filter.color_label {
+        if !v.is_empty() && v != "all" {
+            where_clauses.push("COALESCE(a.color_label, '') = ?".to_string());
+            bind_vals.push(rusqlite::types::Value::Text(v.clone()));
+        }
+    }
 
     if let Some(ref color_hex) = filter.color {
         let bkeys = neighbor_color_buckets(color_hex);
@@ -1227,7 +1244,8 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
             a.created_at,
             (SELECT COUNT(*) FROM asset_aliases aa WHERE aa.asset_id = a.id AND aa.exists_on_disk = 1) AS alias_count,
             (SELECT COUNT(*) FROM prompt_records p WHERE p.asset_id = a.id) AS prompt_count,
-            COALESCE(a.media_kind, 'image') AS media_kind
+            COALESCE(a.media_kind, 'image') AS media_kind,
+            COALESCE(a.color_label, '') AS color_label
         FROM assets a
         WHERE {}
         ORDER BY {}{}
@@ -1263,6 +1281,7 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
                 engine: r.get(11)?,
                 status: r.get(12)?,
                 rating: r.get(13)?,
+                color_label: r.get(23)?,
                 stack_key,
                 version_num: r.get(15)?,
                 stack_count,

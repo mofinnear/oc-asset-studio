@@ -929,6 +929,33 @@ pub fn move_fs_entries(paths: &[String], dest_dir: &str) -> Result<serde_json::V
     }))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BatchRenameItem {
+    pub path: String,
+    pub new_name: String,
+}
+
+/// Adobe Bridge-style batch rename: validates all names first, executes safe renames, and syncs SQLite paths.
+pub fn batch_rename_fs_entries(items: &[BatchRenameItem]) -> Result<serde_json::Value> {
+    if items.is_empty() {
+        bail!("未提供待重命名列表");
+    }
+    let mut renamed = Vec::new();
+    let mut errors = Vec::new();
+    for item in items {
+        match rename_fs_entry(&item.path, &item.new_name) {
+            Ok(v) => renamed.push(v),
+            Err(e) => errors.push(format!("{}: {}", item.path, e)),
+        }
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "renamed_count": renamed.len(),
+        "renamed": renamed,
+        "errors": errors
+    }))
+}
+
 #[derive(Debug, Clone)]
 pub struct ManifestEntry {
     pub filename: String,

@@ -187,6 +187,7 @@ export interface AssetItem {
   engine: string;
   status: string;
   rating: number;
+  color_label?: string;
   stack_key: string;
   version_num: number;
   stack_count: number;

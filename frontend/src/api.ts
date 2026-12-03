@@ -118,6 +118,22 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ template_slug, fields }),
     }),
+  getSyncProfiles: () =>
+    request<{ id: number; name: string; target_kind: string; endpoint: string; username: string; has_secret: boolean; last_synced_at: string | null }[]>('/api/sync/profiles'),
+  saveSyncProfile: (body: Record<string, unknown>) =>
+    request<{ ok: boolean; id: number }>('/api/sync/profiles', { method: 'POST', body: JSON.stringify(body) }),
+  deleteSyncProfile: (id: number) =>
+    request<{ ok: boolean }>(`/api/sync/profiles/${id}`, { method: 'DELETE' }),
+  syncPush: (profile_id: number, passphrase: string) =>
+    request<{ ok: boolean; cipher: string; encrypted_bytes: number; target: string; assets_in_snapshot: number }>('/api/sync/push', {
+      method: 'POST',
+      body: JSON.stringify({ profile_id, passphrase }),
+    }),
+  syncPull: (profile_id: number, passphrase: string) =>
+    request<{ ok: boolean; merged_tags: number; merged_collections: number; merged_templates: number; merged_assets: number }>('/api/sync/pull', {
+      method: 'POST',
+      body: JSON.stringify({ profile_id, passphrase }),
+    }),
   getPendingDeletes: () => request<PendingDeleteItem[]>('/api/pending-deletes'),
   stagePendingDelete: (asset_ids: number[], reason: string, requested_by = 'user') =>
     request<{ ok: boolean; staged_count: number }>('/api/pending-deletes/stage', {

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FolderPlus, Package, RefreshCw, CheckSquare } from 'lucide-react';
+import { FolderPlus, Package, RefreshCw, CheckSquare, ShieldCheck, CloudUpload, CloudDownload, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import type { AssetItem, CharacterItem, PackRecord, ScanRoot, ScanStats } from '../types';
 
@@ -31,18 +31,30 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
   const [packBrand, setPackBrand] = useState('NOCTURNE');
   const [packUrl, setPackUrl] = useState('');
 
+  // E2EE Cloud Sync state
+  const [syncProfiles, setSyncProfiles] = useState<{ id: number; name: string; target_kind: string; endpoint: string; username: string; has_secret: boolean; last_synced_at: string | null }[]>([]);
+  const [syncName, setSyncName] = useState('');
+  const [syncKind, setSyncKind] = useState('folder');
+  const [syncEndpoint, setSyncEndpoint] = useState('');
+  const [syncUser, setSyncUser] = useState('');
+  const [syncSecret, setSyncSecret] = useState('');
+  const [syncPassphrase, setSyncPassphrase] = useState('');
+  const [syncBusy, setSyncBusy] = useState(false);
+
   const loadData = async () => {
     try {
-      const [r, u, w, p] = await Promise.all([
+      const [r, u, w, p, sp] = await Promise.all([
         api.getScanRoots(),
         api.getAssets({ unclaimed_only: true, limit: 80 }),
         api.getAssets({ asset_type: 'wallpaper', status: 'final', limit: 80 }),
         api.getPacks(),
+        api.getSyncProfiles(),
       ]);
       setRoots(r);
       setUnclaimed(u.items);
       setFinalWallpapers(w.items);
       setPacks(p);
+      setSyncProfiles(sp);
       if (!packMasterId && w.items.length > 0) {
         setPackMasterId(String(w.items[0].id));
       }
@@ -172,6 +184,130 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
             </span>
           ))}
         </div>
+      </div>
+
+      {/* E2EE Cloud Sync Card */}
+      <div className="section-box">
+        <div className="section-label">
+          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <ShieldCheck size={14} color="var(--final)" />
+            端到端加密云同步（Argon2id + XChaCha20-Poly1305 · 零知识本地加密）
+          </span>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px 1.6fr 1fr 1fr auto', gap: 6 }}>
+          <input className="input" placeholder="目标名称（如 iCloud / 坚果云）" value={syncName} onChange={(e) => setSyncName(e.target.value)} />
+          <select className="select" value={syncKind} onChange={(e) => setSyncKind(e.target.value)}>
+            <option value="folder">同步文件夹 (iCloud/云盘)</option>
+            <option value="webdav">WebDAV (NAS/坚果云)</option>
+            <option value="http_s3">S3 / HTTP 网关</option>
+          </select>
+          <input className="input mono" placeholder="本地云盘路径 或 WebDAV/S3 URL" value={syncEndpoint} onChange={(e) => setSyncEndpoint(e.target.value)} />
+          <input className="input" placeholder="用户名 (可选)" value={syncUser} onChange={(e) => setSyncUser(e.target.value)} />
+          <input className="input" type="password" placeholder="密码/Token (可选)" value={syncSecret} onChange={(e) => setSyncSecret(e.target.value)} />
+          <button
+            className="btn btn-sm"
+            onClick={async () => {
+              if (!syncName.trim() || !syncEndpoint.trim()) return onNotify('请填写名称和目标路径/URL');
+              await api.saveSyncProfile({
+                name: syncName.trim(),
+                target_kind: syncKind,
+                endpoint: syncEndpoint.trim(),
+                username: syncUser.trim(),
+                secret: syncSecret.trim(),
+              });
+              setSyncName('');
+              setSyncEndpoint('');
+              setSyncUser('');
+              setSyncSecret('');
+              loadData();
+              onNotify('已添加加密云同步目标');
+            }}
+          >
+            添加目标
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <input
+            className="input mono"
+            type="password"
+            style={{ width: 320 }}
+            placeholder="输入主加密口令（永不落盘、永不上传云端）"
+            value={syncPassphrase}
+            onChange={(e) => setSyncPassphrase(e.target.value)}
+          />
+          <span style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
+            云端仅保存 .studio-sync.enc 密文，按 SHA-256 跨 macOS / Windows / Linux 无损合并标签、合集与自定义模板。
+          </span>
+        </div>
+
+        {syncProfiles.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {syncProfiles.map((sp) => (
+              <div key={sp.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 10px', borderRadius: 8, background: 'var(--bg)', border: '1px solid var(--border)', gap: 8 }}>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <b>{sp.name}</b>
+                    <span className="chip">{sp.target_kind}</span>
+                    {sp.last_synced_at && <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>上次同步：{sp.last_synced_at}</span>}
+                  </div>
+                  <div className="mono" style={{ color: 'var(--text-dim)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {sp.endpoint}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    className="btn btn-primary btn-sm"
+                    disabled={syncBusy || syncPassphrase.length < 4}
+                    onClick={async () => {
+                      setSyncBusy(true);
+                      try {
+                        const r = await api.syncPush(sp.id, syncPassphrase);
+                        onNotify(`加密推送成功 (${r.encrypted_bytes} B · ${r.cipher})`);
+                        loadData();
+                      } catch (e: any) {
+                        onNotify(`推送失败: ${e.message}`);
+                      } finally {
+                        setSyncBusy(false);
+                      }
+                    }}
+                  >
+                    <CloudUpload size={13} /> 加密推送
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    disabled={syncBusy || syncPassphrase.length < 4}
+                    onClick={async () => {
+                      setSyncBusy(true);
+                      try {
+                        const r = await api.syncPull(sp.id, syncPassphrase);
+                        onNotify(`解密合并成功：+${r.merged_tags} 标签，+${r.merged_collections} 合集，合并 ${r.merged_assets} 资产`);
+                        onRefreshAll();
+                        loadData();
+                      } catch (e: any) {
+                        onNotify(`拉取失败: ${e.message}`);
+                      } finally {
+                        setSyncBusy(false);
+                      }
+                    }}
+                  >
+                    <CloudDownload size={13} /> 解密拉取
+                  </button>
+                  <button
+                    className="icon-btn"
+                    onClick={async () => {
+                      await api.deleteSyncProfile(sp.id);
+                      loadData();
+                    }}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: '1.35fr 1fr', gap: 16 }}>

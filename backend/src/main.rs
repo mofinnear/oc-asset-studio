@@ -30,6 +30,10 @@ use oc_asset_studio::models::{
     SaveEntityReq, SaveTemplateReq, StageDeleteReq, UpdateAssetReq,
 };
 use oc_asset_studio::scanner::run_scan;
+use oc_asset_studio::sync::{
+    delete_sync_profile, list_sync_profiles, pull_encrypted_sync, push_encrypted_sync,
+    save_sync_profile, RunSyncReq, SaveSyncProfileReq,
+};
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1585,6 +1589,44 @@ async fn api_save_asset_custom_fields(
     }
 }
 
+async fn api_list_sync_profiles() -> Response {
+    match tokio::task::spawn_blocking(list_sync_profiles).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_save_sync_profile(Json(req): Json<SaveSyncProfileReq>) -> Response {
+    match tokio::task::spawn_blocking(move || save_sync_profile(req)).await {
+        Ok(Ok(id)) => Json(json!({ "ok": true, "id": id })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_delete_sync_profile(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || delete_sync_profile(id)).await {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_sync_push(Json(req): Json<RunSyncReq>) -> Response {
+    match push_encrypted_sync(req.profile_id, req.passphrase).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_sync_pull(Json(req): Json<RunSyncReq>) -> Response {
+    match pull_encrypted_sync(req.profile_id, req.passphrase).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_db()?;
@@ -1652,6 +1694,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/scan", post(api_trigger_scan))
         .route("/api/packs", get(api_list_packs))
         .route("/api/packs", post(api_build_pack))
+        .route("/api/sync/profiles", get(api_list_sync_profiles))
+        .route("/api/sync/profiles", post(api_save_sync_profile))
+        .route("/api/sync/profiles/{id}", delete(api_delete_sync_profile))
+        .route("/api/sync/push", post(api_sync_push))
+        .route("/api/sync/pull", post(api_sync_pull))
         .route("/media/thumb/{name}", get(media_thumb))
         .route("/media/raw/{id}", get(media_raw))
         .layer(cors);

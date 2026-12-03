@@ -8,8 +8,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::agent::stage_assets_for_deletion;
 use crate::config::thumb_dir;
-use crate::db::{open_conn, utc_now_iso};
+use crate::db::{open_conn, rebuild_fts, utc_now_iso};
+use crate::scanner::ensure_single_file_indexed;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FsRoot {
@@ -476,4 +478,154 @@ pub fn add_folder_to_library(dir_str: &str) -> Result<i64> {
     )?;
     let id: i64 = conn.query_row("SELECT id FROM scan_roots WHERE path = ?1", [&p_str], |r| r.get(0))?;
     Ok(id)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FsAnnotateReq {
+    pub path: String,
+    pub rating: Option<i64>,
+    pub status: Option<String>,
+    pub add_tag: Option<String>,
+    pub remove_tag: Option<String>,
+    pub iteration_note: Option<String>,
+    pub sync_manifest: Option<bool>,
+}
+
+/// Annotate ANY file directly from Bridge Explorer without moving/renaming it.
+/// Auto-registers the file in SQLite if not yet indexed, and updates `.studio-index.md` if present or requested.
+pub fn annotate_fs_file(req: FsAnnotateReq) -> Result<serde_json::Value> {
+    let target = fs::canonicalize(PathBuf::from(req.path.trim()))?;
+    if !target.is_file() {
+        bail!("文件不存在: {}", req.path);
+    }
+    let asset_id = ensure_single_file_indexed(&target)?;
+    let conn = open_conn()?;
+    let now = utc_now_iso();
+
+    if let Some(r) = req.rating {
+        conn.execute(
+            "UPDATE assets SET rating = ?1, manual_locked = 1, updated_at = ?2 WHERE id = ?3",
+            params![r.clamp(0, 5), now, asset_id],
+        )?;
+    }
+    if let Some(ref st) = req.status {
+        if !st.trim().is_empty() {
+            conn.execute(
+                "UPDATE assets SET status = ?1, manual_locked = 1, updated_at = ?2 WHERE id = ?3",
+                params![st.trim(), now, asset_id],
+            )?;
+        }
+    }
+    if let Some(ref note) = req.iteration_note {
+        conn.execute(
+            "UPDATE assets SET iteration_note = ?1, updated_at = ?2 WHERE id = ?3",
+            params![note.trim(), now, asset_id],
+        )?;
+    }
+    if let Some(ref tn) = req.add_tag {
+        let clean = tn.trim();
+        if !clean.is_empty() {
+            conn.execute(
+                "INSERT OR IGNORE INTO tags (name, color, group_name, created_at) VALUES (?1, '#67E8F9', '自定义', ?2)",
+                params![clean, now],
+            )?;
+            let tid: i64 = conn.query_row("SELECT id FROM tags WHERE name = ?1", [clean], |r| r.get(0))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)",
+                params![asset_id, tid],
+            )?;
+        }
+    }
+    if let Some(ref tn) = req.remove_tag {
+        let clean = tn.trim();
+        if !clean.is_empty() {
+            if let Ok(tid) = conn.query_row::<i64, _, _>("SELECT id FROM tags WHERE name = ?1", [clean], |r| r.get(0)) {
+                conn.execute(
+                    "DELETE FROM asset_tags WHERE asset_id = ?1 AND tag_id = ?2",
+                    params![asset_id, tid],
+                )?;
+            }
+        }
+    }
+    rebuild_fts(&conn)?;
+
+    let mut manifest_updated = false;
+    if let Some(parent) = target.parent() {
+        if req.sync_manifest.unwrap_or(false) || parent.join(".studio-index.md").exists() {
+            let _ = export_directory_manifest(&parent.to_string_lossy());
+            manifest_updated = true;
+        }
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "asset_id": asset_id,
+        "manifest_updated": manifest_updated
+    }))
+}
+
+/// Safely move any browsed file into `99_待删除/` (or `.studio-trash/`) — NEVER hard-delete!
+pub fn stage_delete_fs_file(path_str: &str, reason: &str) -> Result<serde_json::Value> {
+    let target = fs::canonicalize(PathBuf::from(path_str.trim()))?;
+    if !target.is_file() {
+        bail!("文件不存在: {}", path_str);
+    }
+    let asset_id = ensure_single_file_indexed(&target)?;
+    stage_assets_for_deletion(&[asset_id], reason, "Bridge文件浏览")
+}
+
+#[derive(Debug, Clone)]
+pub struct ManifestEntry {
+    pub filename: String,
+    pub status: String,
+    pub rating: i64,
+    pub tags: Vec<String>,
+    pub note: String,
+}
+
+/// Parse `.studio-index.md` inside a directory to restore metadata without modifying original files
+pub fn parse_directory_manifest(dir: &Path) -> HashMap<String, ManifestEntry> {
+    let mut map = HashMap::new();
+    let manifest_path = dir.join(".studio-index.md");
+    let Ok(text) = fs::read_to_string(&manifest_path) else {
+        return map;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') || trimmed.starts_with("| 原文件名") || trimmed.starts_with("| :---") {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('|').map(|s| s.trim()).collect();
+        // Leading/trailing empty strings from outer pipes => cols[1..=7]
+        if cols.len() < 8 {
+            continue;
+        }
+        let fname = cols[1].trim_matches('`').trim().to_string();
+        if fname.is_empty() {
+            continue;
+        }
+        let status = cols[3].to_string();
+        let rating = cols[4].chars().filter(|&c| c == '★').count() as i64;
+        let tags: Vec<String> = if cols[5] == "-" || cols[5].is_empty() {
+            vec![]
+        } else {
+            cols[5]
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        let note = if cols[7] == "-" { String::new() } else { cols[7].to_string() };
+        map.insert(
+            fname.clone(),
+            ManifestEntry {
+                filename: fname,
+                status,
+                rating,
+                tags,
+                note,
+            },
+        );
+    }
+    map
 }

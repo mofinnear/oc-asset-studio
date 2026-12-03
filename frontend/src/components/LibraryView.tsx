@@ -1,11 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Box,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Copy,
   Download,
+  FileAudio,
+  FileCode,
+  FileText,
+  FileVideo,
+  Film,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -14,6 +20,7 @@ import {
   Images,
   Layers,
   LayoutGrid,
+  List,
   Maximize2,
   PanelLeftClose,
   PanelLeftOpen,
@@ -45,6 +52,8 @@ interface Props {
   characters: CharacterItem[];
   tags: TagItem[];
   collections: CollectionItem[];
+  showCharacters: boolean;
+  workspacePreset: string;
   onOpenLineage: (assetId: number, compareId?: number) => void;
   onRefreshAll: () => void;
   onNotify: (msg: string) => void;
@@ -70,6 +79,8 @@ export const LibraryView: React.FC<Props> = ({
   characters,
   tags,
   collections,
+  showCharacters,
+  workspacePreset,
   onOpenLineage,
   onRefreshAll,
   onNotify,
@@ -98,13 +109,15 @@ export const LibraryView: React.FC<Props> = ({
   // Toolbar & Filter Popover state
   const [q, setQ] = useState('');
   const [showFilterPopover, setShowFilterPopover] = useState(false);
+  const [mediaKind, setMediaKind] = useState('all');
   const [assetType, setAssetType] = useState('all');
   const [engine, setEngine] = useState('all');
   const [aspectRatio, setAspectRatio] = useState('all');
   const [sort, setSort] = useState('default');
   const [collapseStacks, setCollapseStacks] = useState(true);
-  const [layoutMode, setLayoutMode] = useState<'masonry' | 'grid'>('masonry');
+  const [layoutMode, setLayoutMode] = useState<'masonry' | 'grid' | 'filmstrip' | 'list'>('masonry');
   const [tileSize, setTileSize] = useState(230);
+  const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
 
   // Create tag / collection inline state
   const [creatingCol, setCreatingCol] = useState(false);
@@ -131,6 +144,7 @@ export const LibraryView: React.FC<Props> = ({
   const searchRef = useRef<HTMLInputElement>(null);
 
   const activeFilterCount =
+    (mediaKind !== 'all' ? 1 : 0) +
     (assetType !== 'all' ? 1 : 0) +
     (engine !== 'all' ? 1 : 0) +
     (aspectRatio !== 'all' ? 1 : 0) +
@@ -166,6 +180,7 @@ export const LibraryView: React.FC<Props> = ({
         character_id: activeCharacterId ?? undefined,
         tag_id: activeTagId ?? undefined,
         color: activeColor || undefined,
+        media_kind: mediaKind,
         asset_type: assetType,
         engine,
         aspect_ratio: aspectRatio,
@@ -196,6 +211,7 @@ export const LibraryView: React.FC<Props> = ({
     activeCharacterId,
     activeTagId,
     activeColor,
+    mediaKind,
     assetType,
     engine,
     aspectRatio,
@@ -576,7 +592,27 @@ export const LibraryView: React.FC<Props> = ({
                     setActiveCollectionId(activeCollectionId === c.id ? null : c.id);
                     setSmartView('all');
                   }}
-                  style={{ cursor: 'pointer' }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOverTarget(`col:${c.id}`);
+                  }}
+                  onDragLeave={() => setDragOverTarget(null)}
+                  onDrop={async (e) => {
+                    e.preventDefault();
+                    setDragOverTarget(null);
+                    const raw = e.dataTransfer.getData('text/asset-ids');
+                    if (!raw) return;
+                    const ids: number[] = JSON.parse(raw);
+                    if (ids.length === 0) return;
+                    await api.batchUpdateAssets({ asset_ids: ids, add_collection_id: c.id });
+                    onNotify(`已拖入合集「${c.name}」（${ids.length} 项）`);
+                    loadAssets();
+                    onRefreshAll();
+                  }}
+                  style={{
+                    cursor: 'pointer',
+                    outline: dragOverTarget === `col:${c.id}` ? '1px dashed var(--accent)' : 'none',
+                  }}
                 >
                   <span className="sidebar-item-left">
                     <Folder size={13} color={c.color} />
@@ -602,6 +638,20 @@ export const LibraryView: React.FC<Props> = ({
                 <span>标签 ({tags.length})</span>
                 {openSec.tags ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
               </button>
+              {!showCharacters && (
+                <button
+                  className="icon-btn"
+                  style={{ width: 22, height: 22 }}
+                  onClick={async () => {
+                    const r = await api.applyPresetTags(workspacePreset);
+                    onNotify(`已载入行业标签组（新增 ${r.inserted} 个）`);
+                    onRefreshAll();
+                  }}
+                  title="一键载入当前行业推荐标签组"
+                >
+                  <Sparkles size={11} />
+                </button>
+              )}
               <button className="icon-btn" style={{ width: 22, height: 22 }} onClick={() => setCreatingTag((v) => !v)} title="新建标签">
                 <Plus size={12} />
               </button>
@@ -641,7 +691,27 @@ export const LibraryView: React.FC<Props> = ({
                     setActiveTagId(activeTagId === t.id ? null : t.id);
                     setSmartView('all');
                   }}
-                  style={{ cursor: 'pointer' }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOverTarget(`tag:${t.id}`);
+                  }}
+                  onDragLeave={() => setDragOverTarget(null)}
+                  onDrop={async (e) => {
+                    e.preventDefault();
+                    setDragOverTarget(null);
+                    const raw = e.dataTransfer.getData('text/asset-ids');
+                    if (!raw) return;
+                    const ids: number[] = JSON.parse(raw);
+                    if (ids.length === 0) return;
+                    await api.batchUpdateAssets({ asset_ids: ids, add_tag_ids: [t.id] });
+                    onNotify(`已贴上标签「#${t.name}」（${ids.length} 项）`);
+                    loadAssets();
+                    onRefreshAll();
+                  }}
+                  style={{
+                    cursor: 'pointer',
+                    outline: dragOverTarget === `tag:${t.id}` ? '1px dashed var(--accent)' : 'none',
+                  }}
                 >
                   <span className="sidebar-item-left">
                     <span className="color-dot" style={{ background: t.color }} />
@@ -681,37 +751,39 @@ export const LibraryView: React.FC<Props> = ({
             )}
           </div>
 
-          {/* Characters */}
-          <div className="sidebar-section">
-            <button
-              className="sidebar-heading-btn"
-              onClick={() => setOpenSec((s) => ({ ...s, chars: !s.chars }))}
-            >
-              <span>原创主角 ({characters.length})</span>
-              {openSec.chars ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-            </button>
-            {openSec.chars &&
-              characters.map((c) => (
-                <button
-                  key={c.id}
-                  className={`sidebar-item ${activeCharacterId === c.id ? 'active' : ''}`}
-                  onClick={() => {
-                    setActiveCharacterId(activeCharacterId === c.id ? null : c.id);
-                    setSmartView('all');
-                  }}
-                >
-                  <span className="sidebar-item-left">
-                    {c.canonical_thumb ? (
-                      <img className="char-avatar" src={c.canonical_thumb} alt={c.name_zh} />
-                    ) : (
-                      <span className="color-dot" style={{ background: 'var(--accent)' }} />
-                    )}
-                    <span className="sidebar-item-label">{c.code} {c.name_zh}</span>
-                  </span>
-                  <span className="sidebar-count">{c.total_assets}</span>
-                </button>
-              ))}
-          </div>
+          {/* Characters (shown in Anime / OC workspace preset) */}
+          {showCharacters && (
+            <div className="sidebar-section">
+              <button
+                className="sidebar-heading-btn"
+                onClick={() => setOpenSec((s) => ({ ...s, chars: !s.chars }))}
+              >
+                <span>原创主角 ({characters.length})</span>
+                {openSec.chars ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              </button>
+              {openSec.chars &&
+                characters.map((c) => (
+                  <button
+                    key={c.id}
+                    className={`sidebar-item ${activeCharacterId === c.id ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveCharacterId(activeCharacterId === c.id ? null : c.id);
+                      setSmartView('all');
+                    }}
+                  >
+                    <span className="sidebar-item-left">
+                      {c.canonical_thumb ? (
+                        <img className="char-avatar" src={c.canonical_thumb} alt={c.name_zh} />
+                      ) : (
+                        <span className="color-dot" style={{ background: 'var(--accent)' }} />
+                      )}
+                      <span className="sidebar-item-label">{c.code} {c.name_zh}</span>
+                    </span>
+                    <span className="sidebar-count">{c.total_assets}</span>
+                  </button>
+                ))}
+            </div>
+          )}
         </aside>
       )}
 
@@ -755,6 +827,19 @@ export const LibraryView: React.FC<Props> = ({
 
               {showFilterPopover && (
                 <div className="filter-popover">
+                  <div className="popover-row">
+                    <span>媒体格式</span>
+                    <select className="select" value={mediaKind} onChange={(e) => setMediaKind(e.target.value)}>
+                      <option value="all">全部媒体</option>
+                      <option value="image">图片 (PNG/JPG/WebP)</option>
+                      <option value="video">视频 (MP4/MOV/WebM)</option>
+                      <option value="audio">音频 (MP3/WAV/FLAC)</option>
+                      <option value="document">文档 (PDF)</option>
+                      <option value="vector">矢量 / PSD</option>
+                      <option value="model3d">3D 模型 (GLB/OBJ)</option>
+                      <option value="cad">CAD 图纸 (DWG/DXF)</option>
+                    </select>
+                  </div>
                   <div className="popover-row">
                     <span>资产类型</span>
                     <select className="select" value={assetType} onChange={(e) => setAssetType(e.target.value)}>
@@ -807,6 +892,7 @@ export const LibraryView: React.FC<Props> = ({
                     <button
                       className="btn btn-sm"
                       onClick={() => {
+                        setMediaKind('all');
                         setAssetType('all');
                         setEngine('all');
                         setAspectRatio('all');
@@ -857,17 +943,33 @@ export const LibraryView: React.FC<Props> = ({
                   >
                     <Grid size={13} />
                   </button>
+                  <button
+                    className={layoutMode === 'filmstrip' ? 'active' : ''}
+                    onClick={() => setLayoutMode('filmstrip')}
+                    title="Bridge 胶片条模式"
+                  >
+                    <Film size={13} />
+                  </button>
+                  <button
+                    className={layoutMode === 'list' ? 'active' : ''}
+                    onClick={() => setLayoutMode('list')}
+                    title="详细列表模式"
+                  >
+                    <List size={13} />
+                  </button>
                 </div>
 
-                <input
-                  type="range"
-                  min={150}
-                  max={340}
-                  value={tileSize}
-                  onChange={(e) => setTileSize(Number(e.target.value))}
-                  style={{ width: 68, accentColor: 'var(--accent)' }}
-                  title="缩放缩略图"
-                />
+                {(layoutMode === 'masonry' || layoutMode === 'grid') && (
+                  <input
+                    type="range"
+                    min={150}
+                    max={340}
+                    value={tileSize}
+                    onChange={(e) => setTileSize(Number(e.target.value))}
+                    style={{ width: 68, accentColor: 'var(--accent)' }}
+                    title="缩放缩略图"
+                  />
+                )}
               </>
             )}
 
@@ -959,6 +1061,93 @@ export const LibraryView: React.FC<Props> = ({
               </div>
             )}
           </div>
+        ) : layoutMode === 'filmstrip' ? (
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+            <div style={{ flex: 1, background: '#07080b', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 18, overflow: 'hidden' }}>
+              {detail ? (
+                <img src={detail.asset.raw_url} alt={detail.asset.filename} style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 6 }} />
+              ) : items[0] ? (
+                <img src={items[0].raw_url} alt={items[0].filename} style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 6 }} />
+              ) : (
+                <div style={{ color: 'var(--text-dim)' }}>没有匹配的素材</div>
+              )}
+            </div>
+            <div style={{ height: 132, borderTop: '1px solid var(--border)', background: 'var(--surface)', display: 'flex', gap: 8, padding: 10, overflowX: 'auto', alignItems: 'center' }}>
+              {items.map((a) => (
+                <div
+                  key={a.id}
+                  draggable
+                  onDragStart={(e) => {
+                    const ids = checkedIds.includes(a.id) ? checkedIds : [a.id];
+                    e.dataTransfer.setData('text/asset-ids', JSON.stringify(ids));
+                  }}
+                  onClick={() => loadDetail(a.id)}
+                  style={{
+                    width: 140,
+                    height: 104,
+                    flexShrink: 0,
+                    borderRadius: 8,
+                    overflow: 'hidden',
+                    background: '#08090d',
+                    border: activeId === a.id ? '2px solid var(--accent)' : '1px solid var(--border)',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    flexDirection: 'column',
+                  }}
+                >
+                  <img src={a.thumb_url} alt={a.filename} style={{ flex: 1, width: '100%', objectFit: 'cover' }} loading="lazy" />
+                  <div className="dam-tile-name" style={{ padding: '2px 5px', fontSize: 10, background: 'var(--surface-2)' }}>{a.filename}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : layoutMode === 'list' ? (
+          <div className="dam-canvas" style={{ padding: 0 }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+              <thead>
+                <tr style={{ background: 'var(--surface)', borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--text-dim)' }}>
+                  <th style={{ padding: '8px 14px' }}>名称</th>
+                  <th style={{ padding: '8px 10px', width: 95 }}>尺寸</th>
+                  <th style={{ padding: '8px 10px', width: 75 }}>格式</th>
+                  <th style={{ padding: '8px 10px', width: 75 }}>状态</th>
+                  <th style={{ padding: '8px 10px', width: 80 }}>星级</th>
+                  <th style={{ padding: '8px 10px' }}>标签</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((a) => (
+                  <tr
+                    key={a.id}
+                    draggable
+                    onDragStart={(e) => {
+                      const ids = checkedIds.includes(a.id) ? checkedIds : [a.id];
+                      e.dataTransfer.setData('text/asset-ids', JSON.stringify(ids));
+                    }}
+                    onClick={(e) => handleTileClick(a, e)}
+                    onDoubleClick={() => {
+                      loadDetail(a.id);
+                      setLightboxId(a.id);
+                    }}
+                    style={{
+                      borderBottom: '1px solid rgba(255,255,255,0.04)',
+                      background: activeId === a.id ? 'rgba(103,232,249,0.09)' : 'transparent',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <td style={{ padding: '6px 14px', display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <img src={a.thumb_url} style={{ width: 32, height: 20, objectFit: 'cover', borderRadius: 3 }} loading="lazy" />
+                      <span>{a.filename}</span>
+                    </td>
+                    <td className="mono" style={{ padding: '6px 10px', color: 'var(--text-muted)' }}>{a.width}×{a.height}</td>
+                    <td style={{ padding: '6px 10px', color: 'var(--text-dim)' }}>{a.media_kind}</td>
+                    <td style={{ padding: '6px 10px', color: a.status === 'final' ? 'var(--final)' : 'var(--text-dim)' }}>{a.status}</td>
+                    <td style={{ padding: '6px 10px', color: 'var(--warn)' }}>{a.rating > 0 ? '★'.repeat(a.rating) : '-'}</td>
+                    <td style={{ padding: '6px 10px', color: 'var(--accent)' }}>{a.tags.map((t) => `#${t.name}`).join(' ') || '-'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         ) : (
           /* MAIN ARTWORK CANVAS */
           <div className="dam-canvas">
@@ -981,6 +1170,11 @@ export const LibraryView: React.FC<Props> = ({
                   return (
                     <div
                       key={a.id}
+                      draggable
+                      onDragStart={(e) => {
+                        const ids = checkedIds.includes(a.id) ? checkedIds : [a.id];
+                        e.dataTransfer.setData('text/asset-ids', JSON.stringify(ids));
+                      }}
                       className={`dam-tile ${isActive ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
                       onClick={(e) => handleTileClick(a, e)}
                       onDoubleClick={() => {
@@ -988,8 +1182,20 @@ export const LibraryView: React.FC<Props> = ({
                         setLightboxId(a.id);
                       }}
                     >
-                      <div className="dam-tile-media">
-                        <img src={a.thumb_url} alt={a.filename} loading="lazy" />
+                      <div className="dam-tile-media" style={a.media_kind !== 'image' && (!a.thumb_url || a.thumb_url.endsWith('/')) ? { height: 120, display: 'flex', alignItems: 'center', justifyContent: 'center' } : undefined}>
+                        {a.media_kind === 'image' || (a.thumb_url && !a.thumb_url.endsWith('/')) ? (
+                          <img src={a.thumb_url} alt={a.filename} loading="lazy" />
+                        ) : a.media_kind === 'video' ? (
+                          <FileVideo size={36} color="#a78bfa" />
+                        ) : a.media_kind === 'audio' ? (
+                          <FileAudio size={36} color="#34d399" />
+                        ) : a.media_kind === 'vector' ? (
+                          <FileCode size={36} color="#38bdf8" />
+                        ) : a.media_kind === 'model3d' ? (
+                          <Box size={36} color="#f472b6" />
+                        ) : (
+                          <FileText size={36} color="#fbbf24" />
+                        )}
                         <div className="dam-tile-check" onClick={(e) => toggleCheck(a.id, e)}>
                           {isChecked && <Check size={13} strokeWidth={3} />}
                         </div>
@@ -1100,8 +1306,16 @@ export const LibraryView: React.FC<Props> = ({
             </div>
           ) : (
             <>
-              <div className="thumb-wrap" style={{ borderRadius: 8, cursor: 'pointer', flexShrink: 0 }} onClick={() => setLightboxId(detail.asset.id)}>
-                <img src={detail.asset.raw_url} alt={detail.asset.filename} />
+              <div className="thumb-wrap" style={{ borderRadius: 8, cursor: 'pointer', flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }} onClick={() => setLightboxId(detail.asset.id)}>
+                {detail.asset.media_kind === 'video' ? (
+                  <video src={detail.asset.raw_url} controls style={{ width: '100%', height: '100%' }} onClick={(e) => e.stopPropagation()} />
+                ) : detail.asset.media_kind === 'audio' ? (
+                  <audio src={detail.asset.raw_url} controls style={{ width: '92%' }} onClick={(e) => e.stopPropagation()} />
+                ) : detail.asset.media_kind === 'document' ? (
+                  <iframe src={detail.asset.raw_url} title={detail.asset.filename} style={{ width: '100%', height: '100%', border: 'none', background: '#fff' }} />
+                ) : (
+                  <img src={detail.asset.raw_url} alt={detail.asset.filename} />
+                )}
               </div>
 
               {/* Minimal Icon Action Row */}

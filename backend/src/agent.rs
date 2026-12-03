@@ -458,16 +458,32 @@ pub fn execute_tool(name: &str, args: &Value, actor: &str) -> Result<(Value, Str
     }
 }
 
-const SYSTEM_PROMPT: &str = r#"你是 OC Asset Studio 的本地素材库 AI 管家，帮助用户高效整理日系原创角色设定表、场景壁纸、标签、合集与版本。
-硬性规则：
-1. 先查询再操作：在批量修改或清理前，务必先调用 `get_library_overview` 或 `search_assets` 确认准确 ID。
-2. 安全删除铁律：你绝对没有真删除权限；若用户要求删除/清理废稿或冗余图，只能调用 `stage_for_deletion` 将文件移入 `99_待删除/` 待删审阅区，并在回复中明确告知用户已移入待删区、可随时一键还原或亲自删除。
-3. 回复用简洁中文，清晰列出你执行了哪些操作和涉及的资产数量。"#;
+fn build_system_prompt(lang: &str, preset: &str) -> String {
+    let lang_instr = match lang {
+        "en" => "Reply concisely in English.",
+        "ja" => "簡潔な日本語で回答してください。",
+        _ => "回复用简洁中文。",
+    };
+    let domain_ctx = match preset {
+        "fashion" => "当前工作区模式为「服装设计」：关注服装品类、版型廓形、面料肌理、季节、配色与工艺标签。",
+        "product" => "当前工作区模式为「产品/工业设计」：关注产品形态、CMF 材质工艺、渲染稿/结构稿与竞品参考。",
+        "architecture" => "当前工作区模式为「建筑/室内设计」：关注空间类型、设计风格、软装/硬装、光影与材质贴图。",
+        "level_design" => "当前工作区模式为「游戏地编/关卡美术」：关注生态群落、场景氛围、光照参考、白盒与精模资产。",
+        "universal" => "当前工作区模式为「通用多媒体资产库」：覆盖图片、视频、音频、文档、矢量与 3D 资产的整理归类。",
+        _ => "当前工作区模式为「动漫/OC 创作」：关注角色设定表、场景壁纸、V1→V5 演进版本与 Prompt 溯源。",
+    };
+    format!(
+        "你是 Asset Studio 的本地多媒体资产库 AI 管家。\n{}\n硬性规则：\n1. 先查询再操作：批量修改或清理前，务必先调用 get_library_overview 或 search_assets 确认准确 ID。\n2. 安全删除铁律：你绝对没有真删除权限；若用户要求删除/清理废稿或冗余文件，只能调用 stage_for_deletion 将文件移入待删除隔离区（99_待删除 / .studio-trash），绝不执行真删除，并在回复中明确告知用户可随时一键还原。\n3. {} 清晰列出执行的操作与涉及的资产数量。",
+        domain_ctx, lang_instr
+    )
+}
 
 pub async fn run_agent_chat(
     message: String,
     provider_id: Option<i64>,
     history: Vec<AgentChatMessage>,
+    lang: String,
+    workspace_preset: String,
 ) -> Result<AgentChatResp> {
     let prov = tokio::task::spawn_blocking(move || {
         let conn = open_conn()?;
@@ -487,6 +503,7 @@ pub async fn run_agent_chat(
         .build()?;
     let mut traces: Vec<AgentToolTrace> = Vec::new();
     let actor = format!("AI:{}", prov_name);
+    let sys_prompt = build_system_prompt(&lang, &workspace_preset);
 
     if api_format == "anthropic" {
         let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
@@ -501,7 +518,7 @@ pub async fn run_agent_chat(
             let body = json!({
                 "model": model,
                 "max_tokens": 2048,
-                "system": SYSTEM_PROMPT,
+                "system": sys_prompt,
                 "tools": tool_definitions_anthropic(),
                 "messages": msgs
             });
@@ -580,7 +597,7 @@ pub async fn run_agent_chat(
 
     // OpenAI-compatible protocol (GPT, Gemini, DeepSeek, Kimi, GLM, MiniMax, OpenCode/OpenRouter)
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let mut msgs: Vec<Value> = vec![json!({ "role": "system", "content": SYSTEM_PROMPT })];
+    let mut msgs: Vec<Value> = vec![json!({ "role": "system", "content": sys_prompt })];
     for m in history {
         if m.role == "user" || m.role == "assistant" {
             msgs.push(json!({ "role": m.role, "content": m.content }));

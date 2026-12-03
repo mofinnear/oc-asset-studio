@@ -63,7 +63,24 @@ pub fn ensure_runtime_dirs() -> anyhow::Result<()> {
 pub fn is_image_ext(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"))
+        .unwrap_or(false)
+}
+
+pub fn is_supported_media_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+                    | "mp4" | "mov" | "webm" | "mkv" | "m4v"
+                    | "mp3" | "wav" | "flac" | "m4a" | "ogg"
+                    | "pdf" | "svg" | "psd" | "ai" | "eps"
+                    | "glb" | "gltf" | "obj" | "fbx" | "stl"
+                    | "dwg" | "dxf"
+            )
+        })
         .unwrap_or(false)
 }
 

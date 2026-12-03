@@ -128,6 +128,7 @@ pub struct AssetItem {
     pub height: i64,
     pub aspect_ratio: String,
     pub file_size: i64,
+    pub media_kind: String,
     pub asset_type: String,
     pub style_line: String,
     pub engine: String,
@@ -344,6 +345,8 @@ pub struct AgentChatReq {
     pub message: String,
     pub provider_id: Option<i64>,
     pub history: Option<Vec<AgentChatMessage>>,
+    pub lang: Option<String>,
+    pub workspace_preset: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

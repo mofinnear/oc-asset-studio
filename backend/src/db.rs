@@ -205,6 +205,14 @@ CREATE INDEX IF NOT EXISTS idx_collection_assets_col ON collection_assets(collec
 pub fn init_db() -> Result<()> {
     let conn = open_conn()?;
     conn.execute_batch(SCHEMA_SQL)?;
+    let has_media_kind: bool = conn
+        .prepare("PRAGMA table_info(assets)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|x| x.ok())
+        .any(|col| col == "media_kind");
+    if !has_media_kind {
+        conn.execute("ALTER TABLE assets ADD COLUMN media_kind TEXT NOT NULL DEFAULT 'image'", [])?;
+    }
     seed_starter_taxonomy(&conn)?;
     Ok(())
 }
@@ -686,7 +694,8 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
             a.version_num, a.iteration_note, a.dominant_colors_json, a.thumb_rel,
             a.created_at,
             (SELECT COUNT(*) FROM asset_aliases aa WHERE aa.asset_id = a.id AND aa.exists_on_disk = 1) AS alias_count,
-            (SELECT COUNT(*) FROM prompt_records p WHERE p.asset_id = a.id) AS prompt_count
+            (SELECT COUNT(*) FROM prompt_records p WHERE p.asset_id = a.id) AS prompt_count,
+            COALESCE(a.media_kind, 'image') AS media_kind
         FROM assets a
         WHERE a.is_removed = 0 AND a.id IN ({})
         ORDER BY (a.status = 'final') DESC, a.rating DESC, a.version_num DESC, a.created_at DESC
@@ -716,6 +725,7 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
                 height: r.get(6)?,
                 aspect_ratio: r.get(7)?,
                 file_size: r.get(8)?,
+                media_kind: r.get(22)?,
                 asset_type: r.get(9)?,
                 style_line: r.get(10)?,
                 engine: r.get(11)?,
@@ -750,6 +760,7 @@ pub struct AssetFilter {
     pub smart_view: Option<String>,
     pub color: Option<String>,
     pub sort: Option<String>,
+    pub media_kind: Option<String>,
     pub asset_type: Option<String>,
     pub style_line: Option<String>,
     pub engine: Option<String>,
@@ -829,6 +840,12 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
             "NOT EXISTS (SELECT 1 FROM asset_characters ac WHERE ac.asset_id = a.id)".to_string(),
         );
     }
+    if let Some(ref v) = filter.media_kind {
+        if !v.is_empty() && v != "all" {
+            where_clauses.push("COALESCE(a.media_kind, 'image') = ?".to_string());
+            bind_vals.push(rusqlite::types::Value::Text(v.clone()));
+        }
+    }
     if let Some(ref v) = filter.asset_type {
         if !v.is_empty() && v != "all" {
             where_clauses.push("a.asset_type = ?".to_string());
@@ -878,7 +895,8 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
             a.version_num, a.iteration_note, a.dominant_colors_json, a.thumb_rel,
             a.created_at,
             (SELECT COUNT(*) FROM asset_aliases aa WHERE aa.asset_id = a.id AND aa.exists_on_disk = 1) AS alias_count,
-            (SELECT COUNT(*) FROM prompt_records p WHERE p.asset_id = a.id) AS prompt_count
+            (SELECT COUNT(*) FROM prompt_records p WHERE p.asset_id = a.id) AS prompt_count,
+            COALESCE(a.media_kind, 'image') AS media_kind
         FROM assets a
         WHERE {}
         ORDER BY {}
@@ -910,6 +928,7 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
                 height: r.get(6)?,
                 aspect_ratio: r.get(7)?,
                 file_size: r.get(8)?,
+                media_kind: r.get(22)?,
                 asset_type: r.get(9)?,
                 style_line: r.get(10)?,
                 engine: r.get(11)?,

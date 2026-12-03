@@ -15,10 +15,11 @@ use std::time::Instant;
 use walkdir::WalkDir;
 
 use crate::config::{
-    discover_default_scan_roots, final_prompts_md, is_image_ext, roster_md, thumb_dir,
+    discover_default_scan_roots, final_prompts_md, is_supported_media_ext, roster_md, thumb_dir,
     ARCHIVE_DIR_NAME, COLLECTION_DIR_NAME,
 };
 use crate::db::{init_db, open_conn, rebuild_fts, utc_now_iso};
+use crate::fs_browser::{classify_media_kind, parse_directory_manifest, ManifestEntry};
 use crate::models::ScanStats;
 
 fn hex_re() -> &'static Regex {
@@ -525,6 +526,7 @@ fn ensure_default_scan_roots(conn: &Connection) -> Result<()> {
 struct ScannedFileWork {
     path: PathBuf,
     digest: String,
+    media_kind: String,
     width: u32,
     height: u32,
     colors: Vec<String>,
@@ -532,6 +534,34 @@ struct ScannedFileWork {
     file_size: i64,
     mtime_iso: String,
     sidecar: Option<SidecarData>,
+}
+
+fn try_extract_video_thumb(path: &Path, digest: &str) -> Option<String> {
+    let thumb_name = format!("{}.webp", &digest[..16]);
+    let thumb_path = thumb_dir().join(&thumb_name);
+    if thumb_path.exists() {
+        return Some(thumb_name);
+    }
+    let out = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-ss",
+            "00:00:00.5",
+            "-i",
+            &path.to_string_lossy(),
+            "-vframes",
+            "1",
+            "-vf",
+            "scale=520:-1",
+            &thumb_path.to_string_lossy(),
+        ])
+        .output()
+        .ok()?;
+    if out.status.success() && thumb_path.exists() {
+        Some(thumb_name)
+    } else {
+        None
+    }
 }
 
 pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
@@ -584,7 +614,7 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
             if fname.starts_with("._") || fname.starts_with('.') {
                 continue;
             }
-            if !is_image_ext(p) {
+            if !is_supported_media_ext(p) {
                 continue;
             }
             candidate_files.push(p.to_path_buf());
@@ -593,13 +623,22 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
     candidate_files.sort();
     let scanned_files = candidate_files.len();
 
-    // Parallel Rayon pass: SHA-256 + image thumbnail/palette + sidecar read
+    // Parallel Rayon pass: SHA-256 + multimedia thumbnail/palette + sidecar read
     let work_results: Vec<ScannedFileWork> = candidate_files
         .par_iter()
         .filter_map(|p| {
             let digest = sha256_file(p).ok()?;
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            let media_kind = classify_media_kind(&ext).to_string();
             let need_meta = !known_digests.contains(&digest);
-            let (width, height, colors, thumb_rel) = ensure_thumb_and_meta(p, &digest, need_meta).ok()?;
+            let (width, height, colors, thumb_rel) = if media_kind == "image" {
+                ensure_thumb_and_meta(p, &digest, need_meta).ok()?
+            } else if media_kind == "video" {
+                let t = if need_meta { try_extract_video_thumb(p, &digest).unwrap_or_default() } else { String::new() };
+                (0, 0, vec![], t)
+            } else {
+                (0, 0, vec![], String::new())
+            };
             let meta = fs::metadata(p).ok()?;
             let mtime_iso = meta
                 .modified()
@@ -613,6 +652,7 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
             Some(ScannedFileWork {
                 path: p.clone(),
                 digest,
+                media_kind,
                 width,
                 height,
                 colors,
@@ -654,6 +694,7 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
 
     let tx = conn.transaction()?;
     let mut pending_sidecars: Vec<(i64, SidecarData)> = Vec::new();
+    let mut manifest_cache: HashMap<PathBuf, HashMap<String, ManifestEntry>> = HashMap::new();
 
     for item in work_results {
         let file_str = item.path.to_string_lossy().to_string();
@@ -695,7 +736,7 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
 
         let asset_id = if let Some((aid, status, locked)) = existing {
             tx.execute(
-                "INSERT OR IGNORE INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at) VALUES (?1,?2,?3,?4,1,?5)",
+                "INSERT INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at) VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(file_path) DO UPDATE SET asset_id=excluded.asset_id, exists_on_disk=1",
                 params![aid, file_str, folder_name, is_archive, now],
             )?;
             tx.execute(
@@ -729,9 +770,9 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
                 r#"
                 INSERT INTO assets (
                     sha256, primary_path, filename, folder_name, width, height, aspect_ratio,
-                    file_size, asset_type, style_line, engine, status, rating, stack_key,
+                    file_size, media_kind, asset_type, style_line, engine, status, rating, stack_key,
                     version_num, dominant_colors_json, thumb_rel, created_at, updated_at
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0,?13,?14,?15,?16,?17,?18)
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?15,?16,?17,?18,?19)
                 "#,
                 params![
                     item.digest,
@@ -742,6 +783,7 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
                     item.height as i64,
                     aspect_ratio_label(item.width, item.height),
                     item.file_size,
+                    item.media_kind,
                     asset_type,
                     style_line,
                     engine,
@@ -756,7 +798,7 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
             )?;
             let aid = tx.last_insert_rowid();
             tx.execute(
-                "INSERT OR IGNORE INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at) VALUES (?1,?2,?3,?4,1,?5)",
+                "INSERT INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at) VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(file_path) DO UPDATE SET asset_id=excluded.asset_id, exists_on_disk=1",
                 params![aid, file_str, folder_name, is_archive, now],
             )?;
             new_assets += 1;
@@ -770,6 +812,45 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
                 "INSERT OR IGNORE INTO asset_characters (asset_id, character_id) VALUES (?1, ?2)",
                 params![asset_id, cid],
             )?;
+        }
+
+        // Bidirectional `.studio-index.md` manifest import (restores rating/status/tags/note without modifying original files)
+        if let Some(parent_dir) = item.path.parent() {
+            let m_map = manifest_cache
+                .entry(parent_dir.to_path_buf())
+                .or_insert_with(|| parse_directory_manifest(parent_dir));
+            if let Some(me) = m_map.get(&filename) {
+                if me.rating > 0 {
+                    tx.execute(
+                        "UPDATE assets SET rating = CASE WHEN rating = 0 THEN ?1 ELSE rating END WHERE id = ?2",
+                        params![me.rating, asset_id],
+                    )?;
+                }
+                if !me.status.is_empty() && matches!(me.status.as_str(), "final" | "candidate" | "draft") {
+                    tx.execute(
+                        "UPDATE assets SET status = ?1 WHERE id = ?2 AND manual_locked = 0",
+                        params![me.status, asset_id],
+                    )?;
+                }
+                if !me.note.is_empty() {
+                    tx.execute(
+                        "UPDATE assets SET iteration_note = CASE WHEN iteration_note = '' THEN ?1 ELSE iteration_note END WHERE id = ?2",
+                        params![me.note, asset_id],
+                    )?;
+                }
+                for tn in &me.tags {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO tags (name, color, group_name, created_at) VALUES (?1, '#67E8F9', '清单导入', ?2)",
+                        params![tn, now],
+                    )?;
+                    if let Ok(tid) = tx.query_row::<i64, _, _>("SELECT id FROM tags WHERE name = ?1", [tn], |r| r.get(0)) {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)",
+                            params![asset_id, tid],
+                        )?;
+                    }
+                }
+            }
         }
 
         if let Some(sc) = item.sidecar {
@@ -985,4 +1066,102 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
         characters_synced,
         elapsed_ms: t0.elapsed().as_millis(),
     })
+}
+
+/// Non-intrusively register a single browsed file (image or any media) into SQLite so Bridge Explorer
+/// can attach tags, ratings, notes, or stage-delete it without scanning an entire drive.
+pub fn ensure_single_file_indexed(path: &Path) -> Result<i64> {
+    init_db()?;
+    let canon = fs::canonicalize(path)?;
+    let file_str = canon.to_string_lossy().to_string();
+    let conn = open_conn()?;
+
+    if let Ok(aid) = conn.query_row::<i64, _, _>(
+        "SELECT aa.asset_id FROM asset_aliases aa JOIN assets a ON a.id = aa.asset_id WHERE aa.file_path = ?1",
+        [&file_str],
+        |r| r.get(0),
+    ) {
+        conn.execute("UPDATE assets SET is_removed = 0 WHERE id = ?1", [aid])?;
+        conn.execute("UPDATE asset_aliases SET exists_on_disk = 1 WHERE file_path = ?1", [&file_str])?;
+        return Ok(aid);
+    }
+
+    let digest = sha256_file(&canon)?;
+    let now = utc_now_iso();
+    let filename = canon
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let folder_name = canon
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    if let Ok(aid) = conn.query_row::<i64, _, _>(
+        "SELECT id FROM assets WHERE sha256 = ?1",
+        [&digest],
+        |r| r.get(0),
+    ) {
+        conn.execute(
+            "INSERT OR IGNORE INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at) VALUES (?1,?2,?3,0,1,?4)",
+            params![aid, file_str, folder_name, now],
+        )?;
+        conn.execute("UPDATE assets SET is_removed = 0 WHERE id = ?1", [aid])?;
+        return Ok(aid);
+    }
+
+    let ext = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mkind = classify_media_kind(&ext);
+    let (w, h, colors, thumb_rel) = if mkind == "image" {
+        ensure_thumb_and_meta(&canon, &digest, true).unwrap_or((0, 0, vec![], String::new()))
+    } else {
+        (0, 0, vec![], String::new())
+    };
+    let meta = fs::metadata(&canon)?;
+    let mtime_iso = meta
+        .modified()
+        .ok()
+        .map(|st| {
+            let dt: DateTime<Utc> = st.into();
+            dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+        })
+        .unwrap_or_else(utc_now_iso);
+
+    conn.execute(
+        r#"
+        INSERT INTO assets (
+            sha256, primary_path, filename, folder_name, width, height, aspect_ratio,
+            file_size, media_kind, asset_type, style_line, engine, status, rating, stack_key,
+            version_num, dominant_colors_json, thumb_rel, created_at, updated_at
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'general','local','draft',0,'',1,?11,?12,?13,?14)
+        "#,
+        params![
+            digest,
+            file_str,
+            filename,
+            folder_name,
+            w as i64,
+            h as i64,
+            aspect_ratio_label(w, h),
+            meta.len() as i64,
+            mkind,
+            if mkind == "image" { infer_asset_type(&canon) } else { mkind.to_string() },
+            serde_json::to_string(&colors)?,
+            thumb_rel,
+            mtime_iso,
+            now
+        ],
+    )?;
+    let aid = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at) VALUES (?1,?2,?3,0,1,?4) ON CONFLICT(file_path) DO UPDATE SET asset_id=excluded.asset_id, exists_on_disk=1",
+        params![aid, file_str, folder_name, now],
+    )?;
+    rebuild_fts(&conn)?;
+    Ok(aid)
 }

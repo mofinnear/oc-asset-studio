@@ -5,6 +5,8 @@ import type { AgentChatMessage, AgentProvider } from '../types';
 
 interface Props {
   open: boolean;
+  lang: string;
+  workspacePreset: string;
   onClose: () => void;
   onLibraryChanged: () => void;
   onNotify: (msg: string) => void;
@@ -16,7 +18,7 @@ const QUICK_PROMPTS = [
   '把 Nagi 已定稿的海边壁纸整理进一个叫「Nagi夏日精选」的合集',
 ];
 
-export const AgentDrawer: React.FC<Props> = ({ open, onClose, onLibraryChanged, onNotify }) => {
+export const AgentDrawer: React.FC<Props> = ({ open, lang, workspacePreset, onClose, onLibraryChanged, onNotify }) => {
   const [subTab, setSubTab] = useState<'chat' | 'providers' | 'external'>('chat');
   const [providers, setProviders] = useState<AgentProvider[]>([]);
   const [selectedProviderId, setSelectedProviderId] = useState<number | undefined>(undefined);
@@ -125,6 +127,8 @@ export const AgentDrawer: React.FC<Props> = ({ open, onClose, onLibraryChanged, 
         message: text,
         provider_id: selectedProviderId,
         history: messages.slice(-8).map((m) => ({ role: m.role, content: m.content })),
+        lang,
+        workspace_preset: workspacePreset,
       });
       setMessages((prev) => [
         ...prev,

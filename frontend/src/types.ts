@@ -134,6 +134,7 @@ export interface AssetItem {
   height: number;
   aspect_ratio: string;
   file_size: number;
+  media_kind: string;
   asset_type: string;
   style_line: string;
   engine: string;

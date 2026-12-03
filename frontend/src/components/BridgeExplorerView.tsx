@@ -26,6 +26,9 @@ import {
   PanelRightClose,
   PanelRightOpen,
   RefreshCw,
+  Star,
+  Trash2,
+  X,
 } from 'lucide-react';
 import { api, type FsEntry } from '../api';
 import { t, type Lang } from '../i18n';
@@ -73,6 +76,44 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
 
   const [selected, setSelected] = useState<FsEntry | null>(null);
   const [textPreview, setTextPreview] = useState<string>('');
+  const [tagDraft, setTagDraft] = useState<string>('');
+
+  const handleAnnotate = async (patch: {
+    rating?: number;
+    status?: string;
+    add_tag?: string;
+    remove_tag?: string;
+  }) => {
+    if (!selected) return;
+    try {
+      await api.annotateFs({ path: selected.path, ...patch, sync_manifest: hasManifest });
+      const res = await api.browseFs(currentPath);
+      setFiles(res.files);
+      const updated = res.files.find((f) => f.path === selected.path) || selected;
+      setSelected(updated);
+      onRefreshLibrary();
+      onNotify(hasManifest ? '已保存并同步 .studio-index.md' : '已保存标记（原文件名未改动）');
+    } catch (e: any) {
+      onNotify(`保存失败: ${e.message}`);
+    }
+  };
+
+  const handleStageDeleteSelected = async () => {
+    if (!selected) return;
+    const reason = window.prompt(
+      `将「${selected.name}」通过 safe-rm 安全移入 99_待删除（绝不真删，随时可一键还原）。请输入原因：`,
+      'Bridge 浏览筛选移入待删'
+    );
+    if (!reason) return;
+    try {
+      await api.stageDeleteFs(selected.path, reason);
+      onNotify(`已安全移入待删除区：${selected.name}`);
+      onRefreshLibrary();
+      navigateTo(currentPath, false);
+    } catch (e: any) {
+      onNotify(`移入待删失败: ${e.message}`);
+    }
+  };
 
   const navigateTo = async (targetPath: string, pushHistory = true) => {
     setLoading(true);
@@ -650,6 +691,14 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                 >
                   <Copy size={15} />
                 </button>
+                <button
+                  className="icon-btn"
+                  style={{ color: 'var(--danger)' }}
+                  onClick={handleStageDeleteSelected}
+                  title="安全移入 99_待删除（绝不真删）"
+                >
+                  <Trash2 size={15} />
+                </button>
               </div>
 
               <div className="flat-section">
@@ -661,16 +710,62 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                 <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-dim)' }}>{selected.modified_at}</div>
               </div>
 
-              {selected.tags.length > 0 && (
-                <div className="flat-section">
-                  <div className="flat-label">{t(lang, 'col_tags')}</div>
-                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                    {selected.tags.map((tg) => (
-                      <span key={tg} className="tag-pill">#{tg}</span>
+              {/* Bridge Inline Status & Rating (zero file rename!) */}
+              <div className="flat-section">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <div className="segmented">
+                    {(['draft', 'candidate', 'final'] as const).map((st) => (
+                      <button
+                        key={st}
+                        className={(selected.status || 'draft') === st ? 'active' : ''}
+                        onClick={() => handleAnnotate({ status: st })}
+                      >
+                        {st === 'final' ? '定稿' : st === 'candidate' ? '候选' : '草稿'}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ display: 'flex', gap: 2 }}>
+                    {[1, 2, 3, 4, 5].map((n) => (
+                      <button
+                        key={n}
+                        className="icon-btn"
+                        style={{ width: 22, height: 22, color: n <= selected.rating ? 'var(--warn)' : 'var(--text-dim)' }}
+                        onClick={() => handleAnnotate({ rating: n })}
+                      >
+                        <Star size={12} fill={n <= selected.rating ? 'currentColor' : 'none'} />
+                      </button>
                     ))}
                   </div>
                 </div>
-              )}
+              </div>
+
+              {/* Bridge Inline Tags */}
+              <div className="flat-section">
+                <div className="flat-label">{t(lang, 'col_tags')}</div>
+                {selected.tags.length > 0 && (
+                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                    {selected.tags.map((tg) => (
+                      <span key={tg} className="tag-pill">
+                        #{tg}
+                        <button onClick={() => handleAnnotate({ remove_tag: tg })}><X size={10} /></button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <input
+                  className="input"
+                  style={{ width: '100%', padding: '5px 8px', fontSize: 12 }}
+                  placeholder="+ 输入标签回车添加（不改原文件名）"
+                  value={tagDraft}
+                  onChange={(e) => setTagDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && tagDraft.trim()) {
+                      handleAnnotate({ add_tag: tagDraft.trim() });
+                      setTagDraft('');
+                    }
+                  }}
+                />
+              </div>
 
               <div className="flat-section">
                 <div className="flat-label">完整路径</div>

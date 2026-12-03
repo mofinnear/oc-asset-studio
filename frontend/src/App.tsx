@@ -176,6 +176,8 @@ export default function App() {
             characters={characters}
             tags={tags}
             collections={collections}
+            showCharacters={activePreset.showRosterAndLineage}
+            workspacePreset={presetId}
             onOpenLineage={openLineage}
             onRefreshAll={refreshCore}
             onNotify={notify}
@@ -202,6 +204,8 @@ export default function App() {
 
       <AgentDrawer
         open={agentOpen}
+        lang={lang}
+        workspacePreset={presetId}
         onClose={() => setAgentOpen(false)}
         onLibraryChanged={refreshCore}
         onNotify={notify}

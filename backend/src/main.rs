@@ -18,8 +18,9 @@ use oc_asset_studio::db::{
     list_tags, open_conn, query_assets, rebuild_fts, utc_now_iso, AssetFilter,
 };
 use oc_asset_studio::fs_browser::{
-    add_folder_to_library, browse_directory, export_directory_manifest, get_or_create_fs_thumb,
-    list_os_roots, open_path_with_os, reveal_path_in_os,
+    add_folder_to_library, annotate_fs_file, browse_directory, export_directory_manifest,
+    get_or_create_fs_thumb, list_os_roots, open_path_with_os, reveal_path_in_os,
+    stage_delete_fs_file, FsAnnotateReq,
 };
 use oc_asset_studio::models::{
     AddLineageReq, AddPromptReq, AddScanRootReq, AgentChatReq, BatchClaimReq, BatchUpdateReq,
@@ -75,6 +76,7 @@ struct AssetsQuery {
     smart_view: Option<String>,
     color: Option<String>,
     sort: Option<String>,
+    media_kind: Option<String>,
     asset_type: Option<String>,
     style_line: Option<String>,
     engine: Option<String>,
@@ -95,6 +97,7 @@ async fn api_assets(Query(q): Query<AssetsQuery>) -> Response {
         smart_view: q.smart_view,
         color: q.color,
         sort: q.sort,
+        media_kind: q.media_kind,
         asset_type: q.asset_type,
         style_line: q.style_line,
         engine: q.engine,
@@ -630,6 +633,17 @@ async fn media_raw(AxumPath(id): AxumPath<i64>) -> Response {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "pdf" => "application/pdf",
         _ => "application/octet-stream",
     };
 
@@ -1095,6 +1109,29 @@ async fn api_fs_quick_index(Json(body): Json<FsPathBody>) -> Response {
     }
 }
 
+async fn api_fs_annotate(Json(req): Json<FsAnnotateReq>) -> Response {
+    match tokio::task::spawn_blocking(move || annotate_fs_file(req)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FsStageDeleteBody {
+    path: String,
+    reason: Option<String>,
+}
+
+async fn api_fs_stage_delete(Json(body): Json<FsStageDeleteBody>) -> Response {
+    let reason = body.reason.unwrap_or_else(|| "Bridge 文件浏览移入待删".to_string());
+    match tokio::task::spawn_blocking(move || stage_delete_fs_file(&body.path, &reason)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 async fn api_list_agent_providers() -> Response {
     match tokio::task::spawn_blocking(|| {
         let conn = open_conn()?;
@@ -1187,11 +1224,77 @@ async fn api_agent_chat(Json(req): Json<AgentChatReq>) -> Response {
         req.message.trim().to_string(),
         req.provider_id,
         req.history.unwrap_or_default(),
+        req.lang.unwrap_or_else(|| "zh-CN".to_string()),
+        req.workspace_preset.unwrap_or_else(|| "anime_oc".to_string()),
     )
     .await
     {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApplyPresetTagsReq {
+    preset: String,
+}
+
+async fn api_apply_preset_tags(Json(req): Json<ApplyPresetTagsReq>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        let tags: Vec<(&str, &str, &str)> = match req.preset.as_str() {
+            "fashion" => vec![
+                ("外套/大衣", "#38BDF8", "品类"),
+                ("连衣裙", "#F472B6", "品类"),
+                ("针织/毛衣", "#FBBF24", "面料"),
+                ("丝绸/薄纱", "#A78BFA", "面料"),
+                ("春夏款", "#34D399", "季节"),
+                ("秋冬款", "#FB923C", "季节"),
+            ],
+            "product" => vec![
+                ("CMF材质", "#38BDF8", "工艺"),
+                ("渲染效果图", "#A78BFA", "阶段"),
+                ("结构草图", "#FBBF24", "阶段"),
+                ("竞品参考", "#F472B6", "调研"),
+                ("金属拉丝", "#94A3B8", "材质"),
+            ],
+            "architecture" => vec![
+                ("客厅/公区", "#38BDF8", "空间"),
+                ("卧室/私密", "#A78BFA", "空间"),
+                ("现代极简", "#34D399", "风格"),
+                ("原木侘寂", "#FB923C", "风格"),
+                ("软装参考", "#F472B6", "分类"),
+                ("灯光氛围", "#FBBF24", "氛围"),
+            ],
+            "level_design" => vec![
+                ("自然地貌", "#34D399", "群落"),
+                ("城市建筑", "#38BDF8", "群落"),
+                ("白盒参考", "#94A3B8", "阶段"),
+                ("精模资产", "#A78BFA", "阶段"),
+                ("光照氛围", "#FBBF24", "氛围"),
+            ],
+            _ => vec![
+                ("精选参考", "#34D399", "通用"),
+                ("视频素材", "#A78BFA", "媒体"),
+                ("音频素材", "#38BDF8", "媒体"),
+                ("待整理", "#FBBF24", "工作流"),
+            ],
+        };
+        let mut inserted = 0usize;
+        for (name, color, grp) in tags {
+            inserted += conn.execute(
+                "INSERT OR IGNORE INTO tags (name, color, group_name, created_at) VALUES (?1,?2,?3,?4)",
+                params![name, color, grp, now],
+            )?;
+        }
+        Ok(inserted)
+    })
+    .await
+    {
+        Ok(Ok(inserted)) => Json(json!({ "ok": true, "inserted": inserted })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -1278,6 +1381,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tags", get(api_list_tags))
         .route("/api/tags", post(api_create_tag))
         .route("/api/tags/{id}", delete(api_delete_tag))
+        .route("/api/presets/apply-tags", post(api_apply_preset_tags))
         .route("/api/collections", get(api_list_collections))
         .route("/api/collections", post(api_create_collection))
         .route("/api/collections/{id}", delete(api_delete_collection))
@@ -1309,6 +1413,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/fs/mkdir", post(api_fs_mkdir))
         .route("/api/fs/sync-manifest", post(api_fs_sync_manifest))
         .route("/api/fs/quick-index", post(api_fs_quick_index))
+        .route("/api/fs/annotate", post(api_fs_annotate))
+        .route("/api/fs/stage-delete", post(api_fs_stage_delete))
         .route("/api/lineage/{id}", get(api_lineage))
         .route("/api/lineage", post(api_add_lineage))
         .route("/api/lineage/{id}", delete(api_delete_lineage))

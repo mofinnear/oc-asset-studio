@@ -69,10 +69,21 @@ export const api = {
     }),
   deleteAgentProvider: (id: number) =>
     request<{ ok: boolean }>(`/api/agent/providers/${id}`, { method: 'DELETE' }),
-  agentChat: (body: { message: string; provider_id?: number; history?: { role: string; content: string }[] }) =>
+  agentChat: (body: {
+    message: string;
+    provider_id?: number;
+    history?: { role: string; content: string }[];
+    lang?: string;
+    workspace_preset?: string;
+  }) =>
     request<AgentChatResp>('/api/agent/chat', {
       method: 'POST',
       body: JSON.stringify(body),
+    }),
+  applyPresetTags: (preset: string) =>
+    request<{ ok: boolean; inserted: number }>('/api/presets/apply-tags', {
+      method: 'POST',
+      body: JSON.stringify({ preset }),
     }),
   getPendingDeletes: () => request<PendingDeleteItem[]>('/api/pending-deletes'),
   stagePendingDelete: (asset_ids: number[], reason: string, requested_by = 'user') =>
@@ -108,6 +119,23 @@ export const api = {
     request<{ ok: boolean; root_id: number; stats: ScanStats }>('/api/fs/quick-index', {
       method: 'POST',
       body: JSON.stringify({ path }),
+    }),
+  annotateFs: (body: {
+    path: string;
+    rating?: number;
+    status?: string;
+    add_tag?: string;
+    remove_tag?: string;
+    iteration_note?: string;
+    sync_manifest?: boolean;
+  }) => request<{ ok: boolean; asset_id: number; manifest_updated: boolean }>('/api/fs/annotate', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  }),
+  stageDeleteFs: (path: string, reason: string) =>
+    request<{ ok: boolean; staged_count: number }>('/api/fs/stage-delete', {
+      method: 'POST',
+      body: JSON.stringify({ path, reason }),
     }),
   getAssets: (params: Record<string, string | number | boolean | undefined>) => {
     const sp = new URLSearchParams();

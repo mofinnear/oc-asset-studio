@@ -9,11 +9,13 @@ use oc_asset_studio::config::{
     build_pack_script, dist_dir, host, port, thumb_dir, OUTPUT_ROOT, SAFE_RM_BIN,
 };
 use oc_asset_studio::db::{
-    get_asset_detail, get_lineage_graph, get_summary, init_db, list_characters, list_packs,
-    list_scan_roots, open_conn, query_assets, rebuild_fts, utc_now_iso, AssetFilter,
+    get_asset_detail, get_lineage_graph, get_summary, init_db, list_characters, list_collections,
+    list_packs, list_scan_roots, list_tags, open_conn, query_assets, rebuild_fts, utc_now_iso,
+    AssetFilter,
 };
 use oc_asset_studio::models::{
-    AddLineageReq, AddPromptReq, AddScanRootReq, BatchClaimReq, BuildPackReq, SafeRemoveReq,
+    AddLineageReq, AddPromptReq, AddScanRootReq, BatchClaimReq, BatchUpdateReq, BuildPackReq,
+    CollectionAssetsReq, CreateCollectionReq, CreateTagReq, ExportCollectionReq, SafeRemoveReq,
     UpdateAssetReq,
 };
 use oc_asset_studio::scanner::run_scan;
@@ -60,6 +62,11 @@ async fn api_characters() -> Response {
 struct AssetsQuery {
     q: Option<String>,
     character_id: Option<i64>,
+    tag_id: Option<i64>,
+    collection_id: Option<i64>,
+    smart_view: Option<String>,
+    color: Option<String>,
+    sort: Option<String>,
     asset_type: Option<String>,
     style_line: Option<String>,
     engine: Option<String>,
@@ -75,6 +82,11 @@ async fn api_assets(Query(q): Query<AssetsQuery>) -> Response {
     let filter = AssetFilter {
         q: q.q,
         character_id: q.character_id,
+        tag_id: q.tag_id,
+        collection_id: q.collection_id,
+        smart_view: q.smart_view,
+        color: q.color,
+        sort: q.sort,
         asset_type: q.asset_type,
         style_line: q.style_line,
         engine: q.engine,
@@ -82,7 +94,7 @@ async fn api_assets(Query(q): Query<AssetsQuery>) -> Response {
         aspect_ratio: q.aspect_ratio,
         unclaimed_only: q.unclaimed_only.unwrap_or(false),
         collapse_stacks: q.collapse_stacks.unwrap_or(false),
-        limit: q.limit.unwrap_or(120),
+        limit: q.limit.unwrap_or(180),
         offset: q.offset.unwrap_or(0),
     };
     match tokio::task::spawn_blocking(move || {
@@ -143,6 +155,18 @@ async fn api_update_asset(AxumPath(id): AxumPath<i64>, Json(req): Json<UpdateAss
             conn.execute("DELETE FROM asset_characters WHERE asset_id = ?1", [id])?;
             for cid in cids {
                 conn.execute("INSERT OR IGNORE INTO asset_characters (asset_id, character_id) VALUES (?1, ?2)", params![id, cid])?;
+            }
+        }
+        if let Some(tids) = req.tag_ids {
+            conn.execute("DELETE FROM asset_tags WHERE asset_id = ?1", [id])?;
+            for tid in tids {
+                conn.execute("INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)", params![id, tid])?;
+            }
+        }
+        if let Some(col_ids) = req.collection_ids {
+            conn.execute("DELETE FROM collection_assets WHERE asset_id = ?1", [id])?;
+            for cid in col_ids {
+                conn.execute("INSERT OR IGNORE INTO collection_assets (collection_id, asset_id, sort_order, added_at) VALUES (?1, ?2, 0, ?3)", params![cid, id, now])?;
             }
         }
         rebuild_fts(&conn)?;
@@ -614,6 +638,323 @@ async fn media_raw(AxumPath(id): AxumPath<i64>) -> Response {
     }
 }
 
+async fn api_list_tags() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        list_tags(&conn)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_create_tag(Json(req): Json<CreateTagReq>) -> Response {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "标签名不能为空");
+    }
+    let color = req.color.unwrap_or_else(|| "#67E8F9".to_string());
+    let group_name = req.group_name.unwrap_or_else(|| "自定义".to_string());
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        conn.execute(
+            "INSERT OR IGNORE INTO tags (name, color, group_name, created_at) VALUES (?1,?2,?3,?4)",
+            params![name, color, group_name, now],
+        )?;
+        let id: i64 = conn.query_row("SELECT id FROM tags WHERE name = ?1", [&name], |r| r.get(0))?;
+        Ok(json!({ "ok": true, "id": id, "name": name }))
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_delete_tag(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        conn.execute("DELETE FROM tags WHERE id = ?1", [id])?;
+        rebuild_fts(&conn)?;
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_list_collections() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        list_collections(&conn)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_create_collection(Json(req): Json<CreateCollectionReq>) -> Response {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "合集名称不能为空");
+    }
+    let desc = req.description.unwrap_or_default();
+    let color = req.color.unwrap_or_else(|| "#A78BFA".to_string());
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        conn.execute(
+            "INSERT OR IGNORE INTO collections (name, description, color, created_at) VALUES (?1,?2,?3,?4)",
+            params![name, desc, color, now],
+        )?;
+        let id: i64 = conn.query_row("SELECT id FROM collections WHERE name = ?1", [&name], |r| r.get(0))?;
+        Ok(json!({ "ok": true, "id": id, "name": name }))
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_delete_collection(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        conn.execute("DELETE FROM collections WHERE id = ?1", [id])?;
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_collection_assets(AxumPath(col_id): AxumPath<i64>, Json(req): Json<CollectionAssetsReq>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        let n = req.asset_ids.len();
+        for aid in req.asset_ids {
+            if req.action == "remove" {
+                conn.execute(
+                    "DELETE FROM collection_assets WHERE collection_id = ?1 AND asset_id = ?2",
+                    params![col_id, aid],
+                )?;
+            } else {
+                conn.execute(
+                    "INSERT OR IGNORE INTO collection_assets (collection_id, asset_id, sort_order, added_at) VALUES (?1,?2,0,?3)",
+                    params![col_id, aid, now],
+                )?;
+            }
+        }
+        Ok(n)
+    })
+    .await
+    {
+        Ok(Ok(n)) => Json(json!({ "ok": true, "count": n })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_export_collection(AxumPath(col_id): AxumPath<i64>, Json(req): Json<ExportCollectionReq>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let conn = open_conn()?;
+        let (col_name, col_desc): (String, String) = conn.query_row(
+            "SELECT name, description FROM collections WHERE id = ?1",
+            [col_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT a.id, a.primary_path, a.filename, a.width, a.height, a.asset_type, a.engine, a.status
+            FROM collection_assets ca
+            JOIN assets a ON a.id = ca.asset_id
+            WHERE ca.collection_id = ?1 AND a.is_removed = 0
+            ORDER BY ca.sort_order ASC, ca.added_at ASC, a.id ASC
+            "#,
+        )?;
+        let rows: Vec<(i64, String, String, i64, i64, String, String, String)> = stmt
+            .query_map([col_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+
+        let safe_slug: String = req
+            .folder_slug
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| col_name.clone())
+            .chars()
+            .map(|c| {
+                if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | ' ') {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let date_str = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let out_dir = PathBuf::from(OUTPUT_ROOT).join(format!("{}-合集-{}", date_str, safe_slug));
+        std::fs::create_dir_all(&out_dir)?;
+
+        let prefix = req.rename_prefix.unwrap_or_default();
+        let mut manifest_lines = vec![
+            format!("# 合集规整导出：{}", col_name),
+            String::new(),
+            if col_desc.is_empty() {
+                format!("> 导出日期：{} · 共 {} 张图片（原文件保留不动）", date_str, rows.len())
+            } else {
+                format!("> {} · 导出日期：{} · 共 {} 张图片", col_desc, date_str, rows.len())
+            },
+            String::new(),
+            "| 序号 | 导出文件名 | 分辨率 | 类型 | 引擎 | 来源路径 |".to_string(),
+            "| :--- | :--- | :--- | :--- | :--- | :--- |".to_string(),
+        ];
+
+        let mut exported = 0usize;
+        for (idx, (_aid, src_path, orig_name, w, h, atype, eng, _st)) in rows.iter().enumerate() {
+            let src = PathBuf::from(src_path);
+            if !src.exists() {
+                continue;
+            }
+            let out_name = if prefix.trim().is_empty() {
+                format!("{:02}-{}", idx + 1, orig_name)
+            } else {
+                let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("png");
+                format!("{}-{:02}.{}", prefix.trim(), idx + 1, ext)
+            };
+            let dst = out_dir.join(&out_name);
+            std::fs::copy(&src, &dst)?;
+            exported += 1;
+            manifest_lines.push(format!(
+                "| {:02} | `{}` | {}×{} | {} | {} | `{}` |",
+                idx + 1,
+                out_name,
+                w,
+                h,
+                atype,
+                eng,
+                src_path
+            ));
+        }
+
+        std::fs::write(out_dir.join("README.md"), manifest_lines.join("\n"))?;
+        Ok(json!({
+            "ok": true,
+            "exported": exported,
+            "output_dir": out_dir.to_string_lossy()
+        }))
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_batch_update(Json(req): Json<BatchUpdateReq>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        let n = req.asset_ids.len();
+        for aid in req.asset_ids {
+            if let Some(ref tids) = req.add_tag_ids {
+                for tid in tids {
+                    conn.execute("INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)", params![aid, tid])?;
+                }
+            }
+            if let Some(ref tids) = req.remove_tag_ids {
+                for tid in tids {
+                    conn.execute("DELETE FROM asset_tags WHERE asset_id = ?1 AND tag_id = ?2", params![aid, tid])?;
+                }
+            }
+            if let Some(col_id) = req.add_collection_id {
+                conn.execute(
+                    "INSERT OR IGNORE INTO collection_assets (collection_id, asset_id, sort_order, added_at) VALUES (?1,?2,0,?3)",
+                    params![col_id, aid, now],
+                )?;
+            }
+            if let Some(col_id) = req.remove_collection_id {
+                conn.execute(
+                    "DELETE FROM collection_assets WHERE collection_id = ?1 AND asset_id = ?2",
+                    params![col_id, aid],
+                )?;
+            }
+            if let Some(ref cids) = req.add_character_ids {
+                for cid in cids {
+                    conn.execute("INSERT OR IGNORE INTO asset_characters (asset_id, character_id) VALUES (?1, ?2)", params![aid, cid])?;
+                }
+            }
+            if let Some(ref st) = req.status {
+                if !st.is_empty() {
+                    conn.execute("UPDATE assets SET status=?1, manual_locked=1, updated_at=?2 WHERE id=?3", params![st, now, aid])?;
+                }
+            }
+            if let Some(r) = req.rating {
+                conn.execute("UPDATE assets SET rating=?1, updated_at=?2 WHERE id=?3", params![r.clamp(0, 5), now, aid])?;
+            }
+            if let Some(ref at) = req.asset_type {
+                if !at.is_empty() {
+                    conn.execute("UPDATE assets SET asset_type=?1, manual_locked=1, updated_at=?2 WHERE id=?3", params![at, now, aid])?;
+                }
+            }
+            if let Some(ref sk) = req.stack_key {
+                if !sk.is_empty() {
+                    conn.execute("UPDATE assets SET stack_key=?1, manual_locked=1, updated_at=?2 WHERE id=?3", params![sk, now, aid])?;
+                }
+            }
+        }
+        rebuild_fts(&conn)?;
+        Ok(n)
+    })
+    .await
+    {
+        Ok(Ok(n)) => Json(json!({ "ok": true, "updated": n })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_reveal_in_finder(AxumPath(id): AxumPath<i64>) -> Response {
+    let path_res = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let conn = open_conn()?;
+        let p: String = conn.query_row("SELECT primary_path FROM assets WHERE id = ?1", [id], |r| r.get(0))?;
+        Ok(p)
+    })
+    .await;
+    let path_str = match path_res {
+        Ok(Ok(p)) => p,
+        _ => return err_resp(StatusCode::NOT_FOUND, "资产不存在"),
+    };
+    let _ = Command::new("open").arg("-R").arg(&path_str).spawn();
+    Json(json!({ "ok": true, "path": path_str })).into_response()
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_db()?;
@@ -626,11 +967,21 @@ async fn main() -> anyhow::Result<()> {
     let mut app = Router::new()
         .route("/api/summary", get(api_summary))
         .route("/api/characters", get(api_characters))
+        .route("/api/tags", get(api_list_tags))
+        .route("/api/tags", post(api_create_tag))
+        .route("/api/tags/{id}", delete(api_delete_tag))
+        .route("/api/collections", get(api_list_collections))
+        .route("/api/collections", post(api_create_collection))
+        .route("/api/collections/{id}", delete(api_delete_collection))
+        .route("/api/collections/{id}/assets", post(api_collection_assets))
+        .route("/api/collections/{id}/export", post(api_export_collection))
         .route("/api/assets", get(api_assets))
+        .route("/api/assets/batch-update", post(api_batch_update))
         .route("/api/assets/{id}", get(api_asset_detail))
         .route("/api/assets/{id}", patch(api_update_asset))
         .route("/api/assets/{id}/prompts", post(api_add_prompt))
         .route("/api/assets/{id}/safe-remove", post(api_safe_remove))
+        .route("/api/assets/{id}/reveal", post(api_reveal_in_finder))
         .route("/api/lineage/{id}", get(api_lineage))
         .route("/api/lineage", post(api_add_lineage))
         .route("/api/lineage/{id}", delete(api_delete_lineage))

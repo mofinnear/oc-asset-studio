@@ -1,12 +1,40 @@
 export interface SummaryStats {
   total_assets: number;
   final_assets: number;
+  untagged_assets: number;
+  duplicate_assets: number;
   total_aliases: number;
   duplicate_copies: number;
   total_characters: number;
   total_prompts: number;
   total_edges: number;
   total_packs: number;
+  total_tags: number;
+  total_collections: number;
+}
+
+export interface TagItem {
+  id: number;
+  name: string;
+  color: string;
+  group_name: string;
+  asset_count: number;
+}
+
+export interface TagBrief {
+  id: number;
+  name: string;
+  color: string;
+}
+
+export interface CollectionItem {
+  id: number;
+  name: string;
+  description: string;
+  color: string;
+  asset_count: number;
+  cover_thumb: string | null;
+  created_at: string;
 }
 
 export interface ScanStats {
@@ -82,6 +110,8 @@ export interface AssetItem {
   alias_count: number;
   has_prompt: boolean;
   characters: CharacterBrief[];
+  tags: TagBrief[];
+  collection_ids: number[];
   created_at: string;
 }
 

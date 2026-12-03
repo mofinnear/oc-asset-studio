@@ -15,12 +15,43 @@ pub struct ScanStats {
 pub struct SummaryStats {
     pub total_assets: i64,
     pub final_assets: i64,
+    pub untagged_assets: i64,
+    pub duplicate_assets: i64,
     pub total_aliases: i64,
     pub duplicate_copies: i64,
     pub total_characters: i64,
     pub total_prompts: i64,
     pub total_edges: i64,
     pub total_packs: i64,
+    pub total_tags: i64,
+    pub total_collections: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TagItem {
+    pub id: i64,
+    pub name: String,
+    pub color: String,
+    pub group_name: String,
+    pub asset_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TagBrief {
+    pub id: i64,
+    pub name: String,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionItem {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub color: String,
+    pub asset_count: i64,
+    pub cover_thumb: Option<String>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +142,8 @@ pub struct AssetItem {
     pub alias_count: i64,
     pub has_prompt: bool,
     pub characters: Vec<CharacterBrief>,
+    pub tags: Vec<TagBrief>,
+    pub collection_ids: Vec<i64>,
     pub created_at: String,
 }
 
@@ -171,6 +204,48 @@ pub struct UpdateAssetReq {
     pub version_num: Option<i64>,
     pub iteration_note: Option<String>,
     pub character_ids: Option<Vec<i64>>,
+    pub tag_ids: Option<Vec<i64>>,
+    pub collection_ids: Option<Vec<i64>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateTagReq {
+    pub name: String,
+    pub color: Option<String>,
+    pub group_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateCollectionReq {
+    pub name: String,
+    pub description: Option<String>,
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CollectionAssetsReq {
+    pub asset_ids: Vec<i64>,
+    pub action: String, // "add" | "remove"
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExportCollectionReq {
+    pub folder_slug: Option<String>,
+    pub rename_prefix: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchUpdateReq {
+    pub asset_ids: Vec<i64>,
+    pub add_tag_ids: Option<Vec<i64>>,
+    pub remove_tag_ids: Option<Vec<i64>>,
+    pub add_collection_id: Option<i64>,
+    pub remove_collection_id: Option<i64>,
+    pub add_character_ids: Option<Vec<i64>>,
+    pub status: Option<String>,
+    pub rating: Option<i64>,
+    pub asset_type: Option<String>,
+    pub stack_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

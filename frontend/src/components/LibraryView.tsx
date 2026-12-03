@@ -1,0 +1,1285 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  GitBranch,
+  Grid,
+  Images,
+  Layers,
+  LayoutGrid,
+  Maximize2,
+  PanelRightClose,
+  PanelRightOpen,
+  Plus,
+  Search,
+  Sparkles,
+  Star,
+  Tag,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { api } from '../api';
+import type {
+  AssetDetail,
+  AssetItem,
+  CharacterItem,
+  CollectionItem,
+  SummaryStats,
+  TagItem,
+} from '../types';
+
+interface Props {
+  summary: SummaryStats | null;
+  characters: CharacterItem[];
+  tags: TagItem[];
+  collections: CollectionItem[];
+  onOpenLineage: (assetId: number, compareId?: number) => void;
+  onRefreshAll: () => void;
+  onNotify: (msg: string) => void;
+}
+
+const PRESET_COLORS = [
+  { name: '樱花粉', hex: '#EEA8C5' },
+  { name: '海洋蓝', hex: '#38BDF8' },
+  { name: '午夜靛', hex: '#312E81' },
+  { name: '薄荷青', hex: '#34D399' },
+  { name: '日落橘', hex: '#FB923C' },
+  { name: '丁香紫', hex: '#A78BFA' },
+  { name: '奶油白', hex: '#F4F4F5' },
+  { name: '暖琥珀', hex: '#FBBF24' },
+  { name: '绯红', hex: '#F43F5E' },
+  { name: '深墨黑', hex: '#1E293B' },
+];
+
+const TAG_PALETTE = ['#67E8F9', '#A78BFA', '#34D399', '#F472B6', '#FBBF24', '#FB923C', '#38BDF8', '#F87171'];
+
+export const LibraryView: React.FC<Props> = ({
+  summary,
+  characters,
+  tags,
+  collections,
+  onOpenLineage,
+  onRefreshAll,
+  onNotify,
+}) => {
+  // Left sidebar filter state
+  const [smartView, setSmartView] = useState<string>('all');
+  const [activeCollectionId, setActiveCollectionId] = useState<number | null>(null);
+  const [activeCharacterId, setActiveCharacterId] = useState<number | null>(null);
+  const [activeTagId, setActiveTagId] = useState<number | null>(null);
+  const [activeColor, setActiveColor] = useState<string>('');
+
+  // Toolbar filter & layout state
+  const [q, setQ] = useState('');
+  const [assetType, setAssetType] = useState('all');
+  const [engine, setEngine] = useState('all');
+  const [aspectRatio, setAspectRatio] = useState('all');
+  const [sort, setSort] = useState('default');
+  const [collapseStacks, setCollapseStacks] = useState(true);
+  const [layoutMode, setLayoutMode] = useState<'masonry' | 'grid'>('masonry');
+  const [tileSize, setTileSize] = useState(230);
+  const [showInspector, setShowInspector] = useState(true);
+
+  // Create tag / collection inline state
+  const [creatingCol, setCreatingCol] = useState(false);
+  const [newColName, setNewColName] = useState('');
+  const [creatingTag, setCreatingTag] = useState(false);
+  const [newTagName, setNewTagName] = useState('');
+  const [newTagColor, setNewTagColor] = useState(TAG_PALETTE[0]);
+
+  // Assets & selection state
+  const [items, setItems] = useState<AssetItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [activeId, setActiveId] = useState<number | null>(null);
+  const [checkedIds, setCheckedIds] = useState<number[]>([]);
+  const [detail, setDetail] = useState<AssetDetail | null>(null);
+
+  // Inspector editing state
+  const [tagInput, setTagInput] = useState('');
+  const [noteInput, setNoteInput] = useState('');
+  const [newPrompt, setNewPrompt] = useState('');
+
+  // Quick Look Lightbox
+  const [lightboxId, setLightboxId] = useState<number | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  const selectSmartView = (sv: string) => {
+    setSmartView(sv);
+    setActiveCollectionId(null);
+    setActiveCharacterId(null);
+    setActiveTagId(null);
+  };
+
+  const loadAssets = async () => {
+    setLoading(true);
+    try {
+      const res = await api.getAssets({
+        q,
+        smart_view: smartView !== 'all' ? smartView : undefined,
+        collection_id: activeCollectionId ?? undefined,
+        character_id: activeCharacterId ?? undefined,
+        tag_id: activeTagId ?? undefined,
+        color: activeColor || undefined,
+        asset_type: assetType,
+        engine,
+        aspect_ratio: aspectRatio,
+        sort,
+        collapse_stacks: collapseStacks,
+        limit: 240,
+      });
+      setItems(res.items);
+      setTotal(res.total);
+    } catch (e: any) {
+      onNotify(`加载素材失败: ${e.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const t = setTimeout(loadAssets, 120);
+    return () => clearTimeout(t);
+  }, [
+    q,
+    smartView,
+    activeCollectionId,
+    activeCharacterId,
+    activeTagId,
+    activeColor,
+    assetType,
+    engine,
+    aspectRatio,
+    sort,
+    collapseStacks,
+  ]);
+
+  const loadDetail = async (id: number) => {
+    setActiveId(id);
+    try {
+      const d = await api.getAssetDetail(id);
+      setDetail(d);
+      setNoteInput(d.asset.iteration_note || '');
+    } catch (e: any) {
+      onNotify(`读取详情失败: ${e.message}`);
+    }
+  };
+
+  // Global keyboard shortcuts (Eagle / Finder style)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchRef.current?.focus();
+        return;
+      }
+      if (inInput) return;
+
+      if (e.key === 'Escape') {
+        if (lightboxId !== null) setLightboxId(null);
+        else if (checkedIds.length > 0) setCheckedIds([]);
+        return;
+      }
+
+      if (e.code === 'Space' && activeId) {
+        e.preventDefault();
+        setLightboxId((cur) => (cur === activeId ? null : activeId));
+        return;
+      }
+
+      if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && items.length > 0) {
+        const curId = lightboxId ?? activeId;
+        const idx = items.findIndex((x) => x.id === curId);
+        if (idx >= 0) {
+          e.preventDefault();
+          const nextIdx =
+            e.key === 'ArrowRight'
+              ? Math.min(items.length - 1, idx + 1)
+              : Math.max(0, idx - 1);
+          const nextId = items[nextIdx].id;
+          loadDetail(nextId);
+          if (lightboxId !== null) setLightboxId(nextId);
+        }
+        return;
+      }
+
+      if (activeId && ['1', '2', '3', '4', '5'].includes(e.key)) {
+        const rating = Number(e.key);
+        api.updateAsset(activeId, { rating }).then((d) => {
+          setDetail(d);
+          loadAssets();
+          onNotify(`已评 ${rating} ★`);
+        });
+        return;
+      }
+
+      if (activeId && e.key.toLowerCase() === 'f') {
+        const nextStatus = detail?.asset.status === 'final' ? 'draft' : 'final';
+        api.updateAsset(activeId, { status: nextStatus }).then((d) => {
+          setDetail(d);
+          loadAssets();
+          onRefreshAll();
+          onNotify(nextStatus === 'final' ? '已标记为精选定稿 ★' : '已取消定稿标记');
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeId, lightboxId, items, checkedIds, detail]);
+
+  const toggleCheck = (id: number, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    setCheckedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const handleTileClick = (item: AssetItem, e: React.MouseEvent) => {
+    if (e.metaKey || e.ctrlKey) {
+      toggleCheck(item.id);
+      return;
+    }
+    loadDetail(item.id);
+  };
+
+  // Tag & Collection CRUD
+  const handleCreateCollection = async () => {
+    if (!newColName.trim()) return;
+    try {
+      await api.createCollection(newColName.trim(), '', TAG_PALETTE[collections.length % TAG_PALETTE.length]);
+      setNewColName('');
+      setCreatingCol(false);
+      onRefreshAll();
+      onNotify('已新建合集');
+    } catch (e: any) {
+      onNotify(`创建合集失败: ${e.message}`);
+    }
+  };
+
+  const handleCreateTag = async () => {
+    if (!newTagName.trim()) return;
+    try {
+      await api.createTag(newTagName.trim(), newTagColor, '自定义');
+      setNewTagName('');
+      setCreatingTag(false);
+      onRefreshAll();
+      onNotify('已新建标签');
+    } catch (e: any) {
+      onNotify(`创建标签失败: ${e.message}`);
+    }
+  };
+
+  const handleAttachTagByName = async (name: string) => {
+    if (!detail || !name.trim()) return;
+    const clean = name.trim();
+    let target = tags.find((t) => t.name.toLowerCase() === clean.toLowerCase());
+    if (!target) {
+      const created = await api.createTag(clean, TAG_PALETTE[tags.length % TAG_PALETTE.length], '自定义');
+      target = { id: created.id, name: created.name, color: TAG_PALETTE[tags.length % TAG_PALETTE.length], group_name: '自定义', asset_count: 0 };
+    }
+    const curIds = detail.asset.tags.map((t) => t.id);
+    if (!curIds.includes(target.id)) {
+      const d = await api.updateAsset(detail.asset.id, { tag_ids: [...curIds, target.id] });
+      setDetail(d);
+      loadAssets();
+      onRefreshAll();
+    }
+    setTagInput('');
+  };
+
+  const handleRemoveTagFromDetail = async (tagId: number) => {
+    if (!detail) return;
+    const nextIds = detail.asset.tags.map((t) => t.id).filter((id) => id !== tagId);
+    const d = await api.updateAsset(detail.asset.id, { tag_ids: nextIds });
+    setDetail(d);
+    loadAssets();
+    onRefreshAll();
+  };
+
+  const handleToggleCollectionOnDetail = async (colId: number) => {
+    if (!detail) return;
+    const has = detail.asset.collection_ids.includes(colId);
+    const nextIds = has
+      ? detail.asset.collection_ids.filter((id) => id !== colId)
+      : [...detail.asset.collection_ids, colId];
+    const d = await api.updateAsset(detail.asset.id, { collection_ids: nextIds });
+    setDetail(d);
+    loadAssets();
+    onRefreshAll();
+  };
+
+  const handleToggleCharOnDetail = async (charId: number) => {
+    if (!detail) return;
+    const cur = detail.asset.characters.map((c) => c.id);
+    const next = cur.includes(charId) ? cur.filter((id) => id !== charId) : [...cur, charId];
+    const d = await api.updateAsset(detail.asset.id, { character_ids: next });
+    setDetail(d);
+    loadAssets();
+    onRefreshAll();
+  };
+
+  const handleBatchAction = async (payload: Record<string, unknown>, msg: string) => {
+    if (checkedIds.length === 0) return;
+    try {
+      await api.batchUpdateAssets({ asset_ids: checkedIds, ...payload });
+      onNotify(`${msg}（${checkedIds.length} 张）`);
+      loadAssets();
+      onRefreshAll();
+      if (activeId && checkedIds.includes(activeId)) loadDetail(activeId);
+    } catch (e: any) {
+      onNotify(`批量操作失败: ${e.message}`);
+    }
+  };
+
+  const handleBatchSafeRemove = async () => {
+    if (checkedIds.length === 0) return;
+    const reason = window.prompt(
+      `将把已选中的 ${checkedIds.length} 张图片通过 safe-rm 挪入 99_待删除（绝不真删）。请输入原因：`,
+      '素材库批量筛选淘汰'
+    );
+    if (!reason) return;
+    let moved = 0;
+    for (const id of checkedIds) {
+      try {
+        const res = await api.safeRemoveAsset(id, reason, false);
+        moved += res.moved_files;
+      } catch {}
+    }
+    setCheckedIds([]);
+    setDetail(null);
+    setActiveId(null);
+    loadAssets();
+    onRefreshAll();
+    onNotify(`safe-rm 已安全移出 ${moved} 个文件`);
+  };
+
+  const handleExportActiveCollection = async () => {
+    if (!activeCollectionId) return;
+    const col = collections.find((c) => c.id === activeCollectionId);
+    const prefix = window.prompt(
+      `将把合集「${col?.name}」中的图片规整导出到 输出/YYYY-MM-DD-合集-.../ 并生成 README 清单（原图保留不动）。\n可选统一命名前缀（留空则保留原文件名并加序号）：`,
+      ''
+    );
+    if (prefix === null) return;
+    try {
+      const res = await api.exportCollection(activeCollectionId, col?.name, prefix);
+      onNotify(`规整导出完成：${res.exported} 张 → ${res.output_dir}`);
+    } catch (e: any) {
+      onNotify(`导出失败: ${e.message}`);
+    }
+  };
+
+  const masonryCols = useMemo(() => {
+    if (tileSize >= 310) return 3;
+    if (tileSize >= 230) return 4;
+    if (tileSize >= 180) return 5;
+    return 6;
+  }, [tileSize]);
+
+  const activeCollection = collections.find((c) => c.id === activeCollectionId) || null;
+  const lightboxAsset = lightboxId ? items.find((i) => i.id === lightboxId) || detail?.asset || null : null;
+
+  return (
+    <div className="dam-layout">
+      {/* LEFT SIDEBAR (Eagle Style) */}
+      <aside className="dam-sidebar">
+        <div className="sidebar-section">
+          <div className="sidebar-heading">智能视图</div>
+          <button
+            className={`sidebar-item ${smartView === 'all' && !activeCollectionId && !activeCharacterId && !activeTagId ? 'active' : ''}`}
+            onClick={() => selectSmartView('all')}
+          >
+            <span className="sidebar-item-left">
+              <Images size={14} /> <span className="sidebar-item-label">全部素材</span>
+            </span>
+            <span className="sidebar-count">{summary?.total_assets ?? 0}</span>
+          </button>
+          <button
+            className={`sidebar-item ${smartView === 'finals' ? 'active' : ''}`}
+            onClick={() => selectSmartView('finals')}
+          >
+            <span className="sidebar-item-left">
+              <Sparkles size={14} color="#34d399" /> <span className="sidebar-item-label">精选定稿</span>
+            </span>
+            <span className="sidebar-count">{summary?.final_assets ?? 0}</span>
+          </button>
+          <button
+            className={`sidebar-item ${smartView === 'untagged' ? 'active' : ''}`}
+            onClick={() => selectSmartView('untagged')}
+          >
+            <span className="sidebar-item-left">
+              <Tag size={14} color="#fbbf24" /> <span className="sidebar-item-label">未打标签</span>
+            </span>
+            <span className="sidebar-count">{summary?.untagged_assets ?? 0}</span>
+          </button>
+          <button
+            className={`sidebar-item ${smartView === 'top_rated' ? 'active' : ''}`}
+            onClick={() => selectSmartView('top_rated')}
+          >
+            <span className="sidebar-item-left">
+              <Star size={14} color="#facc15" /> <span className="sidebar-item-label">高分收藏 (4★+)</span>
+            </span>
+          </button>
+          <button
+            className={`sidebar-item ${smartView === 'duplicates' ? 'active' : ''}`}
+            onClick={() => selectSmartView('duplicates')}
+          >
+            <span className="sidebar-item-left">
+              <Layers size={14} color="#a78bfa" /> <span className="sidebar-item-label">重复副本排查</span>
+            </span>
+            <span className="sidebar-count">{summary?.duplicate_assets ?? 0}</span>
+          </button>
+        </div>
+
+        {/* Collections / Virtual Folders */}
+        <div className="sidebar-section">
+          <div className="sidebar-heading">
+            <span>合集 / 规整文件夹</span>
+            <button
+              className="btn btn-sm"
+              style={{ padding: '1px 5px' }}
+              onClick={() => setCreatingCol((v) => !v)}
+              title="新建虚拟合集"
+            >
+              <FolderPlus size={12} />
+            </button>
+          </div>
+          {creatingCol && (
+            <div style={{ display: 'flex', gap: 4, padding: '2px 6px 6px' }}>
+              <input
+                className="input"
+                style={{ flex: 1, padding: '4px 7px', fontSize: 12 }}
+                placeholder="合集名..."
+                value={newColName}
+                onChange={(e) => setNewColName(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && handleCreateCollection()}
+                autoFocus
+              />
+              <button className="btn btn-primary btn-sm" onClick={handleCreateCollection}>
+                建
+              </button>
+            </div>
+          )}
+          {collections.map((c) => (
+            <button
+              key={c.id}
+              className={`sidebar-item ${activeCollectionId === c.id ? 'active' : ''}`}
+              onClick={() => {
+                setActiveCollectionId(activeCollectionId === c.id ? null : c.id);
+                setSmartView('all');
+              }}
+            >
+              <span className="sidebar-item-left">
+                <Folder size={14} color={c.color} />
+                <span className="sidebar-item-label">{c.name}</span>
+              </span>
+              <span className="sidebar-count">{c.asset_count}</span>
+            </button>
+          ))}
+        </div>
+
+        {/* Color Filter (Eagle signature) */}
+        <div className="sidebar-section">
+          <div className="sidebar-heading">
+            <span>色系检索</span>
+            {activeColor && (
+              <button
+                className="btn btn-sm"
+                style={{ padding: '1px 5px', fontSize: 10 }}
+                onClick={() => setActiveColor('')}
+              >
+                清除
+              </button>
+            )}
+          </div>
+          <div className="color-filter-grid">
+            {PRESET_COLORS.map((c) => (
+              <button
+                key={c.hex}
+                className={`color-filter-btn ${activeColor === c.hex ? 'active' : ''}`}
+                style={{ background: c.hex }}
+                title={`${c.name} (${c.hex})`}
+                onClick={() => setActiveColor(activeColor === c.hex ? '' : c.hex)}
+              />
+            ))}
+          </div>
+        </div>
+
+        {/* Tags */}
+        <div className="sidebar-section">
+          <div className="sidebar-heading">
+            <span>标签 ({tags.length})</span>
+            <button
+              className="btn btn-sm"
+              style={{ padding: '1px 5px' }}
+              onClick={() => setCreatingTag((v) => !v)}
+              title="新建标签"
+            >
+              <Plus size={12} />
+            </button>
+          </div>
+          {creatingTag && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, padding: '2px 6px 6px' }}>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <input
+                  className="input"
+                  style={{ flex: 1, padding: '4px 7px', fontSize: 12 }}
+                  placeholder="新标签名..."
+                  value={newTagName}
+                  onChange={(e) => setNewTagName(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleCreateTag()}
+                  autoFocus
+                />
+                <button className="btn btn-primary btn-sm" onClick={handleCreateTag}>
+                  建
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: 4 }}>
+                {TAG_PALETTE.map((hex) => (
+                  <span
+                    key={hex}
+                    className="swatch"
+                    style={{
+                      background: hex,
+                      width: 14,
+                      height: 14,
+                      boxShadow: newTagColor === hex ? '0 0 0 2px #fff' : 'none',
+                    }}
+                    onClick={() => setNewTagColor(hex)}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {tags.map((t) => (
+              <button
+                key={t.id}
+                className={`sidebar-item ${activeTagId === t.id ? 'active' : ''}`}
+                onClick={() => {
+                  setActiveTagId(activeTagId === t.id ? null : t.id);
+                  setSmartView('all');
+                }}
+              >
+                <span className="sidebar-item-left">
+                  <span className="color-dot" style={{ background: t.color }} />
+                  <span className="sidebar-item-label">{t.name}</span>
+                </span>
+                <span className="sidebar-count">{t.asset_count}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Characters */}
+        <div className="sidebar-section">
+          <div className="sidebar-heading">原创主角 ({characters.length})</div>
+          {characters.map((c) => (
+            <button
+              key={c.id}
+              className={`sidebar-item ${activeCharacterId === c.id ? 'active' : ''}`}
+              onClick={() => {
+                setActiveCharacterId(activeCharacterId === c.id ? null : c.id);
+                setSmartView('all');
+              }}
+            >
+              <span className="sidebar-item-left">
+                {c.canonical_thumb ? (
+                  <img className="char-avatar" src={c.canonical_thumb} alt={c.name_zh} />
+                ) : (
+                  <span className="color-dot" style={{ background: 'var(--accent)' }} />
+                )}
+                <span className="sidebar-item-label">
+                  {c.code} {c.name_zh}
+                </span>
+              </span>
+              <span className="sidebar-count">{c.total_assets}</span>
+            </button>
+          ))}
+        </div>
+      </aside>
+
+      {/* CENTER STAGE */}
+      <section className="dam-center">
+        <div className="dam-toolbar">
+          <div style={{ position: 'relative', flex: '1 1 200px', maxWidth: 320 }}>
+            <Search size={13} style={{ position: 'absolute', left: 9, top: 9, color: 'var(--text-dim)' }} />
+            <input
+              ref={searchRef}
+              className="input"
+              style={{ width: '100%', paddingLeft: 28, paddingTop: 5, paddingBottom: 5 }}
+              placeholder="搜索文件名 / 标签 / 角色 / Prompt (⌘K)"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+            />
+          </div>
+
+          <select className="select" value={assetType} onChange={(e) => setAssetType(e.target.value)}>
+            <option value="all">全部类型</option>
+            <option value="sheet">定妆设定表</option>
+            <option value="wallpaper">场景壁纸</option>
+            <option value="pilot">画风实验</option>
+            <option value="concept">早期概念/OC</option>
+          </select>
+
+          <select className="select" value={engine} onChange={(e) => setEngine(e.target.value)}>
+            <option value="all">全部引擎</option>
+            <option value="codex">Codex</option>
+            <option value="krea2">Krea2</option>
+            <option value="mflux">mflux</option>
+            <option value="sdxl">SDXL</option>
+          </select>
+
+          <select className="select" value={aspectRatio} onChange={(e) => setAspectRatio(e.target.value)}>
+            <option value="all">全部画幅</option>
+            <option value="16:9">16:9</option>
+            <option value="9:16">9:16</option>
+            <option value="21:9">21:9</option>
+            <option value="1:1">1:1</option>
+          </select>
+
+          <select className="select" value={sort} onChange={(e) => setSort(e.target.value)}>
+            <option value="default">排序：定稿优先</option>
+            <option value="newest">排序：最新创建</option>
+            <option value="rating">排序：评分最高</option>
+            <option value="name">排序：文件名</option>
+            <option value="resolution">排序：最高分辨率</option>
+          </select>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={collapseStacks}
+              onChange={(e) => setCollapseStacks(e.target.checked)}
+            />
+            折叠版本堆叠
+          </label>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginLeft: 'auto' }}>
+            {activeCollection && (
+              <button className="btn btn-primary btn-sm" onClick={handleExportActiveCollection}>
+                <Download size={13} /> 规整导出「{activeCollection.name}」
+              </button>
+            )}
+
+            <button
+              className="btn btn-sm"
+              onClick={() => setCheckedIds(checkedIds.length === items.length ? [] : items.map((i) => i.id))}
+              title="全选/取消全选当前列表"
+            >
+              {checkedIds.length > 0 ? `已选 ${checkedIds.length}` : '全选'}
+            </button>
+
+            <button
+              className={`btn btn-sm ${layoutMode === 'masonry' ? 'btn-primary' : ''}`}
+              onClick={() => setLayoutMode('masonry')}
+              title="瀑布流（保持 16:9 / 9:16 原比例）"
+            >
+              <LayoutGrid size={13} />
+            </button>
+            <button
+              className={`btn btn-sm ${layoutMode === 'grid' ? 'btn-primary' : ''}`}
+              onClick={() => setLayoutMode('grid')}
+              title="规整网格"
+            >
+              <Grid size={13} />
+            </button>
+
+            <input
+              type="range"
+              min={150}
+              max={340}
+              value={tileSize}
+              onChange={(e) => setTileSize(Number(e.target.value))}
+              style={{ width: 76, accentColor: 'var(--accent)' }}
+              title="缩放缩略图尺寸"
+            />
+
+            <span className="chip">{loading ? '...' : `${total} 项`}</span>
+
+            <button
+              className="btn btn-sm"
+              onClick={() => setShowInspector((v) => !v)}
+              title="切换右侧属性栏"
+            >
+              {showInspector ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
+            </button>
+          </div>
+        </div>
+
+        {/* Active filter breadcrumb strip */}
+        {(activeColor || activeCollection || activeCharacterId || activeTagId) && (
+          <div style={{ display: 'flex', gap: 6, padding: '6px 14px', background: '#0f1118', borderBottom: '1px solid var(--border)', flexWrap: 'wrap', alignItems: 'center' }}>
+            <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>当前筛选：</span>
+            {activeCollection && (
+              <span className="tag-pill">
+                合集: {activeCollection.name}
+                <button onClick={() => setActiveCollectionId(null)}><X size={11} /></button>
+              </span>
+            )}
+            {activeCharacterId && (
+              <span className="tag-pill">
+                角色: {characters.find((c) => c.id === activeCharacterId)?.name_zh}
+                <button onClick={() => setActiveCharacterId(null)}><X size={11} /></button>
+              </span>
+            )}
+            {activeTagId && (
+              <span className="tag-pill">
+                标签: {tags.find((t) => t.id === activeTagId)?.name}
+                <button onClick={() => setActiveTagId(null)}><X size={11} /></button>
+              </span>
+            )}
+            {activeColor && (
+              <span className="tag-pill">
+                <span className="color-dot" style={{ background: activeColor }} />
+                色系: {activeColor}
+                <button onClick={() => setActiveColor('')}><X size={11} /></button>
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Main Image Canvas */}
+        <div className="dam-canvas">
+          {items.length === 0 && !loading ? (
+            <div style={{ textAlign: 'center', padding: 60, color: 'var(--text-dim)' }}>
+              当前筛选条件下没有图片。尝试清除部分筛选，或点击右上角「刷新扫描」。
+            </div>
+          ) : (
+            <div
+              className={layoutMode === 'masonry' ? 'dam-masonry' : 'dam-grid'}
+              style={
+                layoutMode === 'masonry'
+                  ? { columnCount: masonryCols }
+                  : { gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))` }
+              }
+            >
+              {items.map((a) => {
+                const isChecked = checkedIds.includes(a.id);
+                const isActive = activeId === a.id;
+                return (
+                  <div
+                    key={a.id}
+                    className={`dam-tile ${isActive ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
+                    onClick={(e) => handleTileClick(a, e)}
+                    onDoubleClick={() => {
+                      loadDetail(a.id);
+                      setLightboxId(a.id);
+                    }}
+                  >
+                    <div className="dam-tile-media">
+                      <img src={a.thumb_url} alt={a.filename} loading="lazy" />
+                      <div className="dam-tile-check" onClick={(e) => toggleCheck(a.id, e)}>
+                        {isChecked && <Check size={13} strokeWidth={3} />}
+                      </div>
+                      <div className="dam-tile-top-right">
+                        {a.status === 'final' && <span className="dam-pill final">定稿</span>}
+                        {a.stack_count > 1 && <span className="dam-pill stack">{a.stack_count}版</span>}
+                        {a.alias_count > 1 && <span className="dam-pill">{a.alias_count}副本</span>}
+                      </div>
+                    </div>
+                    <div className="dam-tile-footer">
+                      <div className="dam-tile-name" title={a.filename}>
+                        {a.filename}
+                      </div>
+                      <div className="dam-tile-sub">
+                        <span>
+                          {a.width}×{a.height}
+                          {a.rating > 0 ? ` · ${'★'.repeat(a.rating)}` : ''}
+                        </span>
+                        <span>{a.characters[0]?.name_zh || a.engine}</span>
+                      </div>
+                      {a.tags.length > 0 && (
+                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 2 }}>
+                          {a.tags.slice(0, 3).map((t) => (
+                            <span
+                              key={t.id}
+                              style={{
+                                fontSize: 10,
+                                padding: '1px 5px',
+                                borderRadius: 4,
+                                background: 'rgba(255,255,255,0.06)',
+                                color: t.color,
+                              }}
+                            >
+                              #{t.name}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* FLOATING BATCH ACTION BAR */}
+        {checkedIds.length > 0 && (
+          <div className="batch-bar">
+            <span className="chip chip-violet">已选 {checkedIds.length} 张</span>
+
+            <select
+              className="select"
+              style={{ padding: '4px 8px', fontSize: 12 }}
+              value=""
+              onChange={(e) => {
+                if (e.target.value) {
+                  handleBatchAction({ add_tag_ids: [Number(e.target.value)] }, '已批量打标签');
+                }
+              }}
+            >
+              <option value="">+ 批量打标签...</option>
+              {tags.map((t) => (
+                <option key={t.id} value={t.id}>
+                  #{t.name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              className="select"
+              style={{ padding: '4px 8px', fontSize: 12 }}
+              value=""
+              onChange={(e) => {
+                if (e.target.value) {
+                  handleBatchAction({ add_collection_id: Number(e.target.value) }, '已加入合集');
+                }
+              }}
+            >
+              <option value="">+ 加入合集...</option>
+              {collections.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              className="select"
+              style={{ padding: '4px 8px', fontSize: 12 }}
+              value=""
+              onChange={(e) => {
+                if (e.target.value) {
+                  handleBatchAction({ add_character_ids: [Number(e.target.value)] }, '已绑定主角');
+                }
+              }}
+            >
+              <option value="">+ 绑定主角...</option>
+              {characters.map((c) => (
+                <option key={c.id} value={c.id}>
+                  #{c.code} {c.name_zh}
+                </option>
+              ))}
+            </select>
+
+            <button
+              className="btn btn-sm"
+              onClick={() => handleBatchAction({ status: 'final' }, '已批量设为定稿')}
+            >
+              设为定稿
+            </button>
+
+            <button
+              className="btn btn-sm"
+              onClick={() => handleBatchAction({ rating: 5 }, '已批量评 5★')}
+            >
+              5★
+            </button>
+
+            {checkedIds.length === 2 && (
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={() => onOpenLineage(checkedIds[1], checkedIds[0])}
+              >
+                <GitBranch size={13} /> 双图对比
+              </button>
+            )}
+
+            <button className="btn btn-danger btn-sm" onClick={handleBatchSafeRemove}>
+              <Trash2 size={13} /> safe-rm
+            </button>
+
+            <button className="btn btn-sm" onClick={() => setCheckedIds([])}>
+              <X size={13} />
+            </button>
+          </div>
+        )}
+      </section>
+
+      {/* RIGHT INSPECTOR (Eagle Style) */}
+      {showInspector && (
+        <aside className="inspector-pane" style={{ width: 340 }}>
+          {!detail ? (
+            <div style={{ color: 'var(--text-dim)', padding: '40px 12px', textAlign: 'center', lineHeight: 1.8 }}>
+              点击任意图片查看属性与标签<br />
+              <span className="mono">Space</span> 全屏预览 · <span className="mono">←/→</span> 切图<br />
+              <span className="mono">1-5</span> 快速打星 · <span className="mono">F</span> 切换定稿<br />
+              <span className="mono">⌘+点击</span> 多选批量整理
+            </div>
+          ) : (
+            <>
+              <div className="thumb-wrap" style={{ borderRadius: 8, cursor: 'pointer' }} onClick={() => setLightboxId(detail.asset.id)}>
+                <img src={detail.asset.raw_url} alt={detail.asset.filename} />
+              </div>
+
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button className="btn btn-primary btn-sm" style={{ flex: 1 }} onClick={() => onOpenLineage(detail.asset.id)}>
+                  <GitBranch size={13} /> 演进对比台
+                </button>
+                <button className="btn btn-sm" onClick={() => setLightboxId(detail.asset.id)} title="全屏预览 (Space)">
+                  <Maximize2 size={13} />
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => api.revealInFinder(detail.asset.id).then(() => onNotify('已在 Finder 中定位'))}
+                  title="在 Finder 中显示"
+                >
+                  <FolderOpen size={13} />
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    navigator.clipboard.writeText(detail.asset.primary_path);
+                    onNotify('已复制原图路径');
+                  }}
+                  title="复制文件路径"
+                >
+                  <Copy size={13} />
+                </button>
+              </div>
+
+              {/* Dominant Colors + Similar Color Search */}
+              <div className="section-box">
+                <div className="section-label">
+                  <span>主色调（点击搜同色系）</span>
+                  <span className="mono">{detail.asset.width}×{detail.asset.height} ({detail.asset.aspect_ratio})</span>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {detail.asset.dominant_colors.map((hex) => (
+                    <button
+                      key={hex}
+                      className="btn btn-sm mono"
+                      style={{ padding: '3px 7px', gap: 5 }}
+                      onClick={() => {
+                        setActiveColor(hex);
+                        onNotify(`按相近色 ${hex} 检索`);
+                      }}
+                      title={`点击按 ${hex} 搜同色系`}
+                    >
+                      <span className="swatch" style={{ background: hex, width: 12, height: 12 }} />
+                      {hex}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Status & Rating */}
+              <div className="section-box">
+                <div className="section-label">状态与星级（快捷键 F / 1-5）</div>
+                <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
+                  {(['final', 'candidate', 'draft'] as const).map((st) => (
+                    <button
+                      key={st}
+                      className={`btn btn-sm ${detail.asset.status === st ? 'btn-primary' : ''}`}
+                      onClick={async () => {
+                        const d = await api.updateAsset(detail.asset.id, { status: st });
+                        setDetail(d);
+                        loadAssets();
+                        onRefreshAll();
+                      }}
+                    >
+                      {st === 'final' ? '定稿' : st === 'candidate' ? '候选' : '草稿'}
+                    </button>
+                  ))}
+                  <div style={{ display: 'flex', gap: 2, marginLeft: 'auto' }}>
+                    {[1, 2, 3, 4, 5].map((n) => (
+                      <button
+                        key={n}
+                        className="btn btn-sm"
+                        style={{ padding: '3px 4px', color: n <= detail.asset.rating ? 'var(--warn)' : 'var(--text-dim)' }}
+                        onClick={async () => {
+                          const d = await api.updateAsset(detail.asset.id, { rating: n });
+                          setDetail(d);
+                          loadAssets();
+                        }}
+                      >
+                        <Star size={12} fill={n <= detail.asset.rating ? 'currentColor' : 'none'} />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Tag Editor */}
+              <div className="section-box">
+                <div className="section-label">标签（输入新词回车即创建并贴上）</div>
+                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                  {detail.asset.tags.map((t) => (
+                    <span key={t.id} className="tag-pill" style={{ borderColor: t.color }}>
+                      <span className="color-dot" style={{ background: t.color }} />
+                      {t.name}
+                      <button onClick={() => handleRemoveTagFromDetail(t.id)}>
+                        <X size={11} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+                <div style={{ display: 'flex', gap: 5 }}>
+                  <input
+                    className="input"
+                    style={{ flex: 1, padding: '4px 8px', fontSize: 12 }}
+                    placeholder="输入标签名回车..."
+                    list="studio-tag-datalist"
+                    value={tagInput}
+                    onChange={(e) => setTagInput(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleAttachTagByName(tagInput)}
+                  />
+                  <datalist id="studio-tag-datalist">
+                    {tags.map((t) => (
+                      <option key={t.id} value={t.name} />
+                    ))}
+                  </datalist>
+                  <button className="btn btn-sm" onClick={() => handleAttachTagByName(tagInput)}>
+                    添加
+                  </button>
+                </div>
+                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                  {tags
+                    .filter((t) => !detail.asset.tags.some((at) => at.id === t.id))
+                    .slice(0, 8)
+                    .map((t) => (
+                      <button
+                        key={t.id}
+                        className="btn btn-sm"
+                        style={{ padding: '2px 6px', fontSize: 11, color: 'var(--text-muted)' }}
+                        onClick={() => handleAttachTagByName(t.name)}
+                      >
+                        + {t.name}
+                      </button>
+                    ))}
+                </div>
+              </div>
+
+              {/* Collections */}
+              <div className="section-box">
+                <div className="section-label">所属合集 / 规整文件夹</div>
+                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                  {collections.map((c) => {
+                    const active = detail.asset.collection_ids.includes(c.id);
+                    return (
+                      <button
+                        key={c.id}
+                        className={`btn btn-sm ${active ? 'btn-primary' : ''}`}
+                        style={{ padding: '3px 8px', fontSize: 11 }}
+                        onClick={() => handleToggleCollectionOnDetail(c.id)}
+                      >
+                        <Folder size={11} /> {c.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Characters */}
+              <div className="section-box">
+                <div className="section-label">关联角色</div>
+                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', maxHeight: 84, overflowY: 'auto' }}>
+                  {characters.map((c) => {
+                    const linked = detail.asset.characters.some((x) => x.id === c.id);
+                    return (
+                      <button
+                        key={c.id}
+                        className={`btn btn-sm ${linked ? 'btn-primary' : ''}`}
+                        style={{ padding: '2px 7px', fontSize: 11 }}
+                        onClick={() => handleToggleCharOnDetail(c.id)}
+                      >
+                        {c.code} {c.name_zh}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Stack Siblings */}
+              {detail.stack_siblings.length > 1 && (
+                <div className="section-box">
+                  <div className="section-label">
+                    <span>演进版本组 ({detail.stack_siblings.length})</span>
+                    <span className="mono">{detail.asset.stack_key}</span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, overflowX: 'auto', paddingBottom: 4 }}>
+                    {detail.stack_siblings.map((sib) => (
+                      <div
+                        key={sib.id}
+                        onClick={() => loadDetail(sib.id)}
+                        style={{
+                          width: 86,
+                          flexShrink: 0,
+                          cursor: 'pointer',
+                          border: sib.id === detail.asset.id ? '1px solid var(--accent)' : '1px solid var(--border)',
+                          borderRadius: 6,
+                          overflow: 'hidden',
+                        }}
+                      >
+                        <img src={sib.thumb_url} style={{ width: '100%', height: 48, objectFit: 'cover', display: 'block' }} />
+                        <div style={{ padding: '2px 4px', fontSize: 10 }}>
+                          V{sib.version_num} {sib.status === 'final' ? '★' : ''}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Note & Prompt */}
+              <div className="section-box">
+                <div className="section-label">备注 & Prompt ({detail.prompts.length})</div>
+                <div style={{ display: 'flex', gap: 5 }}>
+                  <input
+                    className="input"
+                    style={{ flex: 1, padding: '4px 8px', fontSize: 12 }}
+                    placeholder="迭代备注..."
+                    value={noteInput}
+                    onChange={(e) => setNoteInput(e.target.value)}
+                  />
+                  <button
+                    className="btn btn-sm"
+                    onClick={async () => {
+                      const d = await api.updateAsset(detail.asset.id, { iteration_note: noteInput });
+                      setDetail(d);
+                      onNotify('已保存备注');
+                    }}
+                  >
+                    存
+                  </button>
+                </div>
+                {detail.prompts.slice(0, 2).map((p) => (
+                  <div key={p.id} className="mono" style={{ background: 'var(--bg)', padding: 6, borderRadius: 6, maxHeight: 90, overflowY: 'auto', whiteSpace: 'pre-wrap' }}>
+                    {p.prompt_text}
+                  </div>
+                ))}
+                <textarea
+                  className="textarea"
+                  rows={2}
+                  placeholder="补充 Prompt..."
+                  value={newPrompt}
+                  onChange={(e) => setNewPrompt(e.target.value)}
+                />
+                <button
+                  className="btn btn-sm"
+                  disabled={!newPrompt.trim()}
+                  onClick={async () => {
+                    const d = await api.addPrompt(detail.asset.id, { prompt_text: newPrompt.trim() });
+                    setDetail(d);
+                    setNewPrompt('');
+                    onNotify('Prompt 已写入');
+                  }}
+                >
+                  <Plus size={12} /> 写入 Prompt
+                </button>
+              </div>
+
+              {/* Aliases & Safe-RM */}
+              <div className="section-box">
+                <div className="section-label">文件路径与副本 ({detail.aliases.length})</div>
+                {detail.aliases.map((al) => (
+                  <div key={al.id} className="mono" style={{ fontSize: 10, wordBreak: 'break-all', color: al.is_archived_copy ? 'var(--accent-2)' : 'var(--text-muted)' }}>
+                    {al.is_archived_copy ? '[归集] ' : '[原档] '}
+                    {al.file_path}
+                  </div>
+                ))}
+                <button
+                  className="btn btn-danger btn-sm"
+                  onClick={async () => {
+                    const reason = window.prompt(`safe-rm 移入 99_待删除：${detail.asset.filename}\n原因：`, '素材库清理废稿');
+                    if (!reason) return;
+                    const res = await api.safeRemoveAsset(detail.asset.id, reason, false);
+                    onNotify(`safe-rm 已移出 ${res.moved_files} 个文件`);
+                    setDetail(null);
+                    setActiveId(null);
+                    loadAssets();
+                    onRefreshAll();
+                  }}
+                >
+                  <Trash2 size={13} /> safe-rm 移入 99_待删除
+                </button>
+              </div>
+            </>
+          )}
+        </aside>
+      )}
+
+      {/* SPACEBAR QUICK LOOK LIGHTBOX */}
+      {lightboxAsset && (
+        <div className="lightbox-backdrop" onClick={() => setLightboxId(null)}>
+          <div className="lightbox-header" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <b>{lightboxAsset.filename}</b>
+              <span className="chip">{lightboxAsset.width}×{lightboxAsset.height}</span>
+              {lightboxAsset.status === 'final' && <span className="chip chip-final">定稿</span>}
+              {lightboxAsset.rating > 0 && <span className="chip chip-warn">{'★'.repeat(lightboxAsset.rating)}</span>}
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>
+                ←/→ 切图 · 1-5 打星 · F 定稿 · Esc 退出
+              </span>
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  const id = lightboxAsset.id;
+                  setLightboxId(null);
+                  onOpenLineage(id);
+                }}
+              >
+                <GitBranch size={13} /> 去演进对比台
+              </button>
+              <button className="btn btn-sm" onClick={() => setLightboxId(null)}>
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+          <div className="lightbox-body" onClick={(e) => e.stopPropagation()}>
+            <button
+              className="lightbox-nav"
+              style={{ left: 20 }}
+              onClick={() => {
+                const idx = items.findIndex((x) => x.id === lightboxAsset.id);
+                if (idx > 0) {
+                  const id = items[idx - 1].id;
+                  loadDetail(id);
+                  setLightboxId(id);
+                }
+              }}
+            >
+              <ChevronLeft size={22} />
+            </button>
+            <img src={lightboxAsset.raw_url} alt={lightboxAsset.filename} />
+            <button
+              className="lightbox-nav"
+              style={{ right: 20 }}
+              onClick={() => {
+                const idx = items.findIndex((x) => x.id === lightboxAsset.id);
+                if (idx >= 0 && idx < items.length - 1) {
+                  const id = items[idx + 1].id;
+                  loadDetail(id);
+                  setLightboxId(id);
+                }
+              }}
+            >
+              <ChevronRight size={22} />
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

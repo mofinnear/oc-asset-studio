@@ -2,11 +2,13 @@ import type {
   AssetDetail,
   AssetItem,
   CharacterItem,
+  CollectionItem,
   LineageGraph,
   PackRecord,
   ScanRoot,
   ScanStats,
   SummaryStats,
+  TagItem,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -24,6 +26,38 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getSummary: () => request<SummaryStats>('/api/summary'),
   getCharacters: () => request<CharacterItem[]>('/api/characters'),
+  getTags: () => request<TagItem[]>('/api/tags'),
+  createTag: (name: string, color?: string, group_name?: string) =>
+    request<{ ok: boolean; id: number; name: string }>('/api/tags', {
+      method: 'POST',
+      body: JSON.stringify({ name, color, group_name }),
+    }),
+  deleteTag: (id: number) => request<{ ok: boolean }>(`/api/tags/${id}`, { method: 'DELETE' }),
+  getCollections: () => request<CollectionItem[]>('/api/collections'),
+  createCollection: (name: string, description?: string, color?: string) =>
+    request<{ ok: boolean; id: number; name: string }>('/api/collections', {
+      method: 'POST',
+      body: JSON.stringify({ name, description, color }),
+    }),
+  deleteCollection: (id: number) =>
+    request<{ ok: boolean }>(`/api/collections/${id}`, { method: 'DELETE' }),
+  updateCollectionAssets: (colId: number, asset_ids: number[], action: 'add' | 'remove') =>
+    request<{ ok: boolean; count: number }>(`/api/collections/${colId}/assets`, {
+      method: 'POST',
+      body: JSON.stringify({ asset_ids, action }),
+    }),
+  exportCollection: (colId: number, folder_slug?: string, rename_prefix?: string) =>
+    request<{ ok: boolean; exported: number; output_dir: string }>(`/api/collections/${colId}/export`, {
+      method: 'POST',
+      body: JSON.stringify({ folder_slug, rename_prefix }),
+    }),
+  batchUpdateAssets: (body: Record<string, unknown>) =>
+    request<{ ok: boolean; updated: number }>('/api/assets/batch-update', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  revealInFinder: (id: number) =>
+    request<{ ok: boolean; path: string }>(`/api/assets/${id}/reveal`, { method: 'POST' }),
   getAssets: (params: Record<string, string | number | boolean | undefined>) => {
     const sp = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {

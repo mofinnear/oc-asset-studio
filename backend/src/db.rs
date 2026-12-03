@@ -5,8 +5,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::config::{db_path, ensure_runtime_dirs};
 use crate::models::{
-    AssetAlias, AssetDetail, AssetItem, CharacterBrief, CharacterItem, LineageEdgeDto,
-    LineageGraph, LineageLinkNode, PackRecord, PromptRecord, ScanRoot, SummaryStats,
+    AssetAlias, AssetDetail, AssetItem, CharacterBrief, CharacterItem, CollectionItem,
+    LineageEdgeDto, LineageGraph, LineageLinkNode, PackRecord, PromptRecord, ScanRoot,
+    SummaryStats, TagBrief, TagItem,
 };
 
 pub fn utc_now_iso() -> String {
@@ -128,6 +129,36 @@ CREATE TABLE IF NOT EXISTS packs (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS tags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    color TEXT NOT NULL DEFAULT '#67E8F9',
+    group_name TEXT NOT NULL DEFAULT '通用',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS asset_tags (
+    asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (asset_id, tag_id)
+);
+
+CREATE TABLE IF NOT EXISTS collections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    color TEXT NOT NULL DEFAULT '#A78BFA',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS collection_assets (
+    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (collection_id, asset_id)
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
     asset_id UNINDEXED,
     filename,
@@ -144,11 +175,55 @@ CREATE INDEX IF NOT EXISTS idx_assets_status ON assets(status);
 CREATE INDEX IF NOT EXISTS idx_edges_parent ON lineage_edges(parent_asset_id);
 CREATE INDEX IF NOT EXISTS idx_edges_child ON lineage_edges(child_asset_id);
 CREATE INDEX IF NOT EXISTS idx_prompts_asset ON prompt_records(asset_id);
+CREATE INDEX IF NOT EXISTS idx_asset_tags_tag ON asset_tags(tag_id);
+CREATE INDEX IF NOT EXISTS idx_collection_assets_col ON collection_assets(collection_id);
 "#;
 
 pub fn init_db() -> Result<()> {
     let conn = open_conn()?;
     conn.execute_batch(SCHEMA_SQL)?;
+    seed_starter_taxonomy(&conn)?;
+    Ok(())
+}
+
+fn seed_starter_taxonomy(conn: &Connection) -> Result<()> {
+    let tag_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))?;
+    let now = utc_now_iso();
+    if tag_cnt == 0 {
+        let starters = [
+            ("赛璐璐", "#67E8F9", "画风"),
+            ("半厚涂", "#F472B6", "画风"),
+            ("杂志胶片", "#FBBF24", "画风"),
+            ("海边", "#38BDF8", "场景"),
+            ("夜景/蓝调", "#818CF8", "场景"),
+            ("室内/咖啡馆", "#FB923C", "场景"),
+            ("高留白构图", "#34D399", "构图"),
+            ("锁屏适配", "#A78BFA", "构图"),
+            ("待精修", "#F87171", "工作流"),
+            ("已发推", "#4ADE80", "工作流"),
+            ("Gumroad上架", "#FACC15", "工作流"),
+        ];
+        for (name, color, grp) in starters {
+            conn.execute(
+                "INSERT OR IGNORE INTO tags (name, color, group_name, created_at) VALUES (?1,?2,?3,?4)",
+                params![name, color, grp, now],
+            )?;
+        }
+    }
+    let col_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM collections", [], |r| r.get(0))?;
+    if col_cnt == 0 {
+        let cols = [
+            ("X 发推候选", "待发推的高留白精选壁纸", "#38BDF8"),
+            ("Gumroad 商业包", "准备打包上架的全设备壁纸集", "#34D399"),
+            ("画风参考标杆", "满意的笔触、色彩与光影标杆图", "#F472B6"),
+        ];
+        for (name, desc, color) in cols {
+            conn.execute(
+                "INSERT OR IGNORE INTO collections (name, description, color, created_at) VALUES (?1,?2,?3,?4)",
+                params![name, desc, color, now],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -163,11 +238,13 @@ pub fn rebuild_fts(conn: &Connection) -> Result<()> {
             a.stack_key,
             a.iteration_note,
             COALESCE(GROUP_CONCAT(DISTINCT p.prompt_text), ''),
-            COALESCE(GROUP_CONCAT(DISTINCT c.name_zh || ' ' || c.slug), '')
+            COALESCE(GROUP_CONCAT(DISTINCT c.name_zh || ' ' || c.slug), '') || ' ' || COALESCE(GROUP_CONCAT(DISTINCT t.name), '')
         FROM assets a
         LEFT JOIN prompt_records p ON p.asset_id = a.id
         LEFT JOIN asset_characters ac ON ac.asset_id = a.id
         LEFT JOIN characters c ON c.id = ac.character_id
+        LEFT JOIN asset_tags atg ON atg.asset_id = a.id
+        LEFT JOIN tags t ON t.id = atg.tag_id
         WHERE a.is_removed = 0
         GROUP BY a.id
         "#,
@@ -204,6 +281,16 @@ pub fn get_summary(conn: &Connection) -> Result<SummaryStats> {
         [],
         |r| r.get(0),
     )?;
+    let untagged_assets: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM assets a WHERE a.is_removed = 0 AND NOT EXISTS (SELECT 1 FROM asset_tags atg WHERE atg.asset_id = a.id)",
+        [],
+        |r| r.get(0),
+    )?;
+    let duplicate_assets: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM assets a WHERE a.is_removed = 0 AND (SELECT COUNT(*) FROM asset_aliases aa WHERE aa.asset_id = a.id AND aa.exists_on_disk = 1) > 1",
+        [],
+        |r| r.get(0),
+    )?;
     let total_aliases: i64 = conn.query_row(
         "SELECT COUNT(*) FROM asset_aliases aa JOIN assets a ON a.id = aa.asset_id WHERE a.is_removed = 0 AND aa.exists_on_disk = 1",
         [],
@@ -216,17 +303,127 @@ pub fn get_summary(conn: &Connection) -> Result<SummaryStats> {
     let total_edges: i64 =
         conn.query_row("SELECT COUNT(*) FROM lineage_edges", [], |r| r.get(0))?;
     let total_packs: i64 = conn.query_row("SELECT COUNT(*) FROM packs", [], |r| r.get(0))?;
+    let total_tags: i64 = conn.query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))?;
+    let total_collections: i64 =
+        conn.query_row("SELECT COUNT(*) FROM collections", [], |r| r.get(0))?;
 
     Ok(SummaryStats {
         total_assets,
         final_assets,
+        untagged_assets,
+        duplicate_assets,
         total_aliases,
         duplicate_copies: (total_aliases - total_assets).max(0),
         total_characters,
         total_prompts,
         total_edges,
         total_packs,
+        total_tags,
+        total_collections,
     })
+}
+
+pub fn list_tags(conn: &Connection) -> Result<Vec<TagItem>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT t.id, t.name, t.color, t.group_name,
+               (SELECT COUNT(*) FROM asset_tags atg JOIN assets a ON a.id = atg.asset_id WHERE atg.tag_id = t.id AND a.is_removed = 0) AS cnt
+        FROM tags t
+        ORDER BY t.group_name ASC, cnt DESC, t.name ASC
+        "#,
+    )?;
+    let list = stmt
+        .query_map([], |r| {
+            Ok(TagItem {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                color: r.get(2)?,
+                group_name: r.get(3)?,
+                asset_count: r.get(4)?,
+            })
+        })?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(list)
+}
+
+pub fn list_collections(conn: &Connection) -> Result<Vec<CollectionItem>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT c.id, c.name, c.description, c.color, c.created_at,
+               (SELECT COUNT(*) FROM collection_assets ca JOIN assets a ON a.id = ca.asset_id WHERE ca.collection_id = c.id AND a.is_removed = 0) AS cnt,
+               (SELECT a.thumb_rel FROM collection_assets ca JOIN assets a ON a.id = ca.asset_id WHERE ca.collection_id = c.id AND a.is_removed = 0 ORDER BY ca.added_at DESC LIMIT 1) AS cover
+        FROM collections c
+        ORDER BY c.id ASC
+        "#,
+    )?;
+    let list = stmt
+        .query_map([], |r| {
+            let cover: Option<String> = r.get(6)?;
+            Ok(CollectionItem {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                color: r.get(3)?,
+                created_at: r.get(4)?,
+                asset_count: r.get(5)?,
+                cover_thumb: cover.map(|t| format!("/media/thumb/{}", t)),
+            })
+        })?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(list)
+}
+
+fn load_asset_tags_map(conn: &Connection) -> Result<HashMap<i64, Vec<TagBrief>>> {
+    let mut stmt = conn.prepare(
+        "SELECT atg.asset_id, t.id, t.name, t.color FROM asset_tags atg JOIN tags t ON t.id = atg.tag_id ORDER BY t.name ASC",
+    )?;
+    let mut map: HashMap<i64, Vec<TagBrief>> = HashMap::new();
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            TagBrief {
+                id: r.get(1)?,
+                name: r.get(2)?,
+                color: r.get(3)?,
+            },
+        ))
+    })?;
+    for item in rows.flatten() {
+        map.entry(item.0).or_default().push(item.1);
+    }
+    Ok(map)
+}
+
+fn load_asset_collections_map(conn: &Connection) -> Result<HashMap<i64, Vec<i64>>> {
+    let mut stmt = conn.prepare("SELECT asset_id, collection_id FROM collection_assets")?;
+    let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
+    for item in stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+        .flatten()
+    {
+        map.entry(item.0).or_default().push(item.1);
+    }
+    Ok(map)
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<(i32, i32, i32)> {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    let r = i32::from_str_radix(&h[0..2], 16).ok()?;
+    let g = i32::from_str_radix(&h[2..4], 16).ok()?;
+    let b = i32::from_str_radix(&h[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+fn color_distance_sq(a: (i32, i32, i32), b: (i32, i32, i32)) -> i32 {
+    let dr = a.0 - b.0;
+    let dg = a.1 - b.1;
+    let db = a.2 - b.2;
+    2 * dr * dr + 4 * dg * dg + 3 * db * db
 }
 
 pub fn list_scan_roots(conn: &Connection) -> Result<Vec<ScanRoot>> {
@@ -343,6 +540,8 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
         return Ok(vec![]);
     }
     let chars_map = load_asset_chars_map(conn)?;
+    let tags_map = load_asset_tags_map(conn)?;
+    let cols_map = load_asset_collections_map(conn)?;
     let stack_counts = load_stack_counts(conn)?;
     let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let sql = format!(
@@ -400,6 +599,8 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
                 alias_count: r.get(20)?,
                 has_prompt: r.get::<_, i64>(21)? > 0,
                 characters: chars_map.get(&id).cloned().unwrap_or_default(),
+                tags: tags_map.get(&id).cloned().unwrap_or_default(),
+                collection_ids: cols_map.get(&id).cloned().unwrap_or_default(),
             })
         })?
         .filter_map(|x| x.ok())
@@ -411,6 +612,11 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
 pub struct AssetFilter {
     pub q: Option<String>,
     pub character_id: Option<i64>,
+    pub tag_id: Option<i64>,
+    pub collection_id: Option<i64>,
+    pub smart_view: Option<String>,
+    pub color: Option<String>,
+    pub sort: Option<String>,
     pub asset_type: Option<String>,
     pub style_line: Option<String>,
     pub engine: Option<String>,
@@ -424,6 +630,8 @@ pub struct AssetFilter {
 
 pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<AssetItem>, i64)> {
     let chars_map = load_asset_chars_map(conn)?;
+    let tags_map = load_asset_tags_map(conn)?;
+    let cols_map = load_asset_collections_map(conn)?;
     let stack_counts = load_stack_counts(conn)?;
 
     let mut where_clauses = vec!["a.is_removed = 0".to_string()];
@@ -454,6 +662,34 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
             "EXISTS (SELECT 1 FROM asset_characters ac WHERE ac.asset_id = a.id AND ac.character_id = ?)".to_string(),
         );
         bind_vals.push(rusqlite::types::Value::Integer(cid));
+    }
+    if let Some(tid) = filter.tag_id {
+        where_clauses.push(
+            "EXISTS (SELECT 1 FROM asset_tags atg WHERE atg.asset_id = a.id AND atg.tag_id = ?)".to_string(),
+        );
+        bind_vals.push(rusqlite::types::Value::Integer(tid));
+    }
+    if let Some(col_id) = filter.collection_id {
+        where_clauses.push(
+            "EXISTS (SELECT 1 FROM collection_assets ca WHERE ca.asset_id = a.id AND ca.collection_id = ?)".to_string(),
+        );
+        bind_vals.push(rusqlite::types::Value::Integer(col_id));
+    }
+    if let Some(ref sv) = filter.smart_view {
+        match sv.as_str() {
+            "finals" => where_clauses.push("a.status = 'final'".to_string()),
+            "untagged" => where_clauses.push(
+                "NOT EXISTS (SELECT 1 FROM asset_tags atg WHERE atg.asset_id = a.id)".to_string(),
+            ),
+            "unclaimed" => where_clauses.push(
+                "NOT EXISTS (SELECT 1 FROM asset_characters ac WHERE ac.asset_id = a.id)".to_string(),
+            ),
+            "duplicates" => where_clauses.push(
+                "(SELECT COUNT(*) FROM asset_aliases aa WHERE aa.asset_id = a.id AND aa.exists_on_disk = 1) > 1".to_string(),
+            ),
+            "top_rated" => where_clauses.push("a.rating >= 4".to_string()),
+            _ => {}
+        }
     }
     if filter.unclaimed_only {
         where_clauses.push(
@@ -491,6 +727,14 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
         }
     }
 
+    let order_sql = match filter.sort.as_deref() {
+        Some("newest") => "a.created_at DESC, a.id DESC",
+        Some("rating") => "a.rating DESC, (a.status = 'final') DESC, a.created_at DESC",
+        Some("name") => "a.filename ASC",
+        Some("resolution") => "(a.width * a.height) DESC, a.created_at DESC",
+        _ => "(a.status = 'final') DESC, a.rating DESC, a.version_num DESC, a.created_at DESC, a.id DESC",
+    };
+
     let where_sql = where_clauses.join(" AND ");
     let sql = format!(
         r#"
@@ -504,9 +748,9 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
             (SELECT COUNT(*) FROM prompt_records p WHERE p.asset_id = a.id) AS prompt_count
         FROM assets a
         WHERE {}
-        ORDER BY (a.status = 'final') DESC, a.rating DESC, a.version_num DESC, a.created_at DESC, a.id DESC
+        ORDER BY {}
         "#,
-        where_sql
+        where_sql, order_sql
     );
 
     let mut stmt = conn.prepare(&sql)?;
@@ -549,10 +793,35 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
                 alias_count: r.get(20)?,
                 has_prompt: r.get::<_, i64>(21)? > 0,
                 characters: chars_map.get(&id).cloned().unwrap_or_default(),
+                tags: tags_map.get(&id).cloned().unwrap_or_default(),
+                collection_ids: cols_map.get(&id).cloned().unwrap_or_default(),
             })
         })?
         .filter_map(|x| x.ok())
         .collect();
+
+    if let Some(ref color_hex) = filter.color {
+        if let Some(target_rgb) = parse_hex_rgb(color_hex) {
+            let mut scored: Vec<(i32, AssetItem)> = all_items
+                .into_iter()
+                .filter_map(|item| {
+                    let best = item
+                        .dominant_colors
+                        .iter()
+                        .filter_map(|h| parse_hex_rgb(h))
+                        .map(|rgb| color_distance_sq(rgb, target_rgb))
+                        .min()?;
+                    if best <= 68_000 {
+                        Some((best, item))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            scored.sort_by_key(|(d, _)| *d);
+            all_items = scored.into_iter().map(|(_, item)| item).collect();
+        }
+    }
 
     if filter.collapse_stacks {
         let mut seen_stacks: HashSet<String> = HashSet::new();

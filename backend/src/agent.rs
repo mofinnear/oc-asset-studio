@@ -1,11 +1,12 @@
 use anyhow::{bail, Result};
+use base64::Engine as _;
 use regex::Regex;
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::config::SAFE_RM_BIN;
+use crate::config::{thumb_dir, SAFE_RM_BIN};
 use crate::db::{
     get_provider_with_secret, get_summary, list_characters, list_collections, list_tags, open_conn,
     query_assets, rebuild_fts, utc_now_iso, AssetFilter,
@@ -669,4 +670,175 @@ pub async fn run_agent_chat(
         model,
         tool_traces: traces,
     })
+}
+
+/// Multimodal Vision Auto-Tagger: analyzes image visual elements and writes into the separated `asset_ai_tags` table.
+pub async fn vision_tag_asset(
+    asset_id: i64,
+    provider_id: Option<i64>,
+    lang: String,
+    workspace_preset: String,
+) -> Result<Value> {
+    let (prov, thumb_rel, primary_path) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let conn = open_conn()?;
+        let prov = get_provider_with_secret(&conn, provider_id)?;
+        let (tr, pp): (String, String) = conn.query_row(
+            "SELECT thumb_rel, primary_path FROM assets WHERE id = ?1 AND is_removed = 0",
+            [asset_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((prov, tr, pp))
+    })
+    .await??;
+
+    let Some((_pid, prov_name, api_format, base_url, model, api_key)) = prov else {
+        bail!("尚未配置激活的 AI 模型提供商，请先在「AI 管家 → 模型 API」中配置支持识图的模型");
+    };
+    if api_key.trim().is_empty() && !base_url.contains("127.0.0.1") && !base_url.contains("localhost") {
+        bail!("当前模型「{}」尚未填写 API Key，请先在「AI 管家 → 模型 API」填写", prov_name);
+    }
+
+    let sharded = if thumb_rel.len() >= 4 {
+        thumb_dir().join(&thumb_rel[0..2]).join(&thumb_rel[2..4]).join(&thumb_rel)
+    } else {
+        thumb_dir().join(&thumb_rel)
+    };
+    let flat = thumb_dir().join(&thumb_rel);
+    let (img_bytes, mime) = if !thumb_rel.is_empty() && sharded.exists() {
+        (std::fs::read(&sharded)?, "image/webp")
+    } else if !thumb_rel.is_empty() && flat.exists() {
+        (std::fs::read(&flat)?, "image/webp")
+    } else {
+        let p = PathBuf::from(&primary_path);
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
+        let m = match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            _ => "image/png",
+        };
+        (std::fs::read(&p)?, m)
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&img_bytes);
+
+    let lang_hint = match lang.as_str() {
+        "en" => "Output concise English visual tags.",
+        "ja" => "簡潔な日本語の視覚タグを出力してください。",
+        _ => "请输出简洁的简体中文视觉元素标签。",
+    };
+    let domain_hint = match workspace_preset.as_str() {
+        "fashion" => "重点识别：服装品类、廓形版型、面料材质、色彩搭配、季节风格、工艺细节。",
+        "architecture" => "重点识别：空间类型、室内/建筑风格、主材饰面、家具软装、灯光氛围。",
+        "product" => "重点识别：产品形态、CMF材质、表面工艺、使用场景、设计风格。",
+        "level_design" => "重点识别：生态群落、地形建筑、光照时段、天气氛围、场景道具。",
+        _ => "重点识别：画面主体、发型/服饰/道具、场景环境、光线氛围、画风构图。",
+    };
+    let prompt = format!(
+        "请仔细观察这张图片，提取 5 到 10 个精准、简短（2~6字）的视觉元素标签。{} {}\n严格只输出一个 JSON 字符串数组，例如 [\"海边\", \"逆光\", \"复古相机\"]，不要输出任何解释或代码块标记。",
+        domain_hint, lang_hint
+    );
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()?;
+
+    let raw_text = if api_format == "anthropic" {
+        let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
+        let body = json!({
+            "model": model,
+            "max_tokens": 512,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": { "type": "base64", "media_type": mime, "data": b64 }
+                    },
+                    { "type": "text", "text": prompt }
+                ]
+            }]
+        });
+        let resp = client
+            .post(&url)
+            .header("x-api-key", api_key.trim())
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+            .await?;
+        let st = resp.status();
+        let data: Value = resp.json().await?;
+        if !st.is_success() {
+            bail!("Anthropic 识图错误 ({}): {}", st, data);
+        }
+        data["content"][0]["text"].as_str().unwrap_or("[]").to_string()
+    } else {
+        let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+        let data_url = format!("data:{};base64,{}", mime, b64);
+        let body = json!({
+            "model": model,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": prompt },
+                    { "type": "image_url", "image_url": { "url": data_url } }
+                ]
+            }],
+            "max_tokens": 512
+        });
+        let mut rb = client.post(&url).json(&body);
+        if !api_key.trim().is_empty() {
+            rb = rb.bearer_auth(api_key.trim());
+        }
+        let resp = rb.send().await?;
+        let st = resp.status();
+        let data: Value = resp.json().await?;
+        if !st.is_success() {
+            bail!("Vision API 错误 ({}): {}", st, data);
+        }
+        data["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("[]")
+            .to_string()
+    };
+
+    let cleaned = raw_text
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let parsed_tags: Vec<String> = serde_json::from_str::<Vec<String>>(cleaned).unwrap_or_else(|_| {
+        cleaned
+            .trim_matches(|c| c == '[' || c == ']')
+            .split([',', '，', '\n'])
+            .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+            .filter(|s| !s.is_empty() && s.len() <= 32)
+            .collect()
+    });
+
+    let model_label = format!("{}:{}", prov_name, model);
+    let saved_tags = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        let mut inserted = Vec::new();
+        for tn in parsed_tags.into_iter().take(12) {
+            let clean = tn.trim().to_string();
+            if clean.is_empty() {
+                continue;
+            }
+            conn.execute(
+                "INSERT OR IGNORE INTO asset_ai_tags (asset_id, name, confidence, status, model_name, created_at) VALUES (?1,?2,0.9,'pending',?3,?4)",
+                params![asset_id, clean, model_label, now],
+            )?;
+            inserted.push(clean);
+        }
+        rebuild_fts(&conn)?;
+        Ok(inserted)
+    })
+    .await??;
+
+    Ok(json!({
+        "ok": true,
+        "asset_id": asset_id,
+        "tags": saved_tags
+    }))
 }

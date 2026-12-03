@@ -1,6 +1,7 @@
 import type {
   AgentChatResp,
   AgentProvider,
+  AiTagSummary,
   AssetDetail,
   AssetItem,
   CharacterItem,
@@ -38,6 +39,22 @@ export const api = {
       body: JSON.stringify({ name, color, group_name }),
     }),
   deleteTag: (id: number) => request<{ ok: boolean }>(`/api/tags/${id}`, { method: 'DELETE' }),
+  getAiTags: () => request<AiTagSummary[]>('/api/ai-tags'),
+  triggerAiTag: (assetId: number, body?: { lang?: string; workspace_preset?: string }) =>
+    request<{ ok: boolean; asset_id: number; tags: string[] }>(`/api/assets/${assetId}/ai-tag`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  batchAiTag: (asset_ids: number[], lang?: string, workspace_preset?: string) =>
+    request<{ ok: boolean; tagged: number; errors: string[] }>('/api/assets/batch-ai-tag', {
+      method: 'POST',
+      body: JSON.stringify({ asset_ids, lang, workspace_preset }),
+    }),
+  updateAiTag: (id: number, body: { name?: string; status?: string }) =>
+    request<{ ok: boolean }>(`/api/ai-tags/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteAiTag: (id: number) => request<{ ok: boolean }>(`/api/ai-tags/${id}`, { method: 'DELETE' }),
+  promoteAiTag: (id: number) =>
+    request<{ ok: boolean; tag_id: number; name: string }>(`/api/ai-tags/${id}/promote`, { method: 'POST' }),
   getCollections: () => request<CollectionItem[]>('/api/collections'),
   createCollection: (name: string, description?: string, color?: string) =>
     request<{ ok: boolean; id: number; name: string }>('/api/collections', {

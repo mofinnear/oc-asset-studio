@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpRight,
   Box,
   Check,
   ChevronDown,
@@ -38,6 +39,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type {
+  AiTagSummary,
   AssetDetail,
   AssetItem,
   CharacterItem,
@@ -53,7 +55,9 @@ interface Props {
   summary: SummaryStats | null;
   characters: CharacterItem[];
   tags: TagItem[];
+  aiTags: AiTagSummary[];
   collections: CollectionItem[];
+  lang: string;
   activeTemplate: WorkspaceTemplate | null;
   templateEntities: TemplateEntityItem[];
   onRefreshEntities: () => void;
@@ -81,7 +85,9 @@ export const LibraryView: React.FC<Props> = ({
   summary,
   characters,
   tags,
+  aiTags,
   collections,
+  lang,
   activeTemplate,
   templateEntities,
   onRefreshEntities,
@@ -99,6 +105,7 @@ export const LibraryView: React.FC<Props> = ({
     collections: true,
     colors: false,
     tags: true,
+    aiTags: true,
     chars: false,
   });
 
@@ -108,9 +115,13 @@ export const LibraryView: React.FC<Props> = ({
   const [activeCharacterId, setActiveCharacterId] = useState<number | null>(null);
   const [activeEntityId, setActiveEntityId] = useState<number | null>(null);
   const [activeTagId, setActiveTagId] = useState<number | null>(null);
+  const [activeAiTag, setActiveAiTag] = useState<string>('');
   const [activeColor, setActiveColor] = useState<string>('');
   const [customFields, setCustomFields] = useState<Record<string, string>>({});
   const [assetEntityIds, setAssetEntityIds] = useState<number[]>([]);
+  const [aiTagging, setAiTagging] = useState(false);
+  const [editingAiTagId, setEditingAiTagId] = useState<number | null>(null);
+  const [editingAiTagName, setEditingAiTagName] = useState('');
 
   // Pending deletes review state
   const [pendingDeletes, setPendingDeletes] = useState<PendingDeleteItem[]>([]);
@@ -167,6 +178,7 @@ export const LibraryView: React.FC<Props> = ({
     setActiveCharacterId(null);
     setActiveEntityId(null);
     setActiveTagId(null);
+    setActiveAiTag('');
     if (sv === 'pending_deletes') {
       loadPendingDeletes();
     }
@@ -217,6 +229,7 @@ export const LibraryView: React.FC<Props> = ({
         character_id: activeCharacterId ?? undefined,
         entity_id: activeEntityId ?? undefined,
         tag_id: activeTagId ?? undefined,
+        ai_tag: activeAiTag || undefined,
         color: activeColor || undefined,
         media_kind: mediaKind,
         asset_type: assetType,
@@ -266,6 +279,7 @@ export const LibraryView: React.FC<Props> = ({
     activeCharacterId,
     activeEntityId,
     activeTagId,
+    activeAiTag,
     activeColor,
     mediaKind,
     assetType,
@@ -783,6 +797,43 @@ export const LibraryView: React.FC<Props> = ({
               ))}
           </div>
 
+          {/* Separated AI Tags Section (NEVER mixed with Manual Tags) */}
+          <div className="sidebar-section">
+            <button
+              className="sidebar-heading-btn"
+              onClick={() => setOpenSec((s) => ({ ...s, aiTags: !s.aiTags }))}
+            >
+              <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                <Sparkles size={11} color="var(--accent-2)" /> AI 标签 ({aiTags.length})
+              </span>
+              {openSec.aiTags ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            </button>
+            {openSec.aiTags && (
+              aiTags.length === 0 ? (
+                <div style={{ padding: '4px 10px', fontSize: 11, color: 'var(--text-dim)' }}>
+                  选中图片点「AI 识图」自动生成
+                </div>
+              ) : (
+                aiTags.map((at) => (
+                  <button
+                    key={at.name}
+                    className={`sidebar-item ${activeAiTag === at.name ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveAiTag(activeAiTag === at.name ? '' : at.name);
+                      setSmartView('all');
+                    }}
+                  >
+                    <span className="sidebar-item-left">
+                      <Sparkles size={11} color="var(--accent-2)" />
+                      <span className="sidebar-item-label">{at.name}</span>
+                    </span>
+                    <span className="sidebar-count">{at.asset_count}</span>
+                  </button>
+                ))
+              )
+            )}
+          </div>
+
           {/* Color Filter */}
           <div className="sidebar-section">
             <button
@@ -1088,7 +1139,7 @@ export const LibraryView: React.FC<Props> = ({
         </div>
 
         {/* Active filter pills */}
-        {(activeColor || activeCollection || activeCharacterId || activeTagId) && smartView !== 'pending_deletes' && (
+        {(activeColor || activeCollection || activeCharacterId || activeTagId || activeAiTag) && smartView !== 'pending_deletes' && (
           <div style={{ display: 'flex', gap: 6, padding: '5px 14px', background: '#0e1017', borderBottom: '1px solid var(--border)', flexWrap: 'wrap', alignItems: 'center' }}>
             {activeCollection && (
               <span className="tag-pill">
@@ -1106,6 +1157,12 @@ export const LibraryView: React.FC<Props> = ({
               <span className="tag-pill">
                 标签: {tags.find((t) => t.id === activeTagId)?.name}
                 <button onClick={() => setActiveTagId(null)}><X size={11} /></button>
+              </span>
+            )}
+            {activeAiTag && (
+              <span className="tag-pill" style={{ borderStyle: 'dashed', borderColor: 'var(--accent-2)' }}>
+                <Sparkles size={10} color="var(--accent-2)" /> AI标签: {activeAiTag}
+                <button onClick={() => setActiveAiTag('')}><X size={11} /></button>
               </span>
             )}
             {activeColor && (
@@ -1383,6 +1440,26 @@ export const LibraryView: React.FC<Props> = ({
               定稿
             </button>
 
+            <button
+              className="btn btn-sm"
+              disabled={aiTagging}
+              onClick={async () => {
+                setAiTagging(true);
+                try {
+                  const r = await api.batchAiTag(checkedIds, lang, workspacePreset);
+                  onNotify(`AI 批量识图完成：成功 ${r.tagged} 张${r.errors.length ? `，失败 ${r.errors.length} 张` : ''}`);
+                  loadAssets();
+                  onRefreshAll();
+                } catch (e: any) {
+                  onNotify(`AI 批量识图失败: ${e.message}`);
+                } finally {
+                  setAiTagging(false);
+                }
+              }}
+            >
+              <Sparkles size={12} /> {aiTagging ? '识图中...' : 'AI 识图'}
+            </button>
+
             {checkedIds.length === 2 && (
               <button className="btn btn-primary btn-sm" onClick={() => onOpenLineage(checkedIds[1], checkedIds[0])}>
                 <GitBranch size={12} /> 对比
@@ -1553,6 +1630,111 @@ export const LibraryView: React.FC<Props> = ({
                     <option key={t.id} value={t.name} />
                   ))}
                 </datalist>
+              </div>
+
+              {/* Separated AI Recognition Tags (Editable, Verifiable, Promotable) */}
+              <div className="flat-section">
+                <div className="flat-label">
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 5, color: 'var(--accent-2)' }}>
+                    <Sparkles size={12} /> AI 识别标签（点文字可纠错）
+                  </span>
+                  <button
+                    className="btn btn-sm"
+                    style={{ padding: '2px 7px', fontSize: 11 }}
+                    disabled={aiTagging}
+                    onClick={async () => {
+                      setAiTagging(true);
+                      try {
+                        const r = await api.triggerAiTag(detail.asset.id, { lang, workspace_preset: workspacePreset });
+                        onNotify(`AI 识别完成：新增 ${r.tags.length} 个元素标签`);
+                        loadDetail(detail.asset.id);
+                        loadAssets();
+                        onRefreshAll();
+                      } catch (e: any) {
+                        onNotify(`AI 识图失败: ${e.message}`);
+                      } finally {
+                        setAiTagging(false);
+                      }
+                    }}
+                  >
+                    <Sparkles size={11} /> {aiTagging ? '识别中...' : 'AI 识图'}
+                  </button>
+                </div>
+
+                {detail.asset.ai_tags.length === 0 ? (
+                  <div style={{ fontSize: 11, color: 'var(--text-dim)' }}>
+                    尚未识别。点击「AI 识图」由视觉模型自动识别画面元素（与手动标签完全隔离）。
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                    {detail.asset.ai_tags.map((at) =>
+                      editingAiTagId === at.id ? (
+                        <input
+                          key={at.id}
+                          className="input"
+                          style={{ width: 96, padding: '2px 6px', fontSize: 11 }}
+                          value={editingAiTagName}
+                          onChange={(e) => setEditingAiTagName(e.target.value)}
+                          onKeyDown={async (e) => {
+                            if (e.key === 'Enter' && editingAiTagName.trim()) {
+                              await api.updateAiTag(at.id, { name: editingAiTagName.trim() });
+                              setEditingAiTagId(null);
+                              loadDetail(detail.asset.id);
+                              onRefreshAll();
+                              onNotify('已修正 AI 标签');
+                            }
+                            if (e.key === 'Escape') setEditingAiTagId(null);
+                          }}
+                          onBlur={() => setEditingAiTagId(null)}
+                          autoFocus
+                        />
+                      ) : (
+                        <span
+                          key={at.id}
+                          className="tag-pill"
+                          style={{
+                            borderStyle: at.status === 'verified' ? 'solid' : 'dashed',
+                            borderColor: at.status === 'verified' ? 'var(--final)' : 'rgba(167,139,250,0.55)',
+                            background: 'rgba(167,139,250,0.1)',
+                          }}
+                          title={`模型: ${at.model_name || 'AI'} · 状态: ${at.status === 'verified' ? '已校对' : '待校对'}（点击文字可修改纠错）`}
+                        >
+                          <span
+                            style={{ cursor: 'text' }}
+                            onClick={() => {
+                              setEditingAiTagId(at.id);
+                              setEditingAiTagName(at.name);
+                            }}
+                          >
+                            {at.name}
+                          </span>
+                          <button
+                            title="一键转正为人工标签"
+                            onClick={async () => {
+                              await api.promoteAiTag(at.id);
+                              loadDetail(detail.asset.id);
+                              loadAssets();
+                              onRefreshAll();
+                              onNotify(`已将「${at.name}」转为正式人工标签`);
+                            }}
+                          >
+                            <ArrowUpRight size={11} color="var(--final)" />
+                          </button>
+                          <button
+                            title="删除错误的 AI 标签"
+                            onClick={async () => {
+                              await api.deleteAiTag(at.id);
+                              loadDetail(detail.asset.id);
+                              onRefreshAll();
+                            }}
+                          >
+                            <X size={10} />
+                          </button>
+                        </span>
+                      )
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Collections (Clean Pills + Single Dropdown) */}

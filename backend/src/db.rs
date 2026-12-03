@@ -5,10 +5,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::config::{db_path, ensure_runtime_dirs};
 use crate::models::{
-    AgentProvider, AssetAlias, AssetDetail, AssetItem, CharacterBrief, CharacterItem,
-    CollectionItem, LineageEdgeDto, LineageGraph, LineageLinkNode, PackRecord, PendingDeleteItem,
-    PromptRecord, ScanRoot, SummaryStats, TagBrief, TagItem, TemplateEntityItem, TemplateFieldDef,
-    WorkspaceTemplate,
+    AgentProvider, AiTagItem, AiTagSummary, AssetAlias, AssetDetail, AssetItem, CharacterBrief,
+    CharacterItem, CollectionItem, LineageEdgeDto, LineageGraph, LineageLinkNode, PackRecord,
+    PendingDeleteItem, PromptRecord, ScanRoot, SummaryStats, TagBrief, TagItem, TemplateEntityItem,
+    TemplateFieldDef, WorkspaceTemplate,
 };
 
 pub fn utc_now_iso() -> String {
@@ -227,6 +227,20 @@ CREATE TABLE IF NOT EXISTS asset_color_buckets (
     asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
     PRIMARY KEY (bucket_key, asset_id)
 );
+
+CREATE TABLE IF NOT EXISTS asset_ai_tags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 0.9,
+    status TEXT NOT NULL DEFAULT 'pending',
+    model_name TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(asset_id, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_tags_asset ON asset_ai_tags(asset_id);
+CREATE INDEX IF NOT EXISTS idx_ai_tags_name ON asset_ai_tags(name);
 
 CREATE INDEX IF NOT EXISTS idx_assets_perf_newest ON assets(is_removed, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_assets_perf_default ON assets(is_removed, status, rating DESC, version_num DESC, id DESC);
@@ -499,13 +513,16 @@ pub fn rebuild_fts(conn: &Connection) -> Result<()> {
             a.stack_key,
             a.iteration_note,
             COALESCE(GROUP_CONCAT(DISTINCT p.prompt_text), ''),
-            COALESCE(GROUP_CONCAT(DISTINCT c.name_zh || ' ' || c.slug), '') || ' ' || COALESCE(GROUP_CONCAT(DISTINCT t.name), '')
+            COALESCE(GROUP_CONCAT(DISTINCT c.name_zh || ' ' || c.slug), '')
+                || ' ' || COALESCE(GROUP_CONCAT(DISTINCT t.name), '')
+                || ' ' || COALESCE(GROUP_CONCAT(DISTINCT ait.name), '')
         FROM assets a
         LEFT JOIN prompt_records p ON p.asset_id = a.id
         LEFT JOIN asset_characters ac ON ac.asset_id = a.id
         LEFT JOIN characters c ON c.id = ac.character_id
         LEFT JOIN asset_tags atg ON atg.asset_id = a.id
         LEFT JOIN tags t ON t.id = atg.tag_id
+        LEFT JOIN asset_ai_tags ait ON ait.asset_id = a.id
         WHERE a.is_removed = 0
         GROUP BY a.id
         "#,
@@ -748,6 +765,55 @@ fn load_asset_tags_map(conn: &Connection) -> Result<HashMap<i64, Vec<TagBrief>>>
     Ok(map)
 }
 
+pub fn list_ai_tags_summary(conn: &Connection) -> Result<Vec<AiTagSummary>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT ait.name, COUNT(DISTINCT ait.asset_id) AS cnt,
+               SUM(CASE WHEN ait.status = 'verified' THEN 1 ELSE 0 END) AS vcnt
+        FROM asset_ai_tags ait
+        JOIN assets a ON a.id = ait.asset_id
+        WHERE a.is_removed = 0
+        GROUP BY ait.name
+        ORDER BY cnt DESC, ait.name ASC
+        LIMIT 200
+        "#,
+    )?;
+    let list = stmt
+        .query_map([], |r| {
+            Ok(AiTagSummary {
+                name: r.get(0)?,
+                asset_count: r.get(1)?,
+                verified_count: r.get(2)?,
+            })
+        })?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(list)
+}
+
+fn load_asset_ai_tags_map(conn: &Connection) -> Result<HashMap<i64, Vec<AiTagItem>>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, asset_id, name, confidence, status, model_name FROM asset_ai_tags ORDER BY (status='verified') DESC, confidence DESC, id ASC",
+    )?;
+    let mut map: HashMap<i64, Vec<AiTagItem>> = HashMap::new();
+    for item in stmt
+        .query_map([], |r| {
+            Ok(AiTagItem {
+                id: r.get(0)?,
+                asset_id: r.get(1)?,
+                name: r.get(2)?,
+                confidence: r.get(3)?,
+                status: r.get(4)?,
+                model_name: r.get(5)?,
+            })
+        })?
+        .flatten()
+    {
+        map.entry(item.asset_id).or_default().push(item);
+    }
+    Ok(map)
+}
+
 fn load_asset_collections_map(conn: &Connection) -> Result<HashMap<i64, Vec<i64>>> {
     let mut stmt = conn.prepare("SELECT asset_id, collection_id FROM collection_assets")?;
     let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -893,6 +959,7 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
     }
     let chars_map = load_asset_chars_map(conn)?;
     let tags_map = load_asset_tags_map(conn)?;
+    let ai_tags_map = load_asset_ai_tags_map(conn)?;
     let cols_map = load_asset_collections_map(conn)?;
     let stack_counts = load_stack_counts(conn)?;
     let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
@@ -954,6 +1021,7 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
                 has_prompt: r.get::<_, i64>(21)? > 0,
                 characters: chars_map.get(&id).cloned().unwrap_or_default(),
                 tags: tags_map.get(&id).cloned().unwrap_or_default(),
+                ai_tags: ai_tags_map.get(&id).cloned().unwrap_or_default(),
                 collection_ids: cols_map.get(&id).cloned().unwrap_or_default(),
             })
         })?
@@ -967,6 +1035,7 @@ pub struct AssetFilter {
     pub q: Option<String>,
     pub character_id: Option<i64>,
     pub tag_id: Option<i64>,
+    pub ai_tag: Option<String>,
     pub collection_id: Option<i64>,
     pub smart_view: Option<String>,
     pub color: Option<String>,
@@ -987,6 +1056,7 @@ pub struct AssetFilter {
 pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<AssetItem>, i64)> {
     let chars_map = load_asset_chars_map(conn)?;
     let tags_map = load_asset_tags_map(conn)?;
+    let ai_tags_map = load_asset_ai_tags_map(conn)?;
     let cols_map = load_asset_collections_map(conn)?;
     let stack_counts = load_stack_counts(conn)?;
 
@@ -1024,6 +1094,14 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
             "EXISTS (SELECT 1 FROM asset_tags atg WHERE atg.asset_id = a.id AND atg.tag_id = ?)".to_string(),
         );
         bind_vals.push(rusqlite::types::Value::Integer(tid));
+    }
+    if let Some(ref ait) = filter.ai_tag {
+        if !ait.trim().is_empty() {
+            where_clauses.push(
+                "EXISTS (SELECT 1 FROM asset_ai_tags ait WHERE ait.asset_id = a.id AND ait.name = ?)".to_string(),
+            );
+            bind_vals.push(rusqlite::types::Value::Text(ait.trim().to_string()));
+        }
     }
     if let Some(col_id) = filter.collection_id {
         where_clauses.push(
@@ -1197,6 +1275,7 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
                 has_prompt: r.get::<_, i64>(21)? > 0,
                 characters: chars_map.get(&id).cloned().unwrap_or_default(),
                 tags: tags_map.get(&id).cloned().unwrap_or_default(),
+                ai_tags: ai_tags_map.get(&id).cloned().unwrap_or_default(),
                 collection_ids: cols_map.get(&id).cloned().unwrap_or_default(),
             })
         })?

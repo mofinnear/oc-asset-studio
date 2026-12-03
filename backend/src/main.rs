@@ -7,16 +7,16 @@ use axum::{
 };
 use oc_asset_studio::agent::{
     execute_tool, restore_pending_delete, run_agent_chat, stage_assets_for_deletion,
-    tool_definitions_openai,
+    tool_definitions_openai, vision_tag_asset,
 };
 use oc_asset_studio::config::{
     build_pack_script, dist_dir, host, port, thumb_dir, OUTPUT_ROOT, SAFE_RM_BIN,
 };
 use oc_asset_studio::db::{
     get_asset_detail, get_lineage_graph, get_summary, init_db, list_agent_providers,
-    list_characters, list_collections, list_packs, list_pending_deletes, list_scan_roots,
-    list_tags, list_template_entities, list_workspace_templates, open_conn, query_assets,
-    rebuild_fts, utc_now_iso, AssetFilter,
+    list_ai_tags_summary, list_characters, list_collections, list_packs, list_pending_deletes,
+    list_scan_roots, list_tags, list_template_entities, list_workspace_templates, open_conn,
+    query_assets, rebuild_fts, utc_now_iso, AssetFilter,
 };
 use oc_asset_studio::fs_browser::{
     add_folder_to_library, annotate_fs_file, browse_directory, export_directory_manifest,
@@ -24,10 +24,11 @@ use oc_asset_studio::fs_browser::{
     stage_delete_fs_file, FsAnnotateReq,
 };
 use oc_asset_studio::models::{
-    AddLineageReq, AddPromptReq, AddScanRootReq, AgentChatReq, BatchClaimReq, BatchUpdateReq,
-    BuildPackReq, CollectionAssetsReq, CreateCollectionReq, CreateTagReq, EntityAssetsReq,
-    ExportCollectionReq, SafeRemoveReq, SaveAgentProviderReq, SaveAssetCustomFieldsReq,
-    SaveEntityReq, SaveTemplateReq, StageDeleteReq, UpdateAssetReq,
+    AddAiTagReq, AddLineageReq, AddPromptReq, AddScanRootReq, AgentChatReq, BatchAiTagReq,
+    BatchClaimReq, BatchUpdateReq, BuildPackReq, CollectionAssetsReq, CreateCollectionReq,
+    CreateTagReq, EntityAssetsReq, ExportCollectionReq, SafeRemoveReq, SaveAgentProviderReq,
+    SaveAssetCustomFieldsReq, SaveEntityReq, SaveTemplateReq, StageDeleteReq, TriggerAiTagReq,
+    UpdateAiTagReq, UpdateAssetReq,
 };
 use oc_asset_studio::scanner::run_scan;
 use oc_asset_studio::sync::{
@@ -78,6 +79,7 @@ struct AssetsQuery {
     q: Option<String>,
     character_id: Option<i64>,
     tag_id: Option<i64>,
+    ai_tag: Option<String>,
     collection_id: Option<i64>,
     smart_view: Option<String>,
     color: Option<String>,
@@ -100,6 +102,7 @@ async fn api_assets(Query(q): Query<AssetsQuery>) -> Response {
         q: q.q,
         character_id: q.character_id,
         tag_id: q.tag_id,
+        ai_tag: q.ai_tag,
         collection_id: q.collection_id,
         smart_view: q.smart_view,
         color: q.color,
@@ -1627,6 +1630,145 @@ async fn api_sync_pull(Json(req): Json<RunSyncReq>) -> Response {
     }
 }
 
+async fn api_list_ai_tags() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        list_ai_tags_summary(&conn)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_trigger_ai_tag(AxumPath(asset_id): AxumPath<i64>, Json(req): Json<TriggerAiTagReq>) -> Response {
+    match vision_tag_asset(
+        asset_id,
+        req.provider_id,
+        req.lang.unwrap_or_else(|| "zh-CN".to_string()),
+        req.workspace_preset.unwrap_or_else(|| "anime_oc".to_string()),
+    )
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_batch_ai_tag(Json(req): Json<BatchAiTagReq>) -> Response {
+    let lang = req.lang.unwrap_or_else(|| "zh-CN".to_string());
+    let preset = req.workspace_preset.unwrap_or_else(|| "anime_oc".to_string());
+    let mut done = 0usize;
+    let mut errors = Vec::new();
+    for aid in req.asset_ids.into_iter().take(20) {
+        match vision_tag_asset(aid, req.provider_id, lang.clone(), preset.clone()).await {
+            Ok(_) => done += 1,
+            Err(e) => errors.push(format!("#{}: {}", aid, e)),
+        }
+    }
+    Json(json!({ "ok": errors.is_empty() || done > 0, "tagged": done, "errors": errors })).into_response()
+}
+
+async fn api_add_ai_tag(AxumPath(asset_id): AxumPath<i64>, Json(req): Json<AddAiTagReq>) -> Response {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "AI 标签名不能为空");
+    }
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        conn.execute(
+            "INSERT OR IGNORE INTO asset_ai_tags (asset_id, name, confidence, status, model_name, created_at) VALUES (?1,?2,?3,'pending',?4,?5)",
+            params![asset_id, name, req.confidence.unwrap_or(0.9), req.model_name.unwrap_or_else(|| "vision".to_string()), now],
+        )?;
+        let id: i64 = conn.query_row(
+            "SELECT id FROM asset_ai_tags WHERE asset_id=?1 AND name=?2",
+            params![asset_id, name],
+            |r| r.get(0),
+        )?;
+        rebuild_fts(&conn)?;
+        Ok(json!({ "ok": true, "id": id }))
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_update_ai_tag(AxumPath(id): AxumPath<i64>, Json(req): Json<UpdateAiTagReq>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        if let Some(ref name) = req.name {
+            let clean = name.trim();
+            if !clean.is_empty() {
+                conn.execute("UPDATE asset_ai_tags SET name=?1, status='verified' WHERE id=?2", params![clean, id])?;
+            }
+        }
+        if let Some(ref st) = req.status {
+            if matches!(st.as_str(), "pending" | "verified") {
+                conn.execute("UPDATE asset_ai_tags SET status=?1 WHERE id=?2", params![st, id])?;
+            }
+        }
+        rebuild_fts(&conn)?;
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_delete_ai_tag(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        conn.execute("DELETE FROM asset_ai_tags WHERE id=?1", [id])?;
+        rebuild_fts(&conn)?;
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_promote_ai_tag(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        let (asset_id, name): (i64, String) = conn.query_row(
+            "SELECT asset_id, name FROM asset_ai_tags WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO tags (name, color, group_name, created_at) VALUES (?1, '#67E8F9', 'AI转正', ?2)",
+            params![name, now],
+        )?;
+        let tag_id: i64 = conn.query_row("SELECT id FROM tags WHERE name=?1", [&name], |r| r.get(0))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)",
+            params![asset_id, tag_id],
+        )?;
+        conn.execute("UPDATE asset_ai_tags SET status='verified' WHERE id=?1", [id])?;
+        rebuild_fts(&conn)?;
+        Ok(json!({ "ok": true, "tag_id": tag_id, "name": name }))
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_db()?;
@@ -1642,6 +1784,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tags", get(api_list_tags))
         .route("/api/tags", post(api_create_tag))
         .route("/api/tags/{id}", delete(api_delete_tag))
+        .route("/api/ai-tags", get(api_list_ai_tags))
+        .route("/api/ai-tags/{id}", patch(api_update_ai_tag))
+        .route("/api/ai-tags/{id}", delete(api_delete_ai_tag))
+        .route("/api/ai-tags/{id}/promote", post(api_promote_ai_tag))
+        .route("/api/assets/{id}/ai-tag", post(api_trigger_ai_tag))
+        .route("/api/assets/{id}/ai-tags", post(api_add_ai_tag))
+        .route("/api/assets/batch-ai-tag", post(api_batch_ai_tag))
         .route("/api/presets/apply-tags", post(api_apply_preset_tags))
         .route("/api/templates", get(api_list_templates))
         .route("/api/templates", post(api_save_template))

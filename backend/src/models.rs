@@ -45,6 +45,23 @@ pub struct TagBrief {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiTagItem {
+    pub id: i64,
+    pub asset_id: i64,
+    pub name: String,
+    pub confidence: f64,
+    pub status: String, // "pending" | "verified"
+    pub model_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiTagSummary {
+    pub name: String,
+    pub asset_count: i64,
+    pub verified_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectionItem {
     pub id: i64,
     pub name: String,
@@ -145,6 +162,7 @@ pub struct AssetItem {
     pub has_prompt: bool,
     pub characters: Vec<CharacterBrief>,
     pub tags: Vec<TagBrief>,
+    pub ai_tags: Vec<AiTagItem>,
     pub collection_ids: Vec<i64>,
     pub created_at: String,
 }
@@ -445,4 +463,32 @@ pub struct EntityAssetsReq {
 pub struct SaveAssetCustomFieldsReq {
     pub template_slug: String,
     pub fields: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TriggerAiTagReq {
+    pub provider_id: Option<i64>,
+    pub lang: Option<String>,
+    pub workspace_preset: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchAiTagReq {
+    pub asset_ids: Vec<i64>,
+    pub provider_id: Option<i64>,
+    pub lang: Option<String>,
+    pub workspace_preset: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateAiTagReq {
+    pub name: Option<String>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddAiTagReq {
+    pub name: String,
+    pub confidence: Option<f64>,
+    pub model_name: Option<String>,
 }

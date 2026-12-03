@@ -10,6 +10,7 @@ import { RosterView } from './components/RosterView';
 import { TemplateHubView } from './components/TemplateHubView';
 import { detectInitialLang, t, type Lang } from './i18n';
 import type {
+  AiTagSummary,
   CharacterItem,
   CollectionItem,
   SummaryStats,
@@ -30,6 +31,7 @@ export default function App() {
   const [summary, setSummary] = useState<SummaryStats | null>(null);
   const [characters, setCharacters] = useState<CharacterItem[]>([]);
   const [tags, setTags] = useState<TagItem[]>([]);
+  const [aiTags, setAiTags] = useState<AiTagSummary[]>([]);
   const [collections, setCollections] = useState<CollectionItem[]>([]);
   const [focusAssetId, setFocusAssetId] = useState<number | null>(null);
   const [compareAssetId, setCompareAssetId] = useState<number | null>(null);
@@ -46,16 +48,18 @@ export default function App() {
 
   const refreshCore = async () => {
     try {
-      const [s, c, tg, cols, tpls] = await Promise.all([
+      const [s, c, tg, aitg, cols, tpls] = await Promise.all([
         api.getSummary(),
         api.getCharacters(),
         api.getTags(),
+        api.getAiTags(),
         api.getCollections(),
         api.getTemplates(),
       ]);
       setSummary(s);
       setCharacters(c);
       setTags(tg);
+      setAiTags(aitg);
       setCollections(cols);
       setTemplates(tpls);
     } catch (e: any) {
@@ -192,7 +196,9 @@ export default function App() {
             summary={summary}
             characters={characters}
             tags={tags}
+            aiTags={aiTags}
             collections={collections}
+            lang={lang}
             activeTemplate={activeTemplate}
             templateEntities={templateEntities}
             onRefreshEntities={() => refreshEntities(activeSlug)}

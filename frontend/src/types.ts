@@ -98,6 +98,21 @@ export interface TagBrief {
   color: string;
 }
 
+export interface AiTagItem {
+  id: number;
+  asset_id: number;
+  name: string;
+  confidence: number;
+  status: 'pending' | 'verified';
+  model_name: string;
+}
+
+export interface AiTagSummary {
+  name: string;
+  asset_count: number;
+  verified_count: number;
+}
+
 export interface CollectionItem {
   id: number;
   name: string;
@@ -183,6 +198,7 @@ export interface AssetItem {
   has_prompt: boolean;
   characters: CharacterBrief[];
   tags: TagBrief[];
+  ai_tags: AiTagItem[];
   collection_ids: number[];
   created_at: string;
 }

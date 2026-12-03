@@ -176,6 +176,26 @@ export const api = {
   revealFsPath: (path: string) => request<{ ok: boolean }>('/api/fs/reveal', { method: 'POST', body: JSON.stringify({ path }) }),
   mkdirFs: (path: string, name: string) =>
     request<{ ok: boolean; path: string }>('/api/fs/mkdir', { method: 'POST', body: JSON.stringify({ path, name }) }),
+  renameFs: (path: string, new_name: string) =>
+    request<{ ok: boolean; old_path: string; new_path: string; new_name: string; db_updated: number }>('/api/fs/rename', {
+      method: 'POST',
+      body: JSON.stringify({ path, new_name }),
+    }),
+  duplicateFs: (path: string) =>
+    request<{ ok: boolean; new_path: string; new_name: string; asset_id: number | null }>('/api/fs/duplicate', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+  copyFs: (paths: string[], dest_dir: string) =>
+    request<{ ok: boolean; copied_count: number; errors: string[] }>('/api/fs/copy', {
+      method: 'POST',
+      body: JSON.stringify({ paths, dest_dir }),
+    }),
+  moveFs: (paths: string[], dest_dir: string) =>
+    request<{ ok: boolean; moved_count: number; errors: string[] }>('/api/fs/move', {
+      method: 'POST',
+      body: JSON.stringify({ paths, dest_dir }),
+    }),
   syncFsManifest: (path: string) =>
     request<{ ok: boolean; manifest_path: string; count: number }>('/api/fs/sync-manifest', {
       method: 'POST',

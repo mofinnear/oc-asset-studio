@@ -50,6 +50,7 @@ import type {
   TemplateEntityItem,
   WorkspaceTemplate,
 } from '../types';
+import { ContextMenu, ContextMenuItem, FolderTransferModal, RenameModal } from './ContextMenu';
 
 interface Props {
   summary: SummaryStats | null;
@@ -164,6 +165,34 @@ export const LibraryView: React.FC<Props> = ({
   // Quick Look Lightbox
   const [lightboxId, setLightboxId] = useState<number | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+
+  // Adobe Bridge-style Context Menu & File Action Modals
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; asset: AssetItem } | null>(null);
+  const [renameTarget, setRenameTarget] = useState<AssetItem | null>(null);
+  const [transferModal, setTransferModal] = useState<{ mode: 'move' | 'copy'; assets: AssetItem[] } | null>(null);
+  const [quickDirs, setQuickDirs] = useState<{ label: string; path: string }[]>([]);
+
+  useEffect(() => {
+    Promise.all([api.getFsRoots().catch(() => []), api.getScanRoots().catch(() => [])]).then(
+      ([roots, scans]) => {
+        const seen = new Set<string>();
+        const merged: { label: string; path: string }[] = [];
+        for (const s of scans) {
+          if (!seen.has(s.path)) {
+            seen.add(s.path);
+            merged.push({ label: s.label || s.path.split('/').pop() || s.path, path: s.path });
+          }
+        }
+        for (const r of roots) {
+          if (!seen.has(r.path)) {
+            seen.add(r.path);
+            merged.push({ label: r.name, path: r.path });
+          }
+        }
+        setQuickDirs(merged);
+      }
+    );
+  }, []);
 
   const activeFilterCount =
     (mediaKind !== 'all' ? 1 : 0) +
@@ -360,11 +389,254 @@ export const LibraryView: React.FC<Props> = ({
           onRefreshAll();
           onNotify(nextStatus === 'final' ? '已标记为精选定稿 ★' : '已取消定稿标记');
         });
+        return;
+      }
+
+      if (activeId && e.key === 'F2') {
+        e.preventDefault();
+        const target = items.find((i) => i.id === activeId) || detail?.asset;
+        if (target) setRenameTarget(target);
+        return;
+      }
+
+      if ((activeId || checkedIds.length > 0) && (e.key === 'Delete' || (e.key === 'Backspace' && (e.metaKey || e.ctrlKey)))) {
+        e.preventDefault();
+        const ids = checkedIds.length > 0 ? checkedIds : activeId ? [activeId] : [];
+        if (ids.length > 0 && window.confirm(`确认将选中的 ${ids.length} 个文件安全移入待删除区（99_待删除）？\n（不会直接真删除，可在待删区一键还原）`)) {
+          api.stagePendingDelete(ids, '快捷键移入待删除区', 'user').then(() => {
+            setCheckedIds([]);
+            loadAssets();
+            onRefreshAll();
+            onNotify(`已将 ${ids.length} 个文件安全移入待删除区`);
+          });
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeId, lightboxId, items, checkedIds, detail, showFilterPopover]);
+
+  const handleAssetContextMenu = (a: AssetItem, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!checkedIds.includes(a.id)) {
+      loadDetail(a.id);
+    }
+    setCtxMenu({ x: e.clientX, y: e.clientY, asset: a });
+  };
+
+  const buildLibraryContextMenu = (asset: AssetItem): { header: string; items: ContextMenuItem[]; ratingBar: { current: number; onRate: (r: number) => void } } => {
+    const targetAssets =
+      checkedIds.length > 1 && checkedIds.includes(asset.id)
+        ? items.filter((it) => checkedIds.includes(it.id))
+        : [asset];
+    const targetIds = targetAssets.map((x) => x.id);
+    const isMulti = targetAssets.length > 1;
+    const header = isMulti ? `已选中 ${targetAssets.length} 个文件` : asset.filename;
+
+    const menuItems: ContextMenuItem[] = [
+      {
+        id: 'preview',
+        label: '快速预览大图',
+        icon: '🔍',
+        shortcut: 'Space',
+        disabled: isMulti,
+        onClick: () => {
+          loadDetail(asset.id);
+          setLightboxId(asset.id);
+        },
+      },
+      {
+        id: 'open-os',
+        label: '用系统默认应用打开',
+        icon: '↗',
+        disabled: isMulti,
+        onClick: async () => {
+          try {
+            await api.openFsFile(asset.primary_path);
+          } catch (err) {
+            onNotify(`打开失败: ${err}`);
+          }
+        },
+      },
+      {
+        id: 'reveal',
+        label: '在访达 / 资源管理器中显示',
+        icon: '📂',
+        disabled: isMulti,
+        onClick: async () => {
+          try {
+            await api.revealInFinder(asset.id);
+          } catch (err) {
+            onNotify(`定位失败: ${err}`);
+          }
+        },
+      },
+      {
+        id: 'rename',
+        label: '重命名…',
+        icon: '✏️',
+        shortcut: 'F2',
+        dividerBefore: true,
+        disabled: isMulti,
+        onClick: () => setRenameTarget(asset),
+      },
+      {
+        id: 'duplicate',
+        label: '创建副本',
+        icon: '📄',
+        disabled: isMulti,
+        onClick: async () => {
+          try {
+            const res = await api.duplicateFs(asset.primary_path);
+            loadAssets();
+            onRefreshAll();
+            onNotify(`已创建副本：${res.new_name}`);
+          } catch (err) {
+            onNotify(`创建副本失败: ${err}`);
+          }
+        },
+      },
+      {
+        id: 'move',
+        label: isMulti ? `移动 ${targetAssets.length} 项到文件夹…` : '移动到文件夹…',
+        icon: '📦',
+        onClick: () => setTransferModal({ mode: 'move', assets: targetAssets }),
+      },
+      {
+        id: 'copy',
+        label: isMulti ? `复制 ${targetAssets.length} 项到文件夹…` : '复制到文件夹…',
+        icon: '📋',
+        onClick: () => setTransferModal({ mode: 'copy', assets: targetAssets }),
+      },
+      {
+        id: 'copy-path',
+        label: '复制文件路径',
+        icon: '🔗',
+        onClick: () => {
+          const text = targetAssets.map((x) => x.primary_path).join('\n');
+          navigator.clipboard?.writeText(text);
+          onNotify(isMulti ? `已复制 ${targetAssets.length} 条路径` : '已复制文件绝对路径');
+        },
+      },
+      {
+        id: 'toggle-final',
+        label: asset.status === 'final' ? '取消精选定稿标记' : '标记为精选定稿 ★',
+        icon: '⭐',
+        shortcut: 'F',
+        dividerBefore: true,
+        onClick: async () => {
+          const nextStatus = asset.status === 'final' ? 'draft' : 'final';
+          try {
+            if (isMulti) {
+              await api.batchUpdateAssets({ asset_ids: targetIds, status: nextStatus });
+            } else {
+              const d = await api.updateAsset(asset.id, { status: nextStatus });
+              setDetail(d);
+            }
+            loadAssets();
+            onRefreshAll();
+            onNotify(nextStatus === 'final' ? '已标记为精选定稿' : '已取消定稿标记');
+          } catch (err) {
+            onNotify(`操作失败: ${err}`);
+          }
+        },
+      },
+      {
+        id: 'ai-tag',
+        label: isMulti ? `AI 识图打标 (${targetIds.length} 项)` : 'AI 识图自动打标',
+        icon: '✨',
+        onClick: async () => {
+          try {
+            onNotify(`正在调用多模态 AI 识图（${targetIds.length} 项）…`);
+            if (isMulti) {
+              const res = await api.batchAiTag(targetIds, lang, activeTemplate?.slug);
+              onNotify(`批量 AI 识图完成：成功 ${res.tagged}/${targetIds.length}`);
+            } else {
+              const res = await api.triggerAiTag(asset.id, { lang, workspace_preset: activeTemplate?.slug });
+              onNotify(`AI 识别出 ${res.tags.length} 个画面元素标签`);
+              if (activeId === asset.id) loadDetail(asset.id);
+            }
+            loadAssets();
+            onRefreshAll();
+          } catch (err) {
+            onNotify(`AI 识图失败: ${err}`);
+          }
+        },
+      },
+      {
+        id: 'add-collection',
+        label: '加入收藏夹',
+        icon: '🗂️',
+        submenu: collections.map((c) => ({
+          id: `col-${c.id}`,
+          label: c.name,
+          color: c.color,
+          onClick: async () => {
+            try {
+              await api.updateCollectionAssets(c.id, targetIds, 'add');
+              onRefreshAll();
+              onNotify(`已加入收藏夹「${c.name}」`);
+            } catch (err) {
+              onNotify(`加入收藏夹失败: ${err}`);
+            }
+          },
+        })),
+      },
+      {
+        id: 'safe-delete',
+        label: isMulti ? `移入待删除区 (${targetIds.length} 项)` : '移入待删除区（安全删除）',
+        icon: '🗑️',
+        shortcut: '⌘⌫',
+        danger: true,
+        dividerBefore: true,
+        onClick: async () => {
+          if (
+            !window.confirm(
+              `确认将 ${isMulti ? `选中的 ${targetIds.length} 个文件` : `「${asset.filename}」`} 安全移入待删除区（99_待删除）？\n（不会真删除，随时可一键还原）`
+            )
+          ) {
+            return;
+          }
+          try {
+            await api.stagePendingDelete(targetIds, '右键菜单移入待删除区', 'user');
+            setCheckedIds((prev) => prev.filter((id) => !targetIds.includes(id)));
+            if (activeId && targetIds.includes(activeId)) {
+              setActiveId(null);
+              setDetail(null);
+            }
+            loadAssets();
+            onRefreshAll();
+            onNotify(`已安全移入待删除区（${targetIds.length} 项）`);
+          } catch (err) {
+            onNotify(`移入待删除区失败: ${err}`);
+          }
+        },
+      },
+    ];
+
+    return {
+      header,
+      items: menuItems,
+      ratingBar: {
+        current: asset.rating,
+        onRate: async (rating) => {
+          try {
+            if (isMulti) {
+              await api.batchUpdateAssets({ asset_ids: targetIds, rating });
+            } else {
+              const d = await api.updateAsset(asset.id, { rating });
+              if (activeId === asset.id) setDetail(d);
+            }
+            loadAssets();
+            onNotify(rating === 0 ? '已清除评分' : `已评 ${rating} ★`);
+          } catch (err) {
+            onNotify(`评分失败: ${err}`);
+          }
+        },
+      },
+    };
+  };
 
   const toggleCheck = (id: number, e?: React.MouseEvent) => {
     e?.stopPropagation();
@@ -1243,6 +1515,7 @@ export const LibraryView: React.FC<Props> = ({
                     e.dataTransfer.setData('text/asset-ids', JSON.stringify(ids));
                   }}
                   onClick={() => loadDetail(a.id)}
+                  onContextMenu={(e) => handleAssetContextMenu(a, e)}
                   style={{
                     width: 140,
                     height: 104,
@@ -1285,6 +1558,7 @@ export const LibraryView: React.FC<Props> = ({
                       e.dataTransfer.setData('text/asset-ids', JSON.stringify(ids));
                     }}
                     onClick={(e) => handleTileClick(a, e)}
+                    onContextMenu={(e) => handleAssetContextMenu(a, e)}
                     onDoubleClick={() => {
                       loadDetail(a.id);
                       setLightboxId(a.id);
@@ -1338,6 +1612,7 @@ export const LibraryView: React.FC<Props> = ({
                       }}
                       className={`dam-tile ${isActive ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
                       onClick={(e) => handleTileClick(a, e)}
+                      onContextMenu={(e) => handleAssetContextMenu(a, e)}
                       onDoubleClick={() => {
                         loadDetail(a.id);
                         setLightboxId(a.id);
@@ -2022,6 +2297,63 @@ export const LibraryView: React.FC<Props> = ({
             </button>
           </div>
         </div>
+      )}
+      {ctxMenu && (() => {
+        const cfg = buildLibraryContextMenu(ctxMenu.asset);
+        return (
+          <ContextMenu
+            x={ctxMenu.x}
+            y={ctxMenu.y}
+            header={cfg.header}
+            items={cfg.items}
+            ratingBar={cfg.ratingBar}
+            onClose={() => setCtxMenu(null)}
+          />
+        );
+      })()}
+
+      {renameTarget && (
+        <RenameModal
+          currentName={renameTarget.filename}
+          onConfirm={async (newName) => {
+            try {
+              const res = await api.renameFs(renameTarget.primary_path, newName);
+              loadAssets();
+              if (activeId === renameTarget.id) loadDetail(renameTarget.id);
+              onRefreshAll();
+              onNotify(`已重命名为「${res.new_name}」`);
+            } catch (err) {
+              onNotify(`重命名失败: ${err}`);
+            }
+          }}
+          onClose={() => setRenameTarget(null)}
+        />
+      )}
+
+      {transferModal && (
+        <FolderTransferModal
+          mode={transferModal.mode}
+          itemCount={transferModal.assets.length}
+          defaultDir={transferModal.assets[0]?.primary_path.split('/').slice(0, -1).join('/') || ''}
+          quickDirs={quickDirs}
+          onConfirm={async (destDir) => {
+            const paths = transferModal.assets.map((a) => a.primary_path);
+            try {
+              if (transferModal.mode === 'move') {
+                const res = await api.moveFs(paths, destDir);
+                onNotify(`已移动 ${res.moved_count} 个文件${res.errors.length ? `（${res.errors.length} 项失败）` : ''}`);
+              } else {
+                const res = await api.copyFs(paths, destDir);
+                onNotify(`已复制 ${res.copied_count} 个文件${res.errors.length ? `（${res.errors.length} 项失败）` : ''}`);
+              }
+              loadAssets();
+              onRefreshAll();
+            } catch (err) {
+              onNotify(`${transferModal.mode === 'move' ? '移动' : '复制'}失败: ${err}`);
+            }
+          }}
+          onClose={() => setTransferModal(null)}
+        />
       )}
     </div>
   );

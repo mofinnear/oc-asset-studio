@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::agent::stage_assets_for_deletion;
-use crate::config::thumb_dir;
+use crate::config::{thumb_dir, SAFE_RM_BIN};
 use crate::db::{open_conn, rebuild_fts, utc_now_iso};
 use crate::scanner::ensure_single_file_indexed;
 
@@ -564,14 +564,369 @@ pub fn annotate_fs_file(req: FsAnnotateReq) -> Result<serde_json::Value> {
     }))
 }
 
-/// Safely move any browsed file into `99_待删除/` (or `.studio-trash/`) — NEVER hard-delete!
+/// Safely move any browsed file OR folder into `99_待删除/` (or `.studio-trash/`) — NEVER hard-delete!
 pub fn stage_delete_fs_file(path_str: &str, reason: &str) -> Result<serde_json::Value> {
     let target = fs::canonicalize(PathBuf::from(path_str.trim()))?;
-    if !target.is_file() {
-        bail!("文件不存在: {}", path_str);
+    if target.is_file() {
+        let asset_id = ensure_single_file_indexed(&target)?;
+        return stage_assets_for_deletion(&[asset_id], reason, "Bridge文件浏览");
     }
-    let asset_id = ensure_single_file_indexed(&target)?;
-    stage_assets_for_deletion(&[asset_id], reason, "Bridge文件浏览")
+    if target.is_dir() {
+        let target_str = target.to_string_lossy().to_string();
+        let safe_reason = format!(
+            "[Bridge文件夹移入待删] {}",
+            if reason.trim().is_empty() { "用户右键移入待删" } else { reason.trim() }
+        );
+        let trash_path = safe_move_to_trash(&target, &safe_reason)?;
+
+        // Mark any indexed assets under this folder as removed
+        let conn = open_conn()?;
+        let prefix_unix = format!("{}/", target_str.trim_end_matches('/'));
+        let prefix_win = format!("{}\\", target_str.trim_end_matches('\\'));
+        let like_unix = format!("{}%", prefix_unix);
+        let like_win = format!("{}%", prefix_win);
+        let _ = conn.execute(
+            "UPDATE asset_aliases SET exists_on_disk = 0 WHERE file_path LIKE ?1 OR file_path LIKE ?2",
+            params![like_unix, like_win],
+        );
+        let _ = conn.execute(
+            "UPDATE assets SET is_removed = 1, updated_at = ?3 WHERE primary_path LIKE ?1 OR primary_path LIKE ?2",
+            params![like_unix, like_win, utc_now_iso()],
+        );
+        let _ = rebuild_fts(&conn);
+        return Ok(serde_json::json!({
+            "ok": true,
+            "is_dir": true,
+            "original_path": target_str,
+            "trash_path": trash_path,
+            "notice": "文件夹已通过 safe-rm 安全移入 99_待删除/，未经用户亲自确认不会真删除。"
+        }));
+    }
+    bail!("路径不存在: {}", path_str);
+}
+
+fn safe_move_to_trash(target: &Path, safe_reason: &str) -> Result<String> {
+    let orig_str = target.to_string_lossy().to_string();
+    if PathBuf::from(SAFE_RM_BIN).exists() {
+        let out = std::process::Command::new(SAFE_RM_BIN)
+            .arg("--原因")
+            .arg(safe_reason)
+            .arg(&orig_str)
+            .output()?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !out.status.success() {
+            bail!("safe-rm 拒绝移动: {}", text.trim());
+        }
+        return Ok(text.trim().to_string());
+    }
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let qdir = parent.join(".studio-trash").join(day);
+    fs::create_dir_all(&qdir)?;
+    let fname = target.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let dst = unique_non_colliding_path(&qdir, &fname);
+    fs::rename(target, &dst)?;
+    Ok(dst.to_string_lossy().to_string())
+}
+
+fn validate_safe_filename(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        bail!("文件名不能为空或为 . / ..");
+    }
+    if trimmed.starts_with("._") {
+        bail!("文件名不能以 ._ 开头");
+    }
+    const FORBIDDEN: [char; 9] = ['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
+    if trimmed.chars().any(|c| FORBIDDEN.contains(&c)) {
+        bail!("文件名包含非法字符（\\ / : * ? \" < > |）");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn unique_non_colliding_path(target_dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = target_dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let p = Path::new(file_name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(file_name);
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+    for i in 1..=9999 {
+        let suffix = if i == 1 { "_copy".to_string() } else { format!("_copy{}", i) };
+        let next_name = if ext.is_empty() {
+            format!("{}{}", stem, suffix)
+        } else {
+            format!("{}{}.{}", stem, suffix, ext)
+        };
+        let next = target_dir.join(next_name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    target_dir.join(format!("{}_{}", stem, Utc::now().timestamp()))
+}
+
+fn sync_db_path_change(old_path: &Path, new_path: &Path, is_dir: bool) -> Result<usize> {
+    let old_str = old_path.to_string_lossy().to_string();
+    let new_str = new_path.to_string_lossy().to_string();
+    let new_name = new_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    let new_folder_name = new_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    let conn = open_conn()?;
+    let now = utc_now_iso();
+    let mut updated = 0usize;
+
+    if !is_dir {
+        updated += conn.execute(
+            "UPDATE assets SET primary_path = ?1, filename = ?2, folder_name = ?3, updated_at = ?4 WHERE primary_path = ?5",
+            params![new_str, new_name, new_folder_name, now, old_str],
+        )?;
+        // Avoid UNIQUE conflict on asset_aliases.file_path
+        let _ = conn.execute("DELETE FROM asset_aliases WHERE file_path = ?1", params![new_str]);
+        updated += conn.execute(
+            "UPDATE asset_aliases SET file_path = ?1 WHERE file_path = ?2",
+            params![new_str, old_str],
+        )?;
+    } else {
+        let old_prefix = format!("{}/", old_str.trim_end_matches('/'));
+        let new_prefix = format!("{}/", new_str.trim_end_matches('/'));
+        let like_pat = format!("{}%", old_prefix);
+
+        let asset_rows: Vec<(i64, String)> = {
+            let mut st = conn.prepare("SELECT id, primary_path FROM assets WHERE primary_path LIKE ?1")?;
+            let rows = st
+                .query_map([&like_pat], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+        for (aid, p) in asset_rows {
+            if let Some(rest) = p.strip_prefix(&old_prefix) {
+                let np = format!("{}{}", new_prefix, rest);
+                updated += conn.execute(
+                    "UPDATE assets SET primary_path = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![np, now, aid],
+                )?;
+            }
+        }
+
+        let alias_rows: Vec<(i64, String)> = {
+            let mut st = conn.prepare("SELECT id, file_path FROM asset_aliases WHERE file_path LIKE ?1")?;
+            let rows = st
+                .query_map([&like_pat], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+        for (alid, p) in alias_rows {
+            if let Some(rest) = p.strip_prefix(&old_prefix) {
+                let np = format!("{}{}", new_prefix, rest);
+                let _ = conn.execute("DELETE FROM asset_aliases WHERE file_path = ?1 AND id != ?2", params![np, alid]);
+                updated += conn.execute(
+                    "UPDATE asset_aliases SET file_path = ?1 WHERE id = ?2",
+                    params![np, alid],
+                )?;
+            }
+        }
+
+        let _ = conn.execute(
+            "UPDATE scan_roots SET path = ?1 WHERE path = ?2",
+            params![new_str, old_str],
+        );
+    }
+
+    if updated > 0 {
+        let _ = rebuild_fts(&conn);
+    }
+    Ok(updated)
+}
+
+/// Safely rename a file or folder on disk and keep SQLite index + `.studio-index.md` in sync.
+pub fn rename_fs_entry(path_str: &str, new_name: &str) -> Result<serde_json::Value> {
+    let src = fs::canonicalize(PathBuf::from(path_str.trim()))?;
+    let clean_name = validate_safe_filename(new_name)?;
+    let Some(parent) = src.parent() else {
+        bail!("无法重命名根目录");
+    };
+    let dst = parent.join(&clean_name);
+    if src == dst {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "old_path": src.to_string_lossy(),
+            "new_path": dst.to_string_lossy(),
+            "new_name": clean_name,
+            "db_updated": 0
+        }));
+    }
+    // Check collision (allow case-only rename on case-insensitive macOS/Windows FS)
+    let same_ci = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.eq_ignore_ascii_case(&clean_name))
+        .unwrap_or(false);
+    if dst.exists() && !same_ci {
+        bail!("目标名称已存在: {}", clean_name);
+    }
+    let is_dir = src.is_dir();
+    fs::rename(&src, &dst)?;
+    let db_updated = sync_db_path_change(&src, &dst, is_dir)?;
+    if parent.join(".studio-index.md").exists() {
+        let _ = export_directory_manifest(&parent.to_string_lossy());
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "old_path": src.to_string_lossy(),
+        "new_path": dst.to_string_lossy(),
+        "new_name": clean_name,
+        "is_dir": is_dir,
+        "db_updated": db_updated
+    }))
+}
+
+/// Create a non-colliding copy of a file in the same directory and index it.
+pub fn duplicate_fs_entry(path_str: &str) -> Result<serde_json::Value> {
+    let src = fs::canonicalize(PathBuf::from(path_str.trim()))?;
+    if !src.is_file() {
+        bail!("目前仅支持对文件创建副本");
+    }
+    let Some(parent) = src.parent() else {
+        bail!("无法确定父目录");
+    };
+    let orig_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let dst = unique_non_colliding_path(parent, orig_name);
+    fs::copy(&src, &dst)?;
+    let asset_id = ensure_single_file_indexed(&dst).ok();
+    let new_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    Ok(serde_json::json!({
+        "ok": true,
+        "new_path": dst.to_string_lossy(),
+        "new_name": new_name,
+        "asset_id": asset_id
+    }))
+}
+
+/// Copy one or more files into a destination directory (never overwrites existing files).
+pub fn copy_fs_entries(paths: &[String], dest_dir: &str) -> Result<serde_json::Value> {
+    let dest = fs::canonicalize(PathBuf::from(dest_dir.trim()))?;
+    if !dest.is_dir() {
+        bail!("目标文件夹不存在: {}", dest_dir);
+    }
+    let mut copied = Vec::new();
+    let mut errors = Vec::new();
+    for p in paths {
+        let src = match fs::canonicalize(PathBuf::from(p.trim())) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(format!("{}: {}", p, e));
+                continue;
+            }
+        };
+        if !src.is_file() {
+            errors.push(format!("跳过非文件: {}", p));
+            continue;
+        }
+        let fname = src.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let dst = unique_non_colliding_path(&dest, fname);
+        match fs::copy(&src, &dst) {
+            Ok(_) => {
+                let aid = ensure_single_file_indexed(&dst).ok();
+                copied.push(serde_json::json!({
+                    "from": src.to_string_lossy(),
+                    "to": dst.to_string_lossy(),
+                    "asset_id": aid
+                }));
+            }
+            Err(e) => errors.push(format!("{}: {}", fname, e)),
+        }
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "copied_count": copied.len(),
+        "copied": copied,
+        "errors": errors
+    }))
+}
+
+/// Move one or more files/folders into a destination directory and sync SQLite paths.
+/// Cross-volume file moves copy first and move the original via `safe-rm` (NEVER hard-delete).
+pub fn move_fs_entries(paths: &[String], dest_dir: &str) -> Result<serde_json::Value> {
+    let dest = fs::canonicalize(PathBuf::from(dest_dir.trim()))?;
+    if !dest.is_dir() {
+        bail!("目标文件夹不存在: {}", dest_dir);
+    }
+    let mut moved = Vec::new();
+    let mut errors = Vec::new();
+    for p in paths {
+        let src = match fs::canonicalize(PathBuf::from(p.trim())) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(format!("{}: {}", p, e));
+                continue;
+            }
+        };
+        if src.parent() == Some(dest.as_path()) {
+            continue;
+        }
+        if src.is_dir() && dest.starts_with(&src) {
+            errors.push(format!("不能把文件夹移动到自身子目录: {}", p));
+            continue;
+        }
+        let fname = src.file_name().and_then(|n| n.to_str()).unwrap_or("item");
+        let dst = unique_non_colliding_path(&dest, fname);
+        let is_dir = src.is_dir();
+
+        let move_res = match fs::rename(&src, &dst) {
+            Ok(()) => Ok(()),
+            Err(e) if !is_dir => {
+                // Cross-volume safe fallback: copy first, then safe-rm source (never hard-delete)
+                fs::copy(&src, &dst)
+                    .map_err(|ce| anyhow::anyhow!("跨卷复制失败({}): {}", e, ce))
+                    .and_then(|_| {
+                        safe_move_to_trash(&src, "[Bridge跨卷移动] 已复制到目标目录，旧位置安全移入待删")?;
+                        Ok(())
+                    })
+            }
+            Err(e) => Err(anyhow::anyhow!("移动失败: {}", e)),
+        };
+
+        match move_res {
+            Ok(()) => {
+                let db_updated = sync_db_path_change(&src, &dst, is_dir).unwrap_or(0);
+                moved.push(serde_json::json!({
+                    "from": src.to_string_lossy(),
+                    "to": dst.to_string_lossy(),
+                    "db_updated": db_updated
+                }));
+            }
+            Err(e) => errors.push(format!("{}: {}", fname, e)),
+        }
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "moved_count": moved.len(),
+        "moved": moved,
+        "errors": errors
+    }))
 }
 
 #[derive(Debug, Clone)]

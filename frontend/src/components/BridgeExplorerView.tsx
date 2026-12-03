@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import { api, type FsEntry } from '../api';
 import { t, type Lang } from '../i18n';
+import { ContextMenu, ContextMenuItem, FolderTransferModal, RenameModal } from './ContextMenu';
 
 interface Props {
   lang: Lang;
@@ -77,6 +78,61 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
   const [selected, setSelected] = useState<FsEntry | null>(null);
   const [textPreview, setTextPreview] = useState<string>('');
   const [tagDraft, setTagDraft] = useState<string>('');
+
+  // Adobe Bridge-style Context Menu & Modals
+  const [ctxMenu, setCtxMenu] = useState<
+    | { kind: 'file'; x: number; y: number; entry: FsEntry }
+    | { kind: 'folder'; x: number; y: number; entry: FsEntry }
+    | { kind: 'bg'; x: number; y: number }
+    | null
+  >(null);
+  const [renameTarget, setRenameTarget] = useState<FsEntry | null>(null);
+  const [transferModal, setTransferModal] = useState<{ mode: 'move' | 'copy'; entries: FsEntry[] } | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (!selected) return;
+      if (e.key === 'F2') {
+        e.preventDefault();
+        setRenameTarget(selected);
+      } else if (e.key === 'Delete' || (e.key === 'Backspace' && (e.metaKey || e.ctrlKey))) {
+        e.preventDefault();
+        if (window.confirm(`确认将「${selected.name}」安全移入待删除区（99_待删除）？\n（不会直接真删除，随时可还原）`)) {
+          api
+            .stageDeleteFs(selected.path, 'Bridge 快捷键移入待删')
+            .then(() => {
+              setSelected(null);
+              navigateTo(currentPath, false);
+              onRefreshLibrary();
+              onNotify(`已将「${selected.name}」安全移入待删除区`);
+            })
+            .catch((err) => onNotify(`移入待删除区失败: ${err}`));
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selected, currentPath]);
+
+  const openFileCtx = (f: FsEntry, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelected(f);
+    setCtxMenu({ kind: 'file', x: e.clientX, y: e.clientY, entry: f });
+  };
+
+  const openFolderCtx = (f: FsEntry, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setCtxMenu({ kind: 'folder', x: e.clientX, y: e.clientY, entry: f });
+  };
+
+  const openBgCtx = (e: React.MouseEvent) => {
+    e.preventDefault();
+    setCtxMenu({ kind: 'bg', x: e.clientX, y: e.clientY });
+  };
 
   const handleAnnotate = async (patch: {
     rating?: number;
@@ -499,6 +555,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                 <div
                   key={f.path}
                   onDoubleClick={() => navigateTo(f.path)}
+                  onContextMenu={(e) => openFolderCtx(f, e)}
                   style={{ width: 112, height: 112, flexShrink: 0, borderRadius: 8, background: 'var(--surface-2)', border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 6, padding: 6, cursor: 'pointer' }}
                 >
                   <Folder size={30} color="var(--accent)" />
@@ -510,6 +567,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                   key={f.path}
                   onClick={() => setSelected(f)}
                   onDoubleClick={() => api.openFsFile(f.path)}
+                  onContextMenu={(e) => openFileCtx(f, e)}
                   style={{
                     width: 140,
                     height: 112,
@@ -536,7 +594,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
             </div>
           </div>
         ) : viewMode === 'list' ? (
-          <div className="dam-canvas" style={{ padding: 0 }}>
+          <div className="dam-canvas" style={{ padding: 0 }} onContextMenu={openBgCtx}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
               <thead>
                 <tr style={{ background: 'var(--surface)', borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--text-dim)' }}>
@@ -550,7 +608,12 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
               </thead>
               <tbody>
                 {folders.map((f) => (
-                  <tr key={f.path} onDoubleClick={() => navigateTo(f.path)} style={{ borderBottom: '1px solid rgba(255,255,255,0.04)', cursor: 'pointer' }}>
+                  <tr
+                    key={f.path}
+                    onDoubleClick={() => navigateTo(f.path)}
+                    onContextMenu={(e) => openFolderCtx(f, e)}
+                    style={{ borderBottom: '1px solid rgba(255,255,255,0.04)', cursor: 'pointer' }}
+                  >
                     <td style={{ padding: '7px 14px', display: 'flex', alignItems: 'center', gap: 8 }}>
                       <Folder size={15} color="var(--accent)" /> <span>{f.name}</span>
                     </td>
@@ -566,6 +629,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                     key={f.path}
                     onClick={() => setSelected(f)}
                     onDoubleClick={() => api.openFsFile(f.path)}
+                    onContextMenu={(e) => openFileCtx(f, e)}
                     style={{
                       borderBottom: '1px solid rgba(255,255,255,0.04)',
                       background: selected?.path === f.path ? 'rgba(103,232,249,0.09)' : 'transparent',
@@ -591,7 +655,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
             </table>
           </div>
         ) : (
-          <div className="dam-canvas">
+          <div className="dam-canvas" onContextMenu={openBgCtx}>
             <div style={{ fontSize: 11.5, color: 'var(--text-dim)', marginBottom: 10 }}>
               {loading ? '读取中...' : `${folders.length} ${t(lang, 'folders_count')} · ${files.length} ${t(lang, 'files_count')}`}
               {hasManifest && ' · ✓ 已含 .studio-index.md'}
@@ -603,6 +667,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                   <div
                     key={f.path}
                     onClick={() => navigateTo(f.path)}
+                    onContextMenu={(e) => openFolderCtx(f, e)}
                     style={{
                       display: 'flex',
                       alignItems: 'center',
@@ -635,6 +700,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                   className={`dam-tile ${selected?.path === f.path ? 'active' : ''}`}
                   onClick={() => setSelected(f)}
                   onDoubleClick={() => api.openFsFile(f.path)}
+                  onContextMenu={(e) => openFileCtx(f, e)}
                 >
                   <div className="dam-tile-media" style={!f.thumb_url ? { height: 110, display: 'flex', alignItems: 'center', justifyContent: 'center' } : undefined}>
                     {f.thumb_url ? (
@@ -776,6 +842,278 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
             </>
           )}
         </aside>
+      )}
+      {ctxMenu && (() => {
+        if (ctxMenu.kind === 'file') {
+          const f = ctxMenu.entry;
+          const items: ContextMenuItem[] = [
+            {
+              id: 'open',
+              label: '用系统默认应用打开',
+              icon: '↗',
+              onClick: () => api.openFsFile(f.path),
+            },
+            {
+              id: 'reveal',
+              label: '在访达 / 资源管理器中显示',
+              icon: '📂',
+              onClick: () => api.revealFsPath(f.path),
+            },
+            {
+              id: 'rename',
+              label: '重命名…',
+              icon: '✏️',
+              shortcut: 'F2',
+              dividerBefore: true,
+              onClick: () => setRenameTarget(f),
+            },
+            {
+              id: 'duplicate',
+              label: '创建副本',
+              icon: '📄',
+              onClick: async () => {
+                try {
+                  const res = await api.duplicateFs(f.path);
+                  navigateTo(currentPath, false);
+                  onRefreshLibrary();
+                  onNotify(`已创建副本：${res.new_name}`);
+                } catch (err) {
+                  onNotify(`创建副本失败: ${err}`);
+                }
+              },
+            },
+            {
+              id: 'move',
+              label: '移动到文件夹…',
+              icon: '📦',
+              onClick: () => setTransferModal({ mode: 'move', entries: [f] }),
+            },
+            {
+              id: 'copy',
+              label: '复制到文件夹…',
+              icon: '📋',
+              onClick: () => setTransferModal({ mode: 'copy', entries: [f] }),
+            },
+            {
+              id: 'copy-path',
+              label: '复制文件绝对路径',
+              icon: '🔗',
+              onClick: () => {
+                navigator.clipboard?.writeText(f.path);
+                onNotify('已复制文件路径');
+              },
+            },
+            {
+              id: 'toggle-final',
+              label: f.status === 'final' ? '取消精选定稿标记' : '标记为精选定稿 ★',
+              icon: '⭐',
+              dividerBefore: true,
+              onClick: async () => {
+                const nextStatus = f.status === 'final' ? 'draft' : 'final';
+                try {
+                  await api.annotateFs({ path: f.path, status: nextStatus, sync_manifest: hasManifest });
+                  navigateTo(currentPath, false);
+                  onRefreshLibrary();
+                  onNotify(nextStatus === 'final' ? '已标记为精选定稿 ★' : '已取消定稿标记');
+                } catch (err) {
+                  onNotify(`操作失败: ${err}`);
+                }
+              },
+            },
+            {
+              id: 'safe-delete',
+              label: '移入待删除区（安全删除）',
+              icon: '🗑️',
+              shortcut: '⌘⌫',
+              danger: true,
+              dividerBefore: true,
+              onClick: async () => {
+                if (!window.confirm(`确认将「${f.name}」安全移入待删除区（99_待删除）？\n（不会直接真删除，随时可还原）`)) return;
+                try {
+                  await api.stageDeleteFs(f.path, 'Bridge 右键菜单移入待删');
+                  if (selected?.path === f.path) setSelected(null);
+                  navigateTo(currentPath, false);
+                  onRefreshLibrary();
+                  onNotify(`已安全移入待删除区：${f.name}`);
+                } catch (err) {
+                  onNotify(`移入待删除区失败: ${err}`);
+                }
+              },
+            },
+          ];
+          return (
+            <ContextMenu
+              x={ctxMenu.x}
+              y={ctxMenu.y}
+              header={f.name}
+              items={items}
+              ratingBar={{
+                current: f.rating,
+                onRate: async (rating) => {
+                  try {
+                    await api.annotateFs({ path: f.path, rating, sync_manifest: hasManifest });
+                    navigateTo(currentPath, false);
+                    onRefreshLibrary();
+                    onNotify(rating === 0 ? '已清除评分' : `已评 ${rating} ★`);
+                  } catch (err) {
+                    onNotify(`评分失败: ${err}`);
+                  }
+                },
+              }}
+              onClose={() => setCtxMenu(null)}
+            />
+          );
+        }
+
+        if (ctxMenu.kind === 'folder') {
+          const f = ctxMenu.entry;
+          const items: ContextMenuItem[] = [
+            {
+              id: 'enter',
+              label: '打开文件夹',
+              icon: '📁',
+              onClick: () => navigateTo(f.path),
+            },
+            {
+              id: 'reveal',
+              label: '在访达 / 资源管理器中显示',
+              icon: '📂',
+              onClick: () => api.revealFsPath(f.path),
+            },
+            {
+              id: 'rename',
+              label: '重命名文件夹…',
+              icon: '✏️',
+              dividerBefore: true,
+              onClick: () => setRenameTarget(f),
+            },
+            {
+              id: 'move',
+              label: '移动到其他文件夹…',
+              icon: '📦',
+              onClick: () => setTransferModal({ mode: 'move', entries: [f] }),
+            },
+            {
+              id: 'copy-path',
+              label: '复制文件夹路径',
+              icon: '🔗',
+              onClick: () => {
+                navigator.clipboard?.writeText(f.path);
+                onNotify('已复制文件夹路径');
+              },
+            },
+            {
+              id: 'index',
+              label: '收录到素材库索引',
+              icon: '🗄️',
+              dividerBefore: true,
+              onClick: async () => {
+                try {
+                  const res = await api.quickIndexFs(f.path);
+                  onRefreshLibrary();
+                  onNotify(`已收录：扫描 ${res.stats.scanned_files} 个文件`);
+                } catch (err) {
+                  onNotify(`收录失败: ${err}`);
+                }
+              },
+            },
+            {
+              id: 'safe-delete-dir',
+              label: '移入待删除区（安全删除）',
+              icon: '🗑️',
+              danger: true,
+              dividerBefore: true,
+              onClick: async () => {
+                if (!window.confirm(`确认将整个文件夹「${f.name}」安全移入待删除区（99_待删除）？\n（使用 safe-rm 安全移动，不会真删）`)) return;
+                try {
+                  await api.stageDeleteFs(f.path, 'Bridge 右键移入待删文件夹');
+                  navigateTo(currentPath, false);
+                  onRefreshLibrary();
+                  onNotify(`已安全移入待删除区：${f.name}`);
+                } catch (err) {
+                  onNotify(`移入待删除区失败: ${err}`);
+                }
+              },
+            },
+          ];
+          return (
+            <ContextMenu
+              x={ctxMenu.x}
+              y={ctxMenu.y}
+              header={`📁 ${f.name}`}
+              items={items}
+              onClose={() => setCtxMenu(null)}
+            />
+          );
+        }
+
+        const bgItems: ContextMenuItem[] = [
+          { id: 'mkdir', label: '新建文件夹…', icon: '➕', onClick: () => handleMkdir() },
+          { id: 'reveal-cur', label: '在访达中打开当前目录', icon: '📂', onClick: () => api.revealFsPath(currentPath) },
+          { id: 'copy-cur', label: '复制当前目录路径', icon: '🔗', onClick: () => { navigator.clipboard?.writeText(currentPath); onNotify('已复制目录路径'); } },
+          { id: 'manifest', label: '导出 / 更新 .studio-index.md', icon: '📝', dividerBefore: true, onClick: () => handleSyncManifest() },
+          { id: 'index-cur', label: '收录当前目录到素材库', icon: '🗄️', onClick: () => handleQuickIndex() },
+          { id: 'refresh', label: '刷新目录', icon: '🔄', dividerBefore: true, onClick: () => navigateTo(currentPath, false) },
+        ];
+        return (
+          <ContextMenu
+            x={ctxMenu.x}
+            y={ctxMenu.y}
+            header="当前文件夹"
+            items={bgItems}
+            onClose={() => setCtxMenu(null)}
+          />
+        );
+      })()}
+
+      {renameTarget && (
+        <RenameModal
+          currentName={renameTarget.name}
+          isDir={renameTarget.is_dir}
+          onConfirm={async (newName) => {
+            try {
+              const res = await api.renameFs(renameTarget.path, newName);
+              if (selected?.path === renameTarget.path) {
+                setSelected({ ...selected, name: res.new_name, path: res.new_path });
+              }
+              navigateTo(currentPath, false);
+              onRefreshLibrary();
+              onNotify(`已重命名为「${res.new_name}」`);
+            } catch (err) {
+              onNotify(`重命名失败: ${err}`);
+            }
+          }}
+          onClose={() => setRenameTarget(null)}
+        />
+      )}
+
+      {transferModal && (
+        <FolderTransferModal
+          mode={transferModal.mode}
+          itemCount={transferModal.entries.length}
+          defaultDir={currentPath}
+          quickDirs={[
+            ...PINNED_DEFAULTS.map((p) => ({ label: p.name, path: p.path })),
+            ...roots.map((r) => ({ label: r.name, path: r.path })),
+          ]}
+          onConfirm={async (destDir) => {
+            const paths = transferModal.entries.map((e) => e.path);
+            try {
+              if (transferModal.mode === 'move') {
+                const res = await api.moveFs(paths, destDir);
+                onNotify(`已移动 ${res.moved_count} 项${res.errors.length ? `（${res.errors.length} 项失败）` : ''}`);
+              } else {
+                const res = await api.copyFs(paths, destDir);
+                onNotify(`已复制 ${res.copied_count} 项${res.errors.length ? `（${res.errors.length} 项失败）` : ''}`);
+              }
+              navigateTo(currentPath, false);
+              onRefreshLibrary();
+            } catch (err) {
+              onNotify(`${transferModal.mode === 'move' ? '移动' : '复制'}失败: ${err}`);
+            }
+          }}
+          onClose={() => setTransferModal(null)}
+        />
       )}
     </div>
   );

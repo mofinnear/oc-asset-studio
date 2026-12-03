@@ -15,7 +15,8 @@ use oc_asset_studio::config::{
 use oc_asset_studio::db::{
     get_asset_detail, get_lineage_graph, get_summary, init_db, list_agent_providers,
     list_characters, list_collections, list_packs, list_pending_deletes, list_scan_roots,
-    list_tags, open_conn, query_assets, rebuild_fts, utc_now_iso, AssetFilter,
+    list_tags, list_template_entities, list_workspace_templates, open_conn, query_assets,
+    rebuild_fts, utc_now_iso, AssetFilter,
 };
 use oc_asset_studio::fs_browser::{
     add_folder_to_library, annotate_fs_file, browse_directory, export_directory_manifest,
@@ -24,8 +25,9 @@ use oc_asset_studio::fs_browser::{
 };
 use oc_asset_studio::models::{
     AddLineageReq, AddPromptReq, AddScanRootReq, AgentChatReq, BatchClaimReq, BatchUpdateReq,
-    BuildPackReq, CollectionAssetsReq, CreateCollectionReq, CreateTagReq, ExportCollectionReq,
-    SafeRemoveReq, SaveAgentProviderReq, StageDeleteReq, UpdateAssetReq,
+    BuildPackReq, CollectionAssetsReq, CreateCollectionReq, CreateTagReq, EntityAssetsReq,
+    ExportCollectionReq, SafeRemoveReq, SaveAgentProviderReq, SaveAssetCustomFieldsReq,
+    SaveEntityReq, SaveTemplateReq, StageDeleteReq, UpdateAssetReq,
 };
 use oc_asset_studio::scanner::run_scan;
 use rusqlite::params;
@@ -76,6 +78,7 @@ struct AssetsQuery {
     smart_view: Option<String>,
     color: Option<String>,
     sort: Option<String>,
+    entity_id: Option<i64>,
     media_kind: Option<String>,
     asset_type: Option<String>,
     style_line: Option<String>,
@@ -97,6 +100,7 @@ async fn api_assets(Query(q): Query<AssetsQuery>) -> Response {
         smart_view: q.smart_view,
         color: q.color,
         sort: q.sort,
+        entity_id: q.entity_id,
         media_kind: q.media_kind,
         asset_type: q.asset_type,
         style_line: q.style_line,
@@ -1366,6 +1370,216 @@ async fn api_open_trash_folder() -> Response {
     Json(json!({ "ok": true, "path": trash_dir })).into_response()
 }
 
+async fn api_list_templates() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        list_workspace_templates(&conn)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_save_template(Json(req): Json<SaveTemplateReq>) -> Response {
+    let name = req.name.trim().to_string();
+    let hub_title = req.hub_title.trim().to_string();
+    let entity_label = req.entity_label.trim().to_string();
+    if name.is_empty() || hub_title.is_empty() || entity_label.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "模板名称、图鉴标题和分类对象名不能为空");
+    }
+    let compare_title = req.compare_title.unwrap_or_else(|| "方案对比台".to_string());
+    let default_view = req.default_view.unwrap_or_else(|| "masonry".to_string());
+    let fields_json = serde_json::to_string(&req.fields).unwrap_or_else(|_| "[]".to_string());
+
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        if let Some(tid) = req.id {
+            conn.execute(
+                "UPDATE workspace_templates SET name=?1, hub_title=?2, entity_label=?3, compare_title=?4, default_view=?5, fields_json=?6 WHERE id=?7",
+                params![name, hub_title, entity_label, compare_title, default_view, fields_json, tid],
+            )?;
+            let slug: String = conn.query_row("SELECT slug FROM workspace_templates WHERE id=?1", [tid], |r| r.get(0))?;
+            Ok(json!({ "ok": true, "id": tid, "slug": slug }))
+        } else {
+            let raw_slug = req.slug.unwrap_or_else(|| format!("custom-{}", chrono::Utc::now().timestamp_millis()));
+            let clean_slug: String = raw_slug
+                .trim()
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' })
+                .collect();
+            conn.execute(
+                "INSERT INTO workspace_templates (slug, name, hub_title, entity_label, compare_title, default_view, is_builtin, fields_json, created_at) VALUES (?1,?2,?3,?4,?5,?6,0,?7,?8)",
+                params![clean_slug, name, hub_title, entity_label, compare_title, default_view, fields_json, now],
+            )?;
+            Ok(json!({ "ok": true, "id": conn.last_insert_rowid(), "slug": clean_slug }))
+        }
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_delete_template(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let conn = open_conn()?;
+        let is_builtin: i64 = conn.query_row("SELECT is_builtin FROM workspace_templates WHERE id=?1", [id], |r| r.get(0))?;
+        if is_builtin != 0 {
+            return Ok(false);
+        }
+        conn.execute("DELETE FROM workspace_templates WHERE id=?1", [id])?;
+        Ok(true)
+    })
+    .await
+    {
+        Ok(Ok(true)) => Json(json!({ "ok": true })).into_response(),
+        Ok(Ok(false)) => err_resp(StatusCode::BAD_REQUEST, "官方内置模板不可删除，可修改或新建自定义模板"),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_list_template_entities(AxumPath(slug): AxumPath<String>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        list_template_entities(&conn, &slug)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_save_template_entity(AxumPath(slug): AxumPath<String>, Json(req): Json<SaveEntityReq>) -> Response {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "名称不能为空");
+    }
+    let code = req.code.unwrap_or_default();
+    let subtitle = req.subtitle.unwrap_or_default();
+    let attrs_str = req.attrs.map(|v| v.to_string()).unwrap_or_else(|| "{}".to_string());
+    let notes = req.notes.unwrap_or_default();
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        if let Some(eid) = req.id {
+            conn.execute(
+                "UPDATE template_entities SET code=?1, name=?2, subtitle=?3, cover_asset_id=?4, attrs_json=?5, notes=?6 WHERE id=?7",
+                params![code, name, subtitle, req.cover_asset_id, attrs_str, notes, eid],
+            )?;
+            Ok(json!({ "ok": true, "id": eid }))
+        } else {
+            conn.execute(
+                "INSERT INTO template_entities (template_slug, code, name, subtitle, cover_asset_id, attrs_json, notes, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![slug, code, name, subtitle, req.cover_asset_id, attrs_str, notes, now],
+            )?;
+            Ok(json!({ "ok": true, "id": conn.last_insert_rowid() }))
+        }
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_delete_template_entity(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        conn.execute("DELETE FROM template_entities WHERE id=?1", [id])?;
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_entity_assets(AxumPath(entity_id): AxumPath<i64>, Json(req): Json<EntityAssetsReq>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+        let conn = open_conn()?;
+        let n = req.asset_ids.len();
+        for aid in req.asset_ids {
+            if req.action == "remove" {
+                conn.execute("DELETE FROM asset_entities WHERE asset_id=?1 AND entity_id=?2", params![aid, entity_id])?;
+            } else {
+                conn.execute("INSERT OR IGNORE INTO asset_entities (asset_id, entity_id) VALUES (?1,?2)", params![aid, entity_id])?;
+            }
+        }
+        Ok(n)
+    })
+    .await
+    {
+        Ok(Ok(n)) => Json(json!({ "ok": true, "count": n })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CustomFieldsQuery {
+    template_slug: String,
+}
+
+async fn api_get_asset_custom_fields(
+    AxumPath(asset_id): AxumPath<i64>,
+    Query(q): Query<CustomFieldsQuery>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let conn = open_conn()?;
+        let fields_str: String = conn
+            .query_row(
+                "SELECT fields_json FROM asset_custom_fields WHERE asset_id=?1 AND template_slug=?2",
+                params![asset_id, q.template_slug],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "{}".to_string());
+        let mut s = conn.prepare("SELECT entity_id FROM asset_entities WHERE asset_id=?1")?;
+        let entity_ids: Vec<i64> = s.query_map([asset_id], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
+        let fields: Value = serde_json::from_str(&fields_str).unwrap_or_else(|_| json!({}));
+        Ok(json!({ "fields": fields, "entity_ids": entity_ids }))
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_save_asset_custom_fields(
+    AxumPath(asset_id): AxumPath<i64>,
+    Json(req): Json<SaveAssetCustomFieldsReq>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        conn.execute(
+            "INSERT INTO asset_custom_fields (asset_id, template_slug, fields_json, updated_at) VALUES (?1,?2,?3,?4) ON CONFLICT(asset_id, template_slug) DO UPDATE SET fields_json=excluded.fields_json, updated_at=excluded.updated_at",
+            params![asset_id, req.template_slug, req.fields.to_string(), now],
+        )?;
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_db()?;
@@ -1382,6 +1596,15 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tags", post(api_create_tag))
         .route("/api/tags/{id}", delete(api_delete_tag))
         .route("/api/presets/apply-tags", post(api_apply_preset_tags))
+        .route("/api/templates", get(api_list_templates))
+        .route("/api/templates", post(api_save_template))
+        .route("/api/templates/{id}", delete(api_delete_template))
+        .route("/api/templates/{slug}/entities", get(api_list_template_entities))
+        .route("/api/templates/{slug}/entities", post(api_save_template_entity))
+        .route("/api/templates/entities/{id}", delete(api_delete_template_entity))
+        .route("/api/templates/entities/{id}/assets", post(api_entity_assets))
+        .route("/api/assets/{id}/custom-fields", get(api_get_asset_custom_fields))
+        .route("/api/assets/{id}/custom-fields", post(api_save_asset_custom_fields))
         .route("/api/collections", get(api_list_collections))
         .route("/api/collections", post(api_create_collection))
         .route("/api/collections/{id}", delete(api_delete_collection))

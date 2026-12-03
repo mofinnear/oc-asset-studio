@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bot, FolderTree, GitBranch, Globe, Images, Inbox, RefreshCw, Users } from 'lucide-react';
+import { Bot, FolderTree, GitBranch, Globe, Images, Inbox, Layers, RefreshCw } from 'lucide-react';
 import { api } from './api';
 import { AgentDrawer } from './components/AgentDrawer';
 import { BridgeExplorerView } from './components/BridgeExplorerView';
@@ -7,23 +7,25 @@ import { IngestPackView } from './components/IngestPackView';
 import { LibraryView } from './components/LibraryView';
 import { LineageWorkbench } from './components/LineageWorkbench';
 import { RosterView } from './components/RosterView';
-import {
-  detectInitialLang,
-  t,
-  WORKSPACE_PRESETS,
-  type Lang,
-  type WorkspacePresetId,
-} from './i18n';
-import type { CharacterItem, CollectionItem, SummaryStats, TagItem } from './types';
+import { TemplateHubView } from './components/TemplateHubView';
+import { detectInitialLang, t, type Lang } from './i18n';
+import type {
+  CharacterItem,
+  CollectionItem,
+  SummaryStats,
+  TagItem,
+  TemplateEntityItem,
+  WorkspaceTemplate,
+} from './types';
 
-type Tab = 'bridge' | 'library' | 'roster' | 'lineage' | 'ingest';
+type Tab = 'bridge' | 'library' | 'hub' | 'lineage' | 'ingest';
 
 export default function App() {
   const [lang, setLang] = useState<Lang>(detectInitialLang);
-  const [presetId, setPresetId] = useState<WorkspacePresetId>(() => {
-    const saved = localStorage.getItem('studio_preset') as WorkspacePresetId | null;
-    return saved || 'anime_oc';
-  });
+  const [templates, setTemplates] = useState<WorkspaceTemplate[]>([]);
+  const [activeSlug, setActiveSlug] = useState<string>(() => localStorage.getItem('studio_preset') || 'anime_oc');
+  const [templateEntities, setTemplateEntities] = useState<TemplateEntityItem[]>([]);
+
   const [tab, setTab] = useState<Tab>('library');
   const [summary, setSummary] = useState<SummaryStats | null>(null);
   const [characters, setCharacters] = useState<CharacterItem[]>([]);
@@ -35,7 +37,7 @@ export default function App() {
   const [agentOpen, setAgentOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  const activePreset = WORKSPACE_PRESETS.find((p) => p.id === presetId) || WORKSPACE_PRESETS[0];
+  const activeTemplate = templates.find((x) => x.slug === activeSlug) || templates[0] || null;
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -44,18 +46,33 @@ export default function App() {
 
   const refreshCore = async () => {
     try {
-      const [s, c, tg, cols] = await Promise.all([
+      const [s, c, tg, cols, tpls] = await Promise.all([
         api.getSummary(),
         api.getCharacters(),
         api.getTags(),
         api.getCollections(),
+        api.getTemplates(),
       ]);
       setSummary(s);
       setCharacters(c);
       setTags(tg);
       setCollections(cols);
+      setTemplates(tpls);
     } catch (e: any) {
       notify(`连接后端失败: ${e.message}`);
+    }
+  };
+
+  const refreshEntities = async (slug = activeSlug) => {
+    if (slug === 'anime_oc') {
+      setTemplateEntities([]);
+      return;
+    }
+    try {
+      const list = await api.getTemplateEntities(slug);
+      setTemplateEntities(list);
+    } catch {
+      setTemplateEntities([]);
     }
   };
 
@@ -63,17 +80,21 @@ export default function App() {
     refreshCore();
   }, []);
 
+  useEffect(() => {
+    refreshEntities(activeSlug);
+  }, [activeSlug]);
+
   const changeLang = (next: Lang) => {
     setLang(next);
     localStorage.setItem('studio_lang', next);
   };
 
-  const changePreset = (next: WorkspacePresetId) => {
-    setPresetId(next);
-    localStorage.setItem('studio_preset', next);
-    const p = WORKSPACE_PRESETS.find((x) => x.id === next);
-    if (p && !p.showRosterAndLineage && (tab === 'roster' || tab === 'lineage')) {
-      setTab('library');
+  const selectTemplate = (slug: string) => {
+    setActiveSlug(slug);
+    localStorage.setItem('studio_preset', slug);
+    const chosen = templates.find((x) => x.slug === slug);
+    if (chosen) {
+      notify(`已切换工作区模板：${chosen.name}（${chosen.hub_title}）`);
     }
   };
 
@@ -105,13 +126,13 @@ export default function App() {
           <select
             className="select"
             style={{ padding: '2px 7px', fontSize: 11.5, marginLeft: 4 }}
-            value={presetId}
-            onChange={(e) => changePreset(e.target.value as WorkspacePresetId)}
-            title="行业工作区模板"
+            value={activeSlug}
+            onChange={(e) => selectTemplate(e.target.value)}
+            title="切换官方或自定义行业工作区模板"
           >
-            {WORKSPACE_PRESETS.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.labels[lang]}
+            {templates.map((tpl) => (
+              <option key={tpl.slug} value={tpl.slug}>
+                {tpl.name}{!tpl.is_builtin ? ' ★' : ''}
               </option>
             ))}
           </select>
@@ -124,16 +145,12 @@ export default function App() {
           <button className={`nav-tab ${tab === 'library' ? 'active' : ''}`} onClick={() => setTab('library')}>
             <Images size={13} /> {t(lang, 'nav_library')}
           </button>
-          {activePreset.showRosterAndLineage && (
-            <>
-              <button className={`nav-tab ${tab === 'roster' ? 'active' : ''}`} onClick={() => setTab('roster')}>
-                <Users size={13} /> {t(lang, 'nav_roster')}
-              </button>
-              <button className={`nav-tab ${tab === 'lineage' ? 'active' : ''}`} onClick={() => setTab('lineage')}>
-                <GitBranch size={13} /> {t(lang, 'nav_lineage')}
-              </button>
-            </>
-          )}
+          <button className={`nav-tab ${tab === 'hub' ? 'active' : ''}`} onClick={() => setTab('hub')}>
+            <Layers size={13} /> {activeTemplate?.hub_title || t(lang, 'nav_roster')}
+          </button>
+          <button className={`nav-tab ${tab === 'lineage' ? 'active' : ''}`} onClick={() => setTab('lineage')}>
+            <GitBranch size={13} /> {activeTemplate?.compare_title || t(lang, 'nav_lineage')}
+          </button>
           <button className={`nav-tab ${tab === 'ingest' ? 'active' : ''}`} onClick={() => setTab('ingest')}>
             <Inbox size={13} /> {t(lang, 'nav_ingest')}
           </button>
@@ -176,15 +193,29 @@ export default function App() {
             characters={characters}
             tags={tags}
             collections={collections}
-            showCharacters={activePreset.showRosterAndLineage}
-            workspacePreset={presetId}
+            activeTemplate={activeTemplate}
+            templateEntities={templateEntities}
+            onRefreshEntities={() => refreshEntities(activeSlug)}
             onOpenLineage={openLineage}
             onRefreshAll={refreshCore}
             onNotify={notify}
           />
         )}
-        {tab === 'roster' && (
-          <RosterView characters={characters} onOpenLineage={openLineage} onNotify={notify} />
+        {tab === 'hub' && activeTemplate && (
+          activeTemplate.slug === 'anime_oc' ? (
+            <RosterView characters={characters} onOpenLineage={openLineage} onNotify={notify} />
+          ) : (
+            <TemplateHubView
+              template={activeTemplate}
+              templates={templates}
+              entities={templateEntities}
+              onRefreshTemplates={refreshCore}
+              onRefreshEntities={() => refreshEntities(activeSlug)}
+              onSelectTemplateSlug={selectTemplate}
+              onOpenLineage={openLineage}
+              onNotify={notify}
+            />
+          )
         )}
         {tab === 'lineage' && (
           <LineageWorkbench
@@ -205,7 +236,7 @@ export default function App() {
       <AgentDrawer
         open={agentOpen}
         lang={lang}
-        workspacePreset={presetId}
+        workspacePreset={activeSlug}
         onClose={() => setAgentOpen(false)}
         onLibraryChanged={refreshCore}
         onNotify={notify}

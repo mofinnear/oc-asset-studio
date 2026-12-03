@@ -45,6 +45,8 @@ import type {
   PendingDeleteItem,
   SummaryStats,
   TagItem,
+  TemplateEntityItem,
+  WorkspaceTemplate,
 } from '../types';
 
 interface Props {
@@ -52,8 +54,9 @@ interface Props {
   characters: CharacterItem[];
   tags: TagItem[];
   collections: CollectionItem[];
-  showCharacters: boolean;
-  workspacePreset: string;
+  activeTemplate: WorkspaceTemplate | null;
+  templateEntities: TemplateEntityItem[];
+  onRefreshEntities: () => void;
   onOpenLineage: (assetId: number, compareId?: number) => void;
   onRefreshAll: () => void;
   onNotify: (msg: string) => void;
@@ -79,12 +82,15 @@ export const LibraryView: React.FC<Props> = ({
   characters,
   tags,
   collections,
-  showCharacters,
-  workspacePreset,
+  activeTemplate,
+  templateEntities,
+  onRefreshEntities,
   onOpenLineage,
   onRefreshAll,
   onNotify,
 }) => {
+  const isAnimeMode = !activeTemplate || activeTemplate.slug === 'anime_oc';
+  const workspacePreset = activeTemplate?.slug || 'anime_oc';
   // Collapsible Left & Right Sidebars + Accordion sections
   const [showLeftSidebar, setShowLeftSidebar] = useState(true);
   const [showInspector, setShowInspector] = useState(true);
@@ -100,8 +106,11 @@ export const LibraryView: React.FC<Props> = ({
   const [smartView, setSmartView] = useState<string>('all');
   const [activeCollectionId, setActiveCollectionId] = useState<number | null>(null);
   const [activeCharacterId, setActiveCharacterId] = useState<number | null>(null);
+  const [activeEntityId, setActiveEntityId] = useState<number | null>(null);
   const [activeTagId, setActiveTagId] = useState<number | null>(null);
   const [activeColor, setActiveColor] = useState<string>('');
+  const [customFields, setCustomFields] = useState<Record<string, string>>({});
+  const [assetEntityIds, setAssetEntityIds] = useState<number[]>([]);
 
   // Pending deletes review state
   const [pendingDeletes, setPendingDeletes] = useState<PendingDeleteItem[]>([]);
@@ -154,11 +163,35 @@ export const LibraryView: React.FC<Props> = ({
     setSmartView(sv);
     setActiveCollectionId(null);
     setActiveCharacterId(null);
+    setActiveEntityId(null);
     setActiveTagId(null);
     if (sv === 'pending_deletes') {
       loadPendingDeletes();
     }
   };
+
+  useEffect(() => {
+    setActiveEntityId(null);
+    setActiveCharacterId(null);
+    if (activeTemplate?.default_view && ['masonry', 'grid', 'filmstrip', 'list'].includes(activeTemplate.default_view)) {
+      setLayoutMode(activeTemplate.default_view as 'masonry' | 'grid' | 'filmstrip' | 'list');
+    }
+  }, [activeTemplate?.slug]);
+
+  useEffect(() => {
+    if (!activeId || !activeTemplate) {
+      setCustomFields({});
+      setAssetEntityIds([]);
+      return;
+    }
+    api
+      .getAssetCustomFields(activeId, activeTemplate.slug)
+      .then((res) => {
+        setCustomFields(res.fields || {});
+        setAssetEntityIds(res.entity_ids || []);
+      })
+      .catch(() => {});
+  }, [activeId, activeTemplate?.slug]);
 
   const loadPendingDeletes = async () => {
     try {
@@ -178,6 +211,7 @@ export const LibraryView: React.FC<Props> = ({
         smart_view: smartView !== 'all' ? smartView : undefined,
         collection_id: activeCollectionId ?? undefined,
         character_id: activeCharacterId ?? undefined,
+        entity_id: activeEntityId ?? undefined,
         tag_id: activeTagId ?? undefined,
         color: activeColor || undefined,
         media_kind: mediaKind,
@@ -209,6 +243,7 @@ export const LibraryView: React.FC<Props> = ({
     smartView,
     activeCollectionId,
     activeCharacterId,
+    activeEntityId,
     activeTagId,
     activeColor,
     mediaKind,
@@ -638,7 +673,7 @@ export const LibraryView: React.FC<Props> = ({
                 <span>标签 ({tags.length})</span>
                 {openSec.tags ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
               </button>
-              {!showCharacters && (
+              {!isAnimeMode && (
                 <button
                   className="icon-btn"
                   style={{ width: 22, height: 22 }}
@@ -751,8 +786,8 @@ export const LibraryView: React.FC<Props> = ({
             )}
           </div>
 
-          {/* Characters (shown in Anime / OC workspace preset) */}
-          {showCharacters && (
+          {/* Dynamic Template Entity Section (Characters for Anime, or Custom Entities for Fashion/Arch/Product/Custom) */}
+          {isAnimeMode ? (
             <div className="sidebar-section">
               <button
                 className="sidebar-heading-btn"
@@ -781,6 +816,54 @@ export const LibraryView: React.FC<Props> = ({
                     </span>
                     <span className="sidebar-count">{c.total_assets}</span>
                   </button>
+                ))}
+            </div>
+          ) : (
+            <div className="sidebar-section">
+              <button
+                className="sidebar-heading-btn"
+                onClick={() => setOpenSec((s) => ({ ...s, chars: !s.chars }))}
+              >
+                <span>{activeTemplate?.entity_label || '分类'} ({templateEntities.length})</span>
+                {openSec.chars ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              </button>
+              {openSec.chars &&
+                templateEntities.map((ent) => (
+                  <div
+                    key={ent.id}
+                    className={`sidebar-item ${activeEntityId === ent.id ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveEntityId(activeEntityId === ent.id ? null : ent.id);
+                      setSmartView('all');
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragOverTarget(`ent:${ent.id}`);
+                    }}
+                    onDragLeave={() => setDragOverTarget(null)}
+                    onDrop={async (e) => {
+                      e.preventDefault();
+                      setDragOverTarget(null);
+                      const raw = e.dataTransfer.getData('text/asset-ids');
+                      if (!raw) return;
+                      const ids: number[] = JSON.parse(raw);
+                      if (ids.length === 0) return;
+                      await api.updateEntityAssets(ent.id, ids, 'add');
+                      onNotify(`已拖入${activeTemplate?.entity_label}「${ent.name}」（${ids.length} 项）`);
+                      onRefreshEntities();
+                      loadAssets();
+                    }}
+                    style={{
+                      cursor: 'pointer',
+                      outline: dragOverTarget === `ent:${ent.id}` ? '1px dashed var(--accent)' : 'none',
+                    }}
+                  >
+                    <span className="sidebar-item-left">
+                      <span className="color-dot" style={{ background: 'var(--accent-2)' }} />
+                      <span className="sidebar-item-label">{ent.code ? `${ent.code} ` : ''}{ent.name}</span>
+                    </span>
+                    <span className="sidebar-count">{ent.asset_count}</span>
+                  </div>
                 ))}
             </div>
           )}
@@ -1479,33 +1562,106 @@ export const LibraryView: React.FC<Props> = ({
                 </select>
               </div>
 
-              {/* Characters (Clean Pills + Single Dropdown — NO 17-button wall!) */}
-              <div className="flat-section">
-                <div className="flat-label">关联主角</div>
-                {detail.asset.characters.length > 0 && (
-                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                    {detail.asset.characters.map((ch) => (
-                      <span key={ch.id} className="tag-pill">
-                        {ch.code} {ch.name_zh}
-                        <button onClick={() => handleRemoveCharOnDetail(ch.id)}><X size={10} /></button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-                <select
-                  className="select"
-                  style={{ width: '100%', padding: '5px 8px', fontSize: 12 }}
-                  value=""
-                  onChange={(e) => e.target.value && handleAddCharOnDetail(Number(e.target.value))}
-                >
-                  <option value="">+ 关联主角...</option>
-                  {characters
-                    .filter((c) => !detail.asset.characters.some((x) => x.id === c.id))
-                    .map((c) => (
-                      <option key={c.id} value={c.id}>{c.code} {c.name_zh} ({c.name_en})</option>
-                    ))}
-                </select>
-              </div>
+              {/* Dynamic Template Custom Fields & Entity Binding */}
+              {activeTemplate && activeTemplate.fields.length > 0 && (
+                <div className="flat-section">
+                  <div className="flat-label">{activeTemplate.name} · 专属字段</div>
+                  {activeTemplate.fields.map((f) => (
+                    <div key={f.key} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <span style={{ fontSize: 10.5, color: 'var(--text-dim)' }}>{f.label}</span>
+                      <input
+                        className="input"
+                        style={{ padding: '4px 8px', fontSize: 12 }}
+                        placeholder={f.placeholder}
+                        value={customFields[f.key] || ''}
+                        onChange={(e) => setCustomFields((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                        onBlur={() => {
+                          if (!detail) return;
+                          api
+                            .saveAssetCustomFields(detail.asset.id, activeTemplate.slug, customFields)
+                            .then(() => onNotify(`已保存「${f.label}」`));
+                        }}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Characters (Anime) OR Generic Template Entities (Fashion/Arch/Product/Custom) */}
+              {isAnimeMode ? (
+                <div className="flat-section">
+                  <div className="flat-label">关联主角</div>
+                  {detail.asset.characters.length > 0 && (
+                    <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                      {detail.asset.characters.map((ch) => (
+                        <span key={ch.id} className="tag-pill">
+                          {ch.code} {ch.name_zh}
+                          <button onClick={() => handleRemoveCharOnDetail(ch.id)}><X size={10} /></button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <select
+                    className="select"
+                    style={{ width: '100%', padding: '5px 8px', fontSize: 12 }}
+                    value=""
+                    onChange={(e) => e.target.value && handleAddCharOnDetail(Number(e.target.value))}
+                  >
+                    <option value="">+ 关联主角...</option>
+                    {characters
+                      .filter((c) => !detail.asset.characters.some((x) => x.id === c.id))
+                      .map((c) => (
+                        <option key={c.id} value={c.id}>{c.code} {c.name_zh} ({c.name_en})</option>
+                      ))}
+                  </select>
+                </div>
+              ) : (
+                <div className="flat-section">
+                  <div className="flat-label">关联{activeTemplate?.entity_label}</div>
+                  {assetEntityIds.length > 0 && (
+                    <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                      {assetEntityIds.map((eid) => {
+                        const ent = templateEntities.find((x) => x.id === eid);
+                        if (!ent) return null;
+                        return (
+                          <span key={eid} className="tag-pill">
+                            {ent.name}
+                            <button
+                              onClick={async () => {
+                                await api.updateEntityAssets(eid, [detail.asset.id], 'remove');
+                                setAssetEntityIds((prev) => prev.filter((x) => x !== eid));
+                                onRefreshEntities();
+                              }}
+                            >
+                              <X size={10} />
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <select
+                    className="select"
+                    style={{ width: '100%', padding: '5px 8px', fontSize: 12 }}
+                    value=""
+                    onChange={async (e) => {
+                      if (!e.target.value) return;
+                      const eid = Number(e.target.value);
+                      await api.updateEntityAssets(eid, [detail.asset.id], 'add');
+                      setAssetEntityIds((prev) => (prev.includes(eid) ? prev : [...prev, eid]));
+                      onRefreshEntities();
+                      onNotify(`已关联${activeTemplate?.entity_label}`);
+                    }}
+                  >
+                    <option value="">+ 关联{activeTemplate?.entity_label}...</option>
+                    {templateEntities
+                      .filter((ent) => !assetEntityIds.includes(ent.id))
+                      .map((ent) => (
+                        <option key={ent.id} value={ent.id}>{ent.code ? `${ent.code} ` : ''}{ent.name}</option>
+                      ))}
+                  </select>
+                </div>
+              )}
 
               {/* Stack Siblings */}
               {detail.stack_siblings.length > 1 && (

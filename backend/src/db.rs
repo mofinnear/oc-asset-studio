@@ -7,7 +7,8 @@ use crate::config::{db_path, ensure_runtime_dirs};
 use crate::models::{
     AgentProvider, AssetAlias, AssetDetail, AssetItem, CharacterBrief, CharacterItem,
     CollectionItem, LineageEdgeDto, LineageGraph, LineageLinkNode, PackRecord, PendingDeleteItem,
-    PromptRecord, ScanRoot, SummaryStats, TagBrief, TagItem,
+    PromptRecord, ScanRoot, SummaryStats, TagBrief, TagItem, TemplateEntityItem, TemplateFieldDef,
+    WorkspaceTemplate,
 };
 
 pub fn utc_now_iso() -> String {
@@ -182,6 +183,45 @@ CREATE TABLE IF NOT EXISTS pending_deletes (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS workspace_templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    hub_title TEXT NOT NULL,
+    entity_label TEXT NOT NULL,
+    compare_title TEXT NOT NULL DEFAULT '对比工作台',
+    default_view TEXT NOT NULL DEFAULT 'masonry',
+    is_builtin INTEGER NOT NULL DEFAULT 0,
+    fields_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS template_entities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    template_slug TEXT NOT NULL,
+    code TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    subtitle TEXT NOT NULL DEFAULT '',
+    cover_asset_id INTEGER REFERENCES assets(id) ON DELETE SET NULL,
+    attrs_json TEXT NOT NULL DEFAULT '{}',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS asset_entities (
+    asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    entity_id INTEGER NOT NULL REFERENCES template_entities(id) ON DELETE CASCADE,
+    PRIMARY KEY (asset_id, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS asset_custom_fields (
+    asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    template_slug TEXT NOT NULL,
+    fields_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (asset_id, template_slug)
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
     asset_id UNINDEXED,
     filename,
@@ -271,6 +311,101 @@ fn seed_starter_taxonomy(conn: &Connection) -> Result<()> {
             conn.execute(
                 "INSERT OR IGNORE INTO agent_providers (name, provider_kind, api_format, base_url, model, api_key, is_active, created_at) VALUES (?1,?2,?3,?4,?5,'',?6,?7)",
                 params![name, kind, fmt, url, model, active, now],
+            )?;
+        }
+    }
+
+    let tpl_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM workspace_templates", [], |r| r.get(0))?;
+    if tpl_cnt == 0 {
+        let builtins: Vec<(&str, &str, &str, &str, &str, &str, serde_json::Value)> = vec![
+            (
+                "anime_oc",
+                "动漫 / OC 创作",
+                "角色图鉴",
+                "主角",
+                "演进对比台",
+                "masonry",
+                serde_json::json!([
+                    {"key": "style", "label": "画风基线", "placeholder": "如 赛璐璐 / 半厚涂"},
+                    {"key": "scene", "label": "场景主题", "placeholder": "如 海边清晨 / 深夜电车"},
+                    {"key": "outfit", "label": "服饰变体", "placeholder": "如 常服 / 制服 / 和风"}
+                ]),
+            ),
+            (
+                "fashion",
+                "服装设计",
+                "款型与系列库",
+                "服装系列",
+                "样衣对比台",
+                "masonry",
+                serde_json::json!([
+                    {"key": "category", "label": "服装品类", "placeholder": "如 外套 / 连衣裙 / 针织"},
+                    {"key": "season", "label": "季度波段", "placeholder": "如 2026 SS / 2026 AW"},
+                    {"key": "fabric", "label": "面料成分", "placeholder": "如 100% 桑蚕丝 / 粗花呢"},
+                    {"key": "silhouette", "label": "廓形版型", "placeholder": "如 H型 / 茧型 / 收腰A字"},
+                    {"key": "craft", "label": "工艺细节", "placeholder": "如 压褶 / 撞色明线 / 刺绣"}
+                ]),
+            ),
+            (
+                "architecture",
+                "建筑 / 室内设计",
+                "空间方案库",
+                "空间方案",
+                "方案对比台",
+                "grid",
+                serde_json::json!([
+                    {"key": "space", "label": "空间类型", "placeholder": "如 客厅 / 卧室 / 商业展厅"},
+                    {"key": "style", "label": "设计风格", "placeholder": "如 现代极简 / 原木侘寂 / 中古风"},
+                    {"key": "material", "label": "主材饰面", "placeholder": "如 微水泥 / 橡木 / 洞石"},
+                    {"key": "lighting", "label": "采光照明", "placeholder": "如 3000K无主灯 / 自然漫射"}
+                ]),
+            ),
+            (
+                "product",
+                "产品 / 工业设计",
+                "产品线与 CMF 库",
+                "产品线",
+                "形态对比台",
+                "grid",
+                serde_json::json!([
+                    {"key": "line", "label": "产品品类", "placeholder": "如 穿戴设备 / 小家电 / 桌搭"},
+                    {"key": "cmf", "label": "CMF 材质工艺", "placeholder": "如 阳极氧化铝 / 磨砂PC"},
+                    {"key": "stage", "label": "设计阶段", "placeholder": "如 手绘草图 / KeyShot渲染 / 手板"},
+                    {"key": "audience", "label": "目标受众", "placeholder": "如 极客 / 轻奢家居"}
+                ]),
+            ),
+            (
+                "level_design",
+                "游戏地编 / 关卡",
+                "群落与场景库",
+                "生态群落",
+                "氛围对比台",
+                "filmstrip",
+                serde_json::json!([
+                    {"key": "biome", "label": "生态群落", "placeholder": "如 废土遗迹 / 雪原森林 / 赛博街区"},
+                    {"key": "asset_stage", "label": "资产阶段", "placeholder": "如 白盒 / 灰盒 / 精模 / 贴图"},
+                    {"key": "mood", "label": "光照与时段", "placeholder": "如 黄昏体积光 / 阴雨冷调"},
+                    {"key": "engine_spec", "label": "引擎规格", "placeholder": "如 UE5 Nanite / Unity URP"}
+                ]),
+            ),
+            (
+                "universal",
+                "通用多媒体库",
+                "专题项目库",
+                "专题项目",
+                "双图对比台",
+                "masonry",
+                serde_json::json!([
+                    {"key": "project", "label": "所属项目", "placeholder": "项目或客户名称"},
+                    {"key": "usage", "label": "用途", "placeholder": "如 灵感参考 / 交付成品 / 归档"},
+                    {"key": "license", "label": "版权/来源", "placeholder": "如 原创 / 商用授权 / CC0"}
+                ]),
+            ),
+        ];
+        for (slug, name, hub, entity, cmp, view, fields) in builtins {
+            conn.execute(
+                "INSERT OR IGNORE INTO workspace_templates (slug, name, hub_title, entity_label, compare_title, default_view, is_builtin, fields_json, created_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7,?8)",
+                params![slug, name, hub, entity, cmp, view, fields.to_string(), now],
             )?;
         }
     }
@@ -760,6 +895,7 @@ pub struct AssetFilter {
     pub smart_view: Option<String>,
     pub color: Option<String>,
     pub sort: Option<String>,
+    pub entity_id: Option<i64>,
     pub media_kind: Option<String>,
     pub asset_type: Option<String>,
     pub style_line: Option<String>,
@@ -839,6 +975,12 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
         where_clauses.push(
             "NOT EXISTS (SELECT 1 FROM asset_characters ac WHERE ac.asset_id = a.id)".to_string(),
         );
+    }
+    if let Some(eid) = filter.entity_id {
+        where_clauses.push(
+            "EXISTS (SELECT 1 FROM asset_entities ae WHERE ae.asset_id = a.id AND ae.entity_id = ?)".to_string(),
+        );
+        bind_vals.push(rusqlite::types::Value::Integer(eid));
     }
     if let Some(ref v) = filter.media_kind {
         if !v.is_empty() && v != "all" {
@@ -1185,4 +1327,73 @@ pub fn list_packs(conn: &Connection) -> Result<Vec<PackRecord>> {
         .filter_map(|x| x.ok())
         .collect();
     Ok(rows)
+}
+
+pub fn list_workspace_templates(conn: &Connection) -> Result<Vec<WorkspaceTemplate>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT wt.id, wt.slug, wt.name, wt.hub_title, wt.entity_label, wt.compare_title,
+               wt.default_view, wt.is_builtin, wt.fields_json,
+               CASE WHEN wt.slug = 'anime_oc'
+                    THEN (SELECT COUNT(*) FROM characters)
+                    ELSE (SELECT COUNT(*) FROM template_entities te WHERE te.template_slug = wt.slug)
+               END AS ent_cnt
+        FROM workspace_templates wt
+        ORDER BY wt.is_builtin DESC, wt.id ASC
+        "#,
+    )?;
+    let list = stmt
+        .query_map([], |r| {
+            let f_str: String = r.get(8)?;
+            let fields: Vec<TemplateFieldDef> = serde_json::from_str(&f_str).unwrap_or_default();
+            Ok(WorkspaceTemplate {
+                id: r.get(0)?,
+                slug: r.get(1)?,
+                name: r.get(2)?,
+                hub_title: r.get(3)?,
+                entity_label: r.get(4)?,
+                compare_title: r.get(5)?,
+                default_view: r.get(6)?,
+                is_builtin: r.get::<_, i64>(7)? != 0,
+                fields,
+                entity_count: r.get(9)?,
+            })
+        })?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(list)
+}
+
+pub fn list_template_entities(conn: &Connection, slug: &str) -> Result<Vec<TemplateEntityItem>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT te.id, te.template_slug, te.code, te.name, te.subtitle, te.cover_asset_id,
+               a.thumb_rel, te.attrs_json, te.notes,
+               (SELECT COUNT(*) FROM asset_entities ae JOIN assets a2 ON a2.id = ae.asset_id WHERE ae.entity_id = te.id AND a2.is_removed = 0) AS cnt
+        FROM template_entities te
+        LEFT JOIN assets a ON a.id = te.cover_asset_id
+        WHERE te.template_slug = ?1
+        ORDER BY te.code ASC, te.id DESC
+        "#,
+    )?;
+    let list = stmt
+        .query_map([slug], |r| {
+            let thumb: Option<String> = r.get(6)?;
+            let attrs_str: String = r.get(7)?;
+            Ok(TemplateEntityItem {
+                id: r.get(0)?,
+                template_slug: r.get(1)?,
+                code: r.get(2)?,
+                name: r.get(3)?,
+                subtitle: r.get(4)?,
+                cover_asset_id: r.get(5)?,
+                cover_thumb: thumb.filter(|t| !t.is_empty()).map(|t| format!("/media/thumb/{}", t)),
+                attrs: serde_json::from_str(&attrs_str).unwrap_or_else(|_| serde_json::json!({})),
+                notes: r.get(8)?,
+                asset_count: r.get(9)?,
+            })
+        })?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(list)
 }

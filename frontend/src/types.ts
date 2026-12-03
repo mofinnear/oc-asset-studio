@@ -52,6 +52,38 @@ export interface AgentChatResp {
   tool_traces: { tool: string; args: unknown; result_summary: string }[];
 }
 
+export interface TemplateFieldDef {
+  key: string;
+  label: string;
+  placeholder: string;
+}
+
+export interface WorkspaceTemplate {
+  id: number;
+  slug: string;
+  name: string;
+  hub_title: string;
+  entity_label: string;
+  compare_title: string;
+  default_view: string;
+  is_builtin: boolean;
+  fields: TemplateFieldDef[];
+  entity_count: number;
+}
+
+export interface TemplateEntityItem {
+  id: number;
+  template_slug: string;
+  code: string;
+  name: string;
+  subtitle: string;
+  cover_asset_id: number | null;
+  cover_thumb: string | null;
+  attrs: Record<string, string>;
+  notes: string;
+  asset_count: number;
+}
+
 export interface TagItem {
   id: number;
   name: string;

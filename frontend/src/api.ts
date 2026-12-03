@@ -12,6 +12,8 @@ import type {
   ScanStats,
   SummaryStats,
   TagItem,
+  TemplateEntityItem,
+  WorkspaceTemplate,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -84,6 +86,37 @@ export const api = {
     request<{ ok: boolean; inserted: number }>('/api/presets/apply-tags', {
       method: 'POST',
       body: JSON.stringify({ preset }),
+    }),
+  getTemplates: () => request<WorkspaceTemplate[]>('/api/templates'),
+  saveTemplate: (body: Record<string, unknown>) =>
+    request<{ ok: boolean; id: number; slug: string }>('/api/templates', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteTemplate: (id: number) =>
+    request<{ ok: boolean }>(`/api/templates/${id}`, { method: 'DELETE' }),
+  getTemplateEntities: (slug: string) =>
+    request<TemplateEntityItem[]>(`/api/templates/${slug}/entities`),
+  saveTemplateEntity: (slug: string, body: Record<string, unknown>) =>
+    request<{ ok: boolean; id: number }>(`/api/templates/${slug}/entities`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteTemplateEntity: (id: number) =>
+    request<{ ok: boolean }>(`/api/templates/entities/${id}`, { method: 'DELETE' }),
+  updateEntityAssets: (entityId: number, asset_ids: number[], action: 'add' | 'remove') =>
+    request<{ ok: boolean; count: number }>(`/api/templates/entities/${entityId}/assets`, {
+      method: 'POST',
+      body: JSON.stringify({ asset_ids, action }),
+    }),
+  getAssetCustomFields: (assetId: number, templateSlug: string) =>
+    request<{ fields: Record<string, string>; entity_ids: number[] }>(
+      `/api/assets/${assetId}/custom-fields?template_slug=${encodeURIComponent(templateSlug)}`
+    ),
+  saveAssetCustomFields: (assetId: number, template_slug: string, fields: Record<string, string>) =>
+    request<{ ok: boolean }>(`/api/assets/${assetId}/custom-fields`, {
+      method: 'POST',
+      body: JSON.stringify({ template_slug, fields }),
     }),
   getPendingDeletes: () => request<PendingDeleteItem[]>('/api/pending-deletes'),
   stagePendingDelete: (asset_ids: number[], reason: string, requested_by = 'user') =>

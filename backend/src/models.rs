@@ -376,3 +376,73 @@ pub struct StageDeleteReq {
     pub reason: String,
     pub requested_by: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TemplateFieldDef {
+    pub key: String,
+    pub label: String,
+    pub placeholder: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceTemplate {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub hub_title: String,
+    pub entity_label: String,
+    pub compare_title: String,
+    pub default_view: String,
+    pub is_builtin: bool,
+    pub fields: Vec<TemplateFieldDef>,
+    pub entity_count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveTemplateReq {
+    pub id: Option<i64>,
+    pub slug: Option<String>,
+    pub name: String,
+    pub hub_title: String,
+    pub entity_label: String,
+    pub compare_title: Option<String>,
+    pub default_view: Option<String>,
+    pub fields: Vec<TemplateFieldDef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TemplateEntityItem {
+    pub id: i64,
+    pub template_slug: String,
+    pub code: String,
+    pub name: String,
+    pub subtitle: String,
+    pub cover_asset_id: Option<i64>,
+    pub cover_thumb: Option<String>,
+    pub attrs: serde_json::Value,
+    pub notes: String,
+    pub asset_count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveEntityReq {
+    pub id: Option<i64>,
+    pub code: Option<String>,
+    pub name: String,
+    pub subtitle: Option<String>,
+    pub cover_asset_id: Option<i64>,
+    pub attrs: Option<serde_json::Value>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EntityAssetsReq {
+    pub asset_ids: Vec<i64>,
+    pub action: String, // "add" | "remove"
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveAssetCustomFieldsReq {
+    pub template_slug: String,
+    pub fields: serde_json::Value,
+}

@@ -1,16 +1,29 @@
 import React, { useEffect, useState } from 'react';
-import { Bot, GitBranch, Images, Inbox, RefreshCw, Users } from 'lucide-react';
+import { Bot, FolderTree, GitBranch, Globe, Images, Inbox, RefreshCw, Users } from 'lucide-react';
 import { api } from './api';
 import { AgentDrawer } from './components/AgentDrawer';
+import { BridgeExplorerView } from './components/BridgeExplorerView';
 import { IngestPackView } from './components/IngestPackView';
 import { LibraryView } from './components/LibraryView';
 import { LineageWorkbench } from './components/LineageWorkbench';
 import { RosterView } from './components/RosterView';
+import {
+  detectInitialLang,
+  t,
+  WORKSPACE_PRESETS,
+  type Lang,
+  type WorkspacePresetId,
+} from './i18n';
 import type { CharacterItem, CollectionItem, SummaryStats, TagItem } from './types';
 
-type Tab = 'library' | 'roster' | 'lineage' | 'ingest';
+type Tab = 'bridge' | 'library' | 'roster' | 'lineage' | 'ingest';
 
 export default function App() {
+  const [lang, setLang] = useState<Lang>(detectInitialLang);
+  const [presetId, setPresetId] = useState<WorkspacePresetId>(() => {
+    const saved = localStorage.getItem('studio_preset') as WorkspacePresetId | null;
+    return saved || 'anime_oc';
+  });
   const [tab, setTab] = useState<Tab>('library');
   const [summary, setSummary] = useState<SummaryStats | null>(null);
   const [characters, setCharacters] = useState<CharacterItem[]>([]);
@@ -22,6 +35,8 @@ export default function App() {
   const [agentOpen, setAgentOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
+  const activePreset = WORKSPACE_PRESETS.find((p) => p.id === presetId) || WORKSPACE_PRESETS[0];
+
   const notify = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
@@ -29,7 +44,7 @@ export default function App() {
 
   const refreshCore = async () => {
     try {
-      const [s, c, t, cols] = await Promise.all([
+      const [s, c, tg, cols] = await Promise.all([
         api.getSummary(),
         api.getCharacters(),
         api.getTags(),
@@ -37,7 +52,7 @@ export default function App() {
       ]);
       setSummary(s);
       setCharacters(c);
-      setTags(t);
+      setTags(tg);
       setCollections(cols);
     } catch (e: any) {
       notify(`连接后端失败: ${e.message}`);
@@ -47,6 +62,20 @@ export default function App() {
   useEffect(() => {
     refreshCore();
   }, []);
+
+  const changeLang = (next: Lang) => {
+    setLang(next);
+    localStorage.setItem('studio_lang', next);
+  };
+
+  const changePreset = (next: WorkspacePresetId) => {
+    setPresetId(next);
+    localStorage.setItem('studio_preset', next);
+    const p = WORKSPACE_PRESETS.find((x) => x.id === next);
+    if (p && !p.showRosterAndLineage && (tab === 'roster' || tab === 'lineage')) {
+      setTab('library');
+    }
+  };
 
   const handleQuickScan = async () => {
     setScanning(true);
@@ -71,22 +100,42 @@ export default function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
-          <div className="brand-mark">OC</div>
-          <div className="brand-title">OC Asset Studio</div>
+          <div className="brand-mark">AS</div>
+          <div className="brand-title">Asset Studio</div>
+          <select
+            className="select"
+            style={{ padding: '2px 7px', fontSize: 11.5, marginLeft: 4 }}
+            value={presetId}
+            onChange={(e) => changePreset(e.target.value as WorkspacePresetId)}
+            title="行业工作区模板"
+          >
+            {WORKSPACE_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.labels[lang]}
+              </option>
+            ))}
+          </select>
         </div>
 
         <nav className="nav-tabs">
+          <button className={`nav-tab ${tab === 'bridge' ? 'active' : ''}`} onClick={() => setTab('bridge')}>
+            <FolderTree size={13} /> {t(lang, 'nav_bridge')}
+          </button>
           <button className={`nav-tab ${tab === 'library' ? 'active' : ''}`} onClick={() => setTab('library')}>
-            <Images size={13} /> 素材库
+            <Images size={13} /> {t(lang, 'nav_library')}
           </button>
-          <button className={`nav-tab ${tab === 'roster' ? 'active' : ''}`} onClick={() => setTab('roster')}>
-            <Users size={13} /> 角色图鉴
-          </button>
-          <button className={`nav-tab ${tab === 'lineage' ? 'active' : ''}`} onClick={() => setTab('lineage')}>
-            <GitBranch size={13} /> 演进对比台
-          </button>
+          {activePreset.showRosterAndLineage && (
+            <>
+              <button className={`nav-tab ${tab === 'roster' ? 'active' : ''}`} onClick={() => setTab('roster')}>
+                <Users size={13} /> {t(lang, 'nav_roster')}
+              </button>
+              <button className={`nav-tab ${tab === 'lineage' ? 'active' : ''}`} onClick={() => setTab('lineage')}>
+                <GitBranch size={13} /> {t(lang, 'nav_lineage')}
+              </button>
+            </>
+          )}
           <button className={`nav-tab ${tab === 'ingest' ? 'active' : ''}`} onClick={() => setTab('ingest')}>
-            <Inbox size={13} /> 扫描打包
+            <Inbox size={13} /> {t(lang, 'nav_ingest')}
           </button>
         </nav>
 
@@ -95,7 +144,16 @@ export default function App() {
             className={`btn btn-sm ${agentOpen ? 'btn-primary' : ''}`}
             onClick={() => setAgentOpen((v) => !v)}
           >
-            <Bot size={13} /> AI 管家
+            <Bot size={13} /> {t(lang, 'ai_assistant')}
+          </button>
+          <button
+            className="icon-btn"
+            onClick={() => changeLang(lang === 'zh-CN' ? 'en' : lang === 'en' ? 'ja' : 'zh-CN')}
+            title="切换语言 (中文 / English / 日本語)"
+            style={{ width: 'auto', padding: '0 7px', gap: 4, fontSize: 11.5 }}
+          >
+            <Globe size={13} />
+            {lang === 'zh-CN' ? '中' : lang === 'en' ? 'EN' : '日'}
           </button>
           <button
             className="icon-btn"
@@ -109,6 +167,9 @@ export default function App() {
       </header>
 
       <main className="main-body">
+        {tab === 'bridge' && (
+          <BridgeExplorerView lang={lang} onRefreshLibrary={refreshCore} onNotify={notify} />
+        )}
         {tab === 'library' && (
           <LibraryView
             summary={summary}

@@ -17,6 +17,10 @@ use oc_asset_studio::db::{
     list_characters, list_collections, list_packs, list_pending_deletes, list_scan_roots,
     list_tags, open_conn, query_assets, rebuild_fts, utc_now_iso, AssetFilter,
 };
+use oc_asset_studio::fs_browser::{
+    add_folder_to_library, browse_directory, export_directory_manifest, get_or_create_fs_thumb,
+    list_os_roots, open_path_with_os, reveal_path_in_os,
+};
 use oc_asset_studio::models::{
     AddLineageReq, AddPromptReq, AddScanRootReq, AgentChatReq, BatchClaimReq, BatchUpdateReq,
     BuildPackReq, CollectionAssetsReq, CreateCollectionReq, CreateTagReq, ExportCollectionReq,
@@ -955,8 +959,140 @@ async fn api_reveal_in_finder(AxumPath(id): AxumPath<i64>) -> Response {
         Ok(Ok(p)) => p,
         _ => return err_resp(StatusCode::NOT_FOUND, "资产不存在"),
     };
-    let _ = Command::new("open").arg("-R").arg(&path_str).spawn();
+    reveal_path_in_os(&path_str);
     Json(json!({ "ok": true, "path": path_str })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct FsPathQuery {
+    path: String,
+    show_hidden: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FsPathBody {
+    path: String,
+    name: Option<String>,
+}
+
+async fn api_fs_roots() -> Response {
+    match tokio::task::spawn_blocking(list_os_roots).await {
+        Ok(roots) => Json(roots).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_fs_browse(Query(q): Query<FsPathQuery>) -> Response {
+    match tokio::task::spawn_blocking(move || browse_directory(&q.path, q.show_hidden.unwrap_or(false))).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_fs_thumb(Query(q): Query<FsPathQuery>) -> Response {
+    match tokio::task::spawn_blocking(move || get_or_create_fs_thumb(&q.path)).await {
+        Ok(Ok(bytes)) => (
+            [
+                (header::CONTENT_TYPE, "image/webp"),
+                (header::CACHE_CONTROL, "public, max-age=86400"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::NOT_FOUND, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_fs_raw(Query(q): Query<FsPathQuery>) -> Response {
+    let path = PathBuf::from(&q.path);
+    if !path.is_file() {
+        return err_resp(StatusCode::NOT_FOUND, "文件不存在");
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "pdf" => "application/pdf",
+        "md" | "txt" | "json" | "yaml" | "yml" | "csv" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "public, max-age=300"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => err_resp(StatusCode::NOT_FOUND, "无法读取文件"),
+    }
+}
+
+async fn api_fs_open(Json(body): Json<FsPathBody>) -> Response {
+    open_path_with_os(&body.path);
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn api_fs_reveal(Json(body): Json<FsPathBody>) -> Response {
+    reveal_path_in_os(&body.path);
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn api_fs_mkdir(Json(body): Json<FsPathBody>) -> Response {
+    let Some(name) = body.name.filter(|n| !n.trim().is_empty()) else {
+        return err_resp(StatusCode::BAD_REQUEST, "文件夹名称不能为空");
+    };
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return err_resp(StatusCode::BAD_REQUEST, "文件夹名称包含非法字符");
+    }
+    let target = PathBuf::from(body.path.trim()).join(name.trim());
+    match tokio::fs::create_dir_all(&target).await {
+        Ok(()) => Json(json!({ "ok": true, "path": target.to_string_lossy() })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn api_fs_sync_manifest(Json(body): Json<FsPathBody>) -> Response {
+    match tokio::task::spawn_blocking(move || export_directory_manifest(&body.path)).await {
+        Ok(Ok((manifest_path, count))) => {
+            Json(json!({ "ok": true, "manifest_path": manifest_path, "count": count })).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_fs_quick_index(Json(body): Json<FsPathBody>) -> Response {
+    let dir_str = body.path.clone();
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let rid = add_folder_to_library(&dir_str)?;
+        let stats = run_scan(Some(rid))?;
+        Ok(json!({ "ok": true, "root_id": rid, "stats": stats }))
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 async fn api_list_agent_providers() -> Response {
@@ -1164,6 +1300,15 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/pending-deletes/stage", post(api_stage_pending_deletes))
         .route("/api/pending-deletes/{id}/restore", post(api_restore_pending_delete))
         .route("/api/pending-deletes/open-trash", post(api_open_trash_folder))
+        .route("/api/fs/roots", get(api_fs_roots))
+        .route("/api/fs/browse", get(api_fs_browse))
+        .route("/api/fs/thumb", get(api_fs_thumb))
+        .route("/api/fs/raw", get(api_fs_raw))
+        .route("/api/fs/open", post(api_fs_open))
+        .route("/api/fs/reveal", post(api_fs_reveal))
+        .route("/api/fs/mkdir", post(api_fs_mkdir))
+        .route("/api/fs/sync-manifest", post(api_fs_sync_manifest))
+        .route("/api/fs/quick-index", post(api_fs_quick_index))
         .route("/api/lineage/{id}", get(api_lineage))
         .route("/api/lineage", post(api_add_lineage))
         .route("/api/lineage/{id}", delete(api_delete_lineage))

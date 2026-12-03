@@ -85,6 +85,30 @@ export const api = {
       method: 'POST',
     }),
   openTrashFolder: () => request<{ ok: boolean; path: string }>('/api/pending-deletes/open-trash', { method: 'POST' }),
+  getFsRoots: () => request<{ name: string; path: string; kind: string }[]>('/api/fs/roots'),
+  browseFs: (path: string, showHidden = false) =>
+    request<{
+      current_path: string;
+      parent_path: string | null;
+      breadcrumbs: [string, string][];
+      has_manifest: boolean;
+      folders: FsEntry[];
+      files: FsEntry[];
+    }>(`/api/fs/browse?path=${encodeURIComponent(path)}&show_hidden=${showHidden}`),
+  openFsFile: (path: string) => request<{ ok: boolean }>('/api/fs/open', { method: 'POST', body: JSON.stringify({ path }) }),
+  revealFsPath: (path: string) => request<{ ok: boolean }>('/api/fs/reveal', { method: 'POST', body: JSON.stringify({ path }) }),
+  mkdirFs: (path: string, name: string) =>
+    request<{ ok: boolean; path: string }>('/api/fs/mkdir', { method: 'POST', body: JSON.stringify({ path, name }) }),
+  syncFsManifest: (path: string) =>
+    request<{ ok: boolean; manifest_path: string; count: number }>('/api/fs/sync-manifest', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+  quickIndexFs: (path: string) =>
+    request<{ ok: boolean; root_id: number; stats: ScanStats }>('/api/fs/quick-index', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
   getAssets: (params: Record<string, string | number | boolean | undefined>) => {
     const sp = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {
@@ -122,3 +146,19 @@ export const api = {
       body: JSON.stringify(body),
     }),
 };
+
+export interface FsEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  modified_at: string;
+  ext: string;
+  media_kind: string;
+  thumb_url: string | null;
+  raw_url: string;
+  asset_id: number | null;
+  rating: number;
+  status: string;
+  tags: string[];
+}

@@ -1,0 +1,479 @@
+use anyhow::{bail, Result};
+use chrono::{DateTime, Utc};
+use image::ImageFormat;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::config::thumb_dir;
+use crate::db::{open_conn, utc_now_iso};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsRoot {
+    pub name: String,
+    pub path: String,
+    pub kind: String, // "volume" | "quick" | "pinned"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_at: String,
+    pub ext: String,
+    pub media_kind: String, // "folder" | "image" | "video" | "audio" | "document" | "model3d" | "vector" | "other"
+    pub thumb_url: Option<String>,
+    pub raw_url: String,
+    pub asset_id: Option<i64>,
+    pub rating: i64,
+    pub status: String,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsBrowseResp {
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub breadcrumbs: Vec<(String, String)>,
+    pub has_manifest: bool,
+    pub folders: Vec<FsEntry>,
+    pub files: Vec<FsEntry>,
+}
+
+pub fn classify_media_kind(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif" | "tif" | "tiff" => "image",
+        "mp4" | "mov" | "webm" | "mkv" | "m4v" | "avi" => "video",
+        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "aac" => "audio",
+        "pdf" | "md" | "txt" | "json" | "yaml" | "yml" | "csv" | "docx" => "document",
+        "svg" | "ai" | "eps" | "psd" => "vector",
+        "glb" | "gltf" | "obj" | "fbx" | "stl" | "blend" => "model3d",
+        "dwg" | "dxf" => "cad",
+        _ => "other",
+    }
+}
+
+pub fn list_os_roots() -> Vec<FsRoot> {
+    let mut roots = Vec::new();
+
+    // User home quick access (cross-platform)
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .map(PathBuf::from);
+
+    if let Some(ref h) = home {
+        if h.exists() {
+            roots.push(FsRoot {
+                name: "主目录 (Home)".to_string(),
+                path: h.to_string_lossy().to_string(),
+                kind: "quick".to_string(),
+            });
+            for (sub, label) in [
+                ("Desktop", "桌面 (Desktop)"),
+                ("Downloads", "下载 (Downloads)"),
+                ("Documents", "文稿 (Documents)"),
+                ("Pictures", "图片 (Pictures)"),
+            ] {
+                let p = h.join(sub);
+                if p.is_dir() {
+                    roots.push(FsRoot {
+                        name: label.to_string(),
+                        path: p.to_string_lossy().to_string(),
+                        kind: "quick".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Platform-specific drives / volumes
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(entries) = fs::read_dir("/Volumes") {
+            let mut vols: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            vols.sort();
+            for v in vols {
+                let name = v
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Volume".to_string());
+                roots.push(FsRoot {
+                    name,
+                    path: v.to_string_lossy().to_string(),
+                    kind: "volume".to_string(),
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        for letter in b'A'..=b'Z' {
+            let drive = format!("{}:\\", letter as char);
+            if Path::new(&drive).exists() {
+                roots.push(FsRoot {
+                    name: format!("本地磁盘 ({}:)", letter as char),
+                    path: drive,
+                    kind: "volume".to_string(),
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        roots.push(FsRoot {
+            name: "根目录 (/)".to_string(),
+            path: "/".to_string(),
+            kind: "volume".to_string(),
+        });
+        for base in ["/mnt", "/media"] {
+            if let Ok(entries) = fs::read_dir(base) {
+                for e in entries.filter_map(|x| x.ok()) {
+                    if e.path().is_dir() {
+                        roots.push(FsRoot {
+                            name: e.file_name().to_string_lossy().to_string(),
+                            path: e.path().to_string_lossy().to_string(),
+                            kind: "volume".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    roots
+}
+
+fn build_breadcrumbs(path: &Path) -> Vec<(String, String)> {
+    let mut crumbs = Vec::new();
+    let mut acc = PathBuf::new();
+    for comp in path.components() {
+        acc.push(comp);
+        let label = comp.as_os_str().to_string_lossy().to_string();
+        crumbs.push((label, acc.to_string_lossy().to_string()));
+    }
+    crumbs
+}
+
+pub fn browse_directory(dir_str: &str, show_hidden: bool) -> Result<FsBrowseResp> {
+    let target = PathBuf::from(dir_str.trim());
+    if !target.is_dir() {
+        bail!("目录不存在或无访问权限: {}", dir_str);
+    }
+    let canon = fs::canonicalize(&target).unwrap_or(target);
+    let current_path = canon.to_string_lossy().to_string();
+    let parent_path = canon.parent().map(|p| p.to_string_lossy().to_string());
+    let has_manifest = canon.join(".studio-index.md").exists();
+
+    // Lookup any indexed metadata for files in this directory
+    let mut path_meta: HashMap<String, (i64, i64, String, Vec<String>, String)> = HashMap::new();
+    if let Ok(conn) = open_conn() {
+        let prefix_like = format!("{}%", current_path);
+        if let Ok(mut stmt) = conn.prepare(
+            r#"
+            SELECT aa.file_path, a.id, a.rating, a.status, a.thumb_rel,
+                   COALESCE(GROUP_CONCAT(DISTINCT t.name), '')
+            FROM asset_aliases aa
+            JOIN assets a ON a.id = aa.asset_id
+            LEFT JOIN asset_tags atg ON atg.asset_id = a.id
+            LEFT JOIN tags t ON t.id = atg.tag_id
+            WHERE aa.file_path LIKE ?1 AND a.is_removed = 0
+            GROUP BY aa.file_path
+            "#,
+        ) {
+            if let Ok(rows) = stmt.query_map([&prefix_like], |r| {
+                let tags_str: String = r.get(5)?;
+                let tags: Vec<String> = tags_str
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get(1)?, r.get(2)?, r.get(3)?, tags, r.get(4)?),
+                ))
+            }) {
+                for (fp, info) in rows.flatten() {
+                    path_meta.insert(fp, info);
+                }
+            }
+        }
+    }
+
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
+
+    for entry in fs::read_dir(&canon)?.filter_map(|e| e.ok()) {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !show_hidden && (name.starts_with('.') || name.starts_with("._")) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified_at = meta
+            .modified()
+            .ok()
+            .map(|st| {
+                let dt: DateTime<Utc> = st.into();
+                dt.format("%Y-%m-%d %H:%M").to_string()
+            })
+            .unwrap_or_default();
+
+        let p_str = p.to_string_lossy().to_string();
+        let encoded = urlencoding_path(&p_str);
+
+        if meta.is_dir() {
+            folders.push(FsEntry {
+                name,
+                path: p_str,
+                is_dir: true,
+                size: 0,
+                modified_at,
+                ext: String::new(),
+                media_kind: "folder".to_string(),
+                thumb_url: None,
+                raw_url: String::new(),
+                asset_id: None,
+                rating: 0,
+                status: String::new(),
+                tags: vec![],
+            });
+        } else {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let media_kind = classify_media_kind(&ext).to_string();
+            let indexed = path_meta.get(&p_str);
+
+            let thumb_url = if media_kind == "image" {
+                if let Some((_, _, _, _, thumb_rel)) = indexed {
+                    Some(format!("/media/thumb/{}", thumb_rel))
+                } else {
+                    Some(format!("/api/fs/thumb?path={}", encoded))
+                }
+            } else {
+                None
+            };
+
+            files.push(FsEntry {
+                name,
+                path: p_str,
+                is_dir: false,
+                size: meta.len(),
+                modified_at,
+                ext,
+                media_kind,
+                thumb_url,
+                raw_url: format!("/api/fs/raw?path={}", encoded),
+                asset_id: indexed.map(|x| x.0),
+                rating: indexed.map(|x| x.1).unwrap_or(0),
+                status: indexed.map(|x| x.2.clone()).unwrap_or_default(),
+                tags: indexed.map(|x| x.3.clone()).unwrap_or_default(),
+            });
+        }
+    }
+
+    folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+    Ok(FsBrowseResp {
+        current_path,
+        parent_path,
+        breadcrumbs: build_breadcrumbs(&canon),
+        has_manifest,
+        folders,
+        files,
+    })
+}
+
+fn urlencoding_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(*b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    out
+}
+
+/// On-the-fly cached WebP thumbnail for ANY local image browsed via Bridge Explorer
+pub fn get_or_create_fs_thumb(path_str: &str) -> Result<Vec<u8>> {
+    let p = PathBuf::from(path_str);
+    if !p.is_file() {
+        bail!("文件不存在");
+    }
+    let meta = fs::metadata(&p)?;
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut hasher = Sha256::new();
+    hasher.update(path_str.as_bytes());
+    hasher.update(mtime_secs.to_le_bytes());
+    let key = hex::encode(hasher.finalize());
+    let cache_file = thumb_dir().join(format!("fs-{}.webp", &key[..16]));
+
+    if cache_file.exists() {
+        return Ok(fs::read(&cache_file)?);
+    }
+    let img = image::open(&p)?;
+    let thumb = img.thumbnail(460, 460);
+    let tmp = thumb_dir().join(format!(".tmp-fs-{}.webp", &key[..16]));
+    thumb.save_with_format(&tmp, ImageFormat::WebP)?;
+    let _ = fs::rename(&tmp, &cache_file);
+    Ok(fs::read(&cache_file)?)
+}
+
+/// Write a human- and AI-readable `.studio-index.md` sidecar manifest inside a directory
+/// without touching or renaming a single original file!
+pub fn export_directory_manifest(dir_str: &str) -> Result<(String, usize)> {
+    let canon = fs::canonicalize(PathBuf::from(dir_str.trim()))?;
+    let dir_path = canon.to_string_lossy().to_string();
+    let conn = open_conn()?;
+    let prefix = format!("{}%", dir_path);
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT aa.file_path, a.filename, a.width, a.height, a.status, a.rating, a.iteration_note,
+               COALESCE(GROUP_CONCAT(DISTINCT t.name), ''),
+               COALESCE(GROUP_CONCAT(DISTINCT c.name_zh), '')
+        FROM asset_aliases aa
+        JOIN assets a ON a.id = aa.asset_id
+        LEFT JOIN asset_tags atg ON atg.asset_id = a.id
+        LEFT JOIN tags t ON t.id = atg.tag_id
+        LEFT JOIN asset_characters ac ON ac.asset_id = a.id
+        LEFT JOIN characters c ON c.id = ac.character_id
+        WHERE aa.file_path LIKE ?1 AND a.is_removed = 0
+        GROUP BY aa.file_path
+        ORDER BY aa.file_path ASC
+        "#,
+    )?;
+
+    let mut lines = vec![
+        format!("# 目录资产元数据清单（`.studio-index.md`）"),
+        String::new(),
+        format!("> 自动同步时间：{} · 原文件未改名、未移动，元数据随目录携带。", utc_now_iso()),
+        String::new(),
+        "| 原文件名 | 尺寸 | 状态 | 星级 | 标签 | 关联实体 | 备注 |".to_string(),
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |".to_string(),
+    ];
+
+    let mut count = 0usize;
+    let rows = stmt.query_map([&prefix], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+        ))
+    })?;
+
+    for row in rows.flatten() {
+        let p = Path::new(&row.0);
+        if p.parent() != Some(canon.as_path()) {
+            continue;
+        }
+        let fname = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(row.1);
+        let stars = if row.5 > 0 { "★".repeat(row.5 as usize) } else { "-" .to_string() };
+        let note = row.6.replace('|', "/");
+        lines.push(format!(
+            "| `{}` | {}×{} | {} | {} | {} | {} | {} |",
+            fname,
+            row.2,
+            row.3,
+            row.4,
+            stars,
+            if row.7.is_empty() { "-" } else { &row.7 },
+            if row.8.is_empty() { "-" } else { &row.8 },
+            if note.is_empty() { "-" } else { &note }
+        ));
+        count += 1;
+    }
+
+    let manifest_path = canon.join(".studio-index.md");
+    fs::write(&manifest_path, lines.join("\n"))?;
+    Ok((manifest_path.to_string_lossy().to_string(), count))
+}
+
+/// Cross-platform "Reveal in Finder / Explorer / Linux File Manager"
+pub fn reveal_path_in_os(path_str: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(path_str).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path_str))
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let parent = Path::new(path_str)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| path_str.to_string());
+        let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+    }
+}
+
+/// Cross-platform "Open file with system default application"
+pub fn open_path_with_os(path_str: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path_str).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", path_str])
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path_str).spawn();
+    }
+}
+
+/// Add a browsed directory to scan_roots so user can quickly index it
+pub fn add_folder_to_library(dir_str: &str) -> Result<i64> {
+    let canon = fs::canonicalize(PathBuf::from(dir_str.trim()))?;
+    let p_str = canon.to_string_lossy().to_string();
+    let label = canon
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| p_str.clone());
+    let conn = open_conn()?;
+    conn.execute(
+        "INSERT OR IGNORE INTO scan_roots (path, label, enabled) VALUES (?1, ?2, 1)",
+        params![p_str, label],
+    )?;
+    let id: i64 = conn.query_row("SELECT id FROM scan_roots WHERE path = ?1", [&p_str], |r| r.get(0))?;
+    Ok(id)
+}

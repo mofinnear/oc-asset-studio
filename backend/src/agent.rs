@@ -50,22 +50,35 @@ pub fn stage_assets_for_deletion(
 
         let mut trash_path = String::new();
         if PathBuf::from(&orig_path).exists() {
-            let out = Command::new(SAFE_RM_BIN)
-                .arg("--原因")
-                .arg(&safe_reason)
-                .arg(&orig_path)
-                .output()?;
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            if !out.status.success() {
-                errors.push(format!("safe-rm 拒绝移动 #{}: {}", aid, text.trim()));
-                continue;
-            }
-            if let Some(caps) = arrow_re.captures(&text) {
-                trash_path = caps[2].trim().to_string();
+            if PathBuf::from(SAFE_RM_BIN).exists() {
+                let out = Command::new(SAFE_RM_BIN)
+                    .arg("--原因")
+                    .arg(&safe_reason)
+                    .arg(&orig_path)
+                    .output()?;
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if !out.status.success() {
+                    errors.push(format!("safe-rm 拒绝移动 #{}: {}", aid, text.trim()));
+                    continue;
+                }
+                if let Some(caps) = arrow_re.captures(&text) {
+                    trash_path = caps[2].trim().to_string();
+                }
+            } else {
+                // Cross-platform quarantine fallback (Windows / Linux / generic macOS): NEVER hard-delete
+                let orig = PathBuf::from(&orig_path);
+                let parent = orig.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+                let qdir = parent.join(".studio-trash").join(day);
+                std::fs::create_dir_all(&qdir)?;
+                let fname = orig.file_name().unwrap_or_default();
+                let dst = qdir.join(fname);
+                std::fs::rename(&orig, &dst)?;
+                trash_path = dst.to_string_lossy().to_string();
             }
         }
 
@@ -126,16 +139,24 @@ pub fn restore_pending_delete(pending_id: i64) -> Result<Value> {
     )?;
 
     if !trash_path.is_empty() && PathBuf::from(&trash_path).exists() {
-        let out = Command::new(SAFE_RM_BIN)
-            .arg("--撤销")
-            .arg(&trash_path)
-            .output()?;
-        if !out.status.success() {
-            bail!(
-                "safe-rm --撤销 失败: {}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if PathBuf::from(SAFE_RM_BIN).exists() && !trash_path.contains(".studio-trash") {
+            let out = Command::new(SAFE_RM_BIN)
+                .arg("--撤销")
+                .arg(&trash_path)
+                .output()?;
+            if !out.status.success() {
+                bail!(
+                    "safe-rm --撤销 失败: {}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        } else {
+            let orig = PathBuf::from(&orig_path);
+            if let Some(p) = orig.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::rename(&trash_path, &orig)?;
         }
     }
 

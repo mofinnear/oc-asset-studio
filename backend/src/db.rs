@@ -222,6 +222,17 @@ CREATE TABLE IF NOT EXISTS asset_custom_fields (
     PRIMARY KEY (asset_id, template_slug)
 );
 
+CREATE TABLE IF NOT EXISTS asset_color_buckets (
+    bucket_key TEXT NOT NULL,
+    asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    PRIMARY KEY (bucket_key, asset_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_assets_perf_newest ON assets(is_removed, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_assets_perf_default ON assets(is_removed, status, rating DESC, version_num DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_assets_media_kind ON assets(is_removed, media_kind);
+CREATE INDEX IF NOT EXISTS idx_color_buckets_key ON asset_color_buckets(bucket_key);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
     asset_id UNINDEXED,
     filename,
@@ -253,7 +264,72 @@ pub fn init_db() -> Result<()> {
     if !has_media_kind {
         conn.execute("ALTER TABLE assets ADD COLUMN media_kind TEXT NOT NULL DEFAULT 'image'", [])?;
     }
+    let has_alias_mtime: bool = conn
+        .prepare("PRAGMA table_info(asset_aliases)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|x| x.ok())
+        .any(|col| col == "mtime_secs");
+    if !has_alias_mtime {
+        conn.execute("ALTER TABLE asset_aliases ADD COLUMN mtime_secs INTEGER NOT NULL DEFAULT 0", [])?;
+        conn.execute("ALTER TABLE asset_aliases ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0", [])?;
+    }
     seed_starter_taxonomy(&conn)?;
+    backfill_color_buckets_if_empty(&conn)?;
+    Ok(())
+}
+
+pub fn color_bucket_key(r: i32, g: i32, b: i32) -> String {
+    format!("{}_{}_{}", (r >> 5).clamp(0, 7), (g >> 5).clamp(0, 7), (b >> 5).clamp(0, 7))
+}
+
+pub fn neighbor_color_buckets(hex: &str) -> Vec<String> {
+    let Some((r, g, b)) = parse_hex_rgb(hex) else {
+        return vec![];
+    };
+    let (br, bg, bb) = (r >> 5, g >> 5, b >> 5);
+    let mut keys = Vec::with_capacity(27);
+    for dr in -1..=1 {
+        for dg in -1..=1 {
+            for db in -1..=1 {
+                let nr = br + dr;
+                let ng = bg + dg;
+                let nb = bb + db;
+                if (0..=7).contains(&nr) && (0..=7).contains(&ng) && (0..=7).contains(&nb) {
+                    keys.push(format!("{}_{}_{}", nr, ng, nb));
+                }
+            }
+        }
+    }
+    keys
+}
+
+pub fn index_asset_color_buckets(conn: &Connection, asset_id: i64, colors: &[String]) -> Result<()> {
+    for hex in colors {
+        if let Some((r, g, b)) = parse_hex_rgb(hex) {
+            let k = color_bucket_key(r, g, b);
+            conn.execute(
+                "INSERT OR IGNORE INTO asset_color_buckets (bucket_key, asset_id) VALUES (?1, ?2)",
+                params![k, asset_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn backfill_color_buckets_if_empty(conn: &Connection) -> Result<()> {
+    let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM asset_color_buckets", [], |r| r.get(0))?;
+    if cnt > 0 {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare("SELECT id, dominant_colors_json FROM assets WHERE is_removed = 0")?;
+    let rows: Vec<(i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .filter_map(|x| x.ok())
+        .collect();
+    for (aid, cstr) in rows {
+        let cols: Vec<String> = serde_json::from_str(&cstr).unwrap_or_default();
+        let _ = index_asset_color_buckets(conn, aid, &cols);
+    }
     Ok(())
 }
 
@@ -1019,6 +1095,20 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
         }
     }
 
+    if let Some(ref color_hex) = filter.color {
+        let bkeys = neighbor_color_buckets(color_hex);
+        if !bkeys.is_empty() {
+            let ph = bkeys.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            where_clauses.push(format!(
+                "EXISTS (SELECT 1 FROM asset_color_buckets cb WHERE cb.asset_id = a.id AND cb.bucket_key IN ({}))",
+                ph
+            ));
+            for k in bkeys {
+                bind_vals.push(rusqlite::types::Value::Text(k));
+            }
+        }
+    }
+
     let order_sql = match filter.sort.as_deref() {
         Some("newest") => "a.created_at DESC, a.id DESC",
         Some("rating") => "a.rating DESC, (a.status = 'final') DESC, a.created_at DESC",
@@ -1028,6 +1118,27 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
     };
 
     let where_sql = where_clauses.join(" AND ");
+    let limit = if filter.limit <= 0 { 120 } else { filter.limit.min(500) };
+    let offset = filter.offset.max(0);
+
+    // Fast SQL-level pagination path (scales to 10M+ rows without loading all rows into RAM)
+    let use_sql_pagination = !filter.collapse_stacks && filter.color.is_none();
+    let total_sql = format!("SELECT COUNT(*) FROM assets a WHERE {}", where_sql);
+    let params_refs: Vec<&dyn rusqlite::ToSql> =
+        bind_vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+
+    let sql_total: i64 = if use_sql_pagination {
+        conn.query_row(&total_sql, params_refs.as_slice(), |r| r.get(0))?
+    } else {
+        0
+    };
+
+    let limit_clause = if use_sql_pagination {
+        format!(" LIMIT {} OFFSET {}", limit, offset)
+    } else {
+        String::new()
+    };
+
     let sql = format!(
         r#"
         SELECT
@@ -1041,14 +1152,12 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
             COALESCE(a.media_kind, 'image') AS media_kind
         FROM assets a
         WHERE {}
-        ORDER BY {}
+        ORDER BY {}{}
         "#,
-        where_sql, order_sql
+        where_sql, order_sql, limit_clause
     );
 
     let mut stmt = conn.prepare(&sql)?;
-    let params_refs: Vec<&dyn rusqlite::ToSql> =
-        bind_vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
     let mut all_items: Vec<AssetItem> = stmt
         .query_map(params_refs.as_slice(), |r| {
             let id: i64 = r.get(0)?;
@@ -1128,10 +1237,13 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
         });
     }
 
+    if use_sql_pagination {
+        return Ok((all_items, sql_total));
+    }
+
     let total = all_items.len() as i64;
-    let start = (filter.offset.max(0) as usize).min(all_items.len());
-    let limit = if filter.limit <= 0 { 120 } else { filter.limit as usize };
-    let end = (start + limit).min(all_items.len());
+    let start = (offset as usize).min(all_items.len());
+    let end = (start + limit as usize).min(all_items.len());
     Ok((all_items[start..end].to_vec(), total))
 }
 

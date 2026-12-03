@@ -606,7 +606,12 @@ async fn media_thumb(AxumPath(name): AxumPath<String>) -> Response {
     if name.contains("..") || name.contains('/') || name.contains('\\') {
         return err_resp(StatusCode::BAD_REQUEST, "非法路径");
     }
-    let path = thumb_dir().join(&name);
+    let sharded = if name.len() >= 4 {
+        thumb_dir().join(&name[0..2]).join(&name[2..4]).join(&name)
+    } else {
+        thumb_dir().join(&name)
+    };
+    let path = if sharded.exists() { sharded } else { thumb_dir().join(&name) };
     match tokio::fs::read(&path).await {
         Ok(bytes) => (
             [

@@ -18,7 +18,7 @@ use crate::config::{
     discover_default_scan_roots, final_prompts_md, is_supported_media_ext, roster_md, thumb_dir,
     ARCHIVE_DIR_NAME, COLLECTION_DIR_NAME,
 };
-use crate::db::{init_db, open_conn, rebuild_fts, utc_now_iso};
+use crate::db::{index_asset_color_buckets, init_db, open_conn, rebuild_fts, utc_now_iso};
 use crate::fs_browser::{classify_media_kind, parse_directory_manifest, ManifestEntry};
 use crate::models::ScanStats;
 
@@ -124,20 +124,33 @@ fn extract_dominant_colors(img: &image::DynamicImage) -> Vec<String> {
     colors
 }
 
+fn sharded_thumb_path(thumb_name: &str) -> PathBuf {
+    if thumb_name.len() >= 4 {
+        thumb_dir().join(&thumb_name[0..2]).join(&thumb_name[2..4]).join(thumb_name)
+    } else {
+        thumb_dir().join(thumb_name)
+    }
+}
+
 fn ensure_thumb_and_meta(path: &Path, digest: &str, need_image_meta: bool) -> Result<(u32, u32, Vec<String>, String)> {
     let thumb_name = format!("{}.webp", &digest[..16]);
-    let thumb_path = thumb_dir().join(&thumb_name);
-    if !need_image_meta && thumb_path.exists() {
+    let flat_path = thumb_dir().join(&thumb_name);
+    let shard_path = sharded_thumb_path(&thumb_name);
+    let thumb_exists = shard_path.exists() || flat_path.exists();
+    if !need_image_meta && thumb_exists {
         return Ok((0, 0, vec![], thumb_name));
     }
     let img = image::open(path)?;
     let (w, h) = img.dimensions();
     let colors = extract_dominant_colors(&img);
-    if !thumb_path.exists() {
+    if !thumb_exists {
+        if let Some(parent) = shard_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         let thumb = img.thumbnail(520, 520);
-        let tmp_path = thumb_dir().join(format!(".tmp-{}.webp", &digest[..16]));
+        let tmp_path = shard_path.with_extension("tmp.webp");
         thumb.save_with_format(&tmp_path, ImageFormat::WebP)?;
-        let _ = fs::rename(&tmp_path, &thumb_path);
+        let _ = fs::rename(&tmp_path, &shard_path);
     }
     Ok((w, h, colors, thumb_name))
 }
@@ -532,6 +545,7 @@ struct ScannedFileWork {
     colors: Vec<String>,
     thumb_rel: String,
     file_size: i64,
+    mtime_secs: i64,
     mtime_iso: String,
     sidecar: Option<SidecarData>,
 }
@@ -598,6 +612,18 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
         x
     };
 
+    // Fast-skip cache: (file_path -> (mtime_secs, file_size)) for zero-hash incremental scans
+    let known_file_stats: HashMap<String, (i64, i64)> = {
+        let mut s = conn.prepare(
+            "SELECT aa.file_path, aa.mtime_secs, aa.file_size FROM asset_aliases aa JOIN assets a ON a.id = aa.asset_id WHERE aa.exists_on_disk = 1 AND a.is_removed = 0 AND aa.mtime_secs > 0",
+        )?;
+        let x = s
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?
+            .filter_map(|x| x.ok())
+            .collect();
+        x
+    };
+
     // Collect all candidate image files
     let mut candidate_files: Vec<PathBuf> = Vec::new();
     for (_, root_str) in &roots {
@@ -623,10 +649,27 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
     candidate_files.sort();
     let scanned_files = candidate_files.len();
 
-    // Parallel Rayon pass: SHA-256 + multimedia thumbnail/palette + sidecar read
+    // Parallel Rayon pass: fast-skip unchanged (mtime+size), else SHA-256 + thumb + palette + sidecar
+    let skipped_unchanged = std::sync::atomic::AtomicUsize::new(0);
     let work_results: Vec<ScannedFileWork> = candidate_files
         .par_iter()
         .filter_map(|p| {
+            let meta = fs::metadata(p).ok()?;
+            let file_size = meta.len() as i64;
+            let mtime_secs = meta
+                .modified()
+                .ok()
+                .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let p_str = p.to_string_lossy().to_string();
+            if let Some(&(km, ks)) = known_file_stats.get(&p_str) {
+                if km == mtime_secs && ks == file_size {
+                    skipped_unchanged.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return None;
+                }
+            }
+
             let digest = sha256_file(p).ok()?;
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
             let media_kind = classify_media_kind(&ext).to_string();
@@ -639,7 +682,6 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
             } else {
                 (0, 0, vec![], String::new())
             };
-            let meta = fs::metadata(p).ok()?;
             let mtime_iso = meta
                 .modified()
                 .ok()
@@ -657,12 +699,14 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
                 height,
                 colors,
                 thumb_rel,
-                file_size: meta.len() as i64,
+                file_size,
+                mtime_secs,
                 mtime_iso,
                 sidecar,
             })
         })
         .collect();
+    let skipped_count = skipped_unchanged.load(std::sync::atomic::Ordering::Relaxed);
 
     // Single fast SQLite transaction for all writes
     let mut new_assets = 0usize;
@@ -695,6 +739,7 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
     let tx = conn.transaction()?;
     let mut pending_sidecars: Vec<(i64, SidecarData)> = Vec::new();
     let mut manifest_cache: HashMap<PathBuf, HashMap<String, ManifestEntry>> = HashMap::new();
+    let work_results_was_empty = work_results.is_empty();
 
     for item in work_results {
         let file_str = item.path.to_string_lossy().to_string();
@@ -736,8 +781,8 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
 
         let asset_id = if let Some((aid, status, locked)) = existing {
             tx.execute(
-                "INSERT INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at) VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(file_path) DO UPDATE SET asset_id=excluded.asset_id, exists_on_disk=1",
-                params![aid, file_str, folder_name, is_archive, now],
+                "INSERT INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at, mtime_secs, file_size) VALUES (?1,?2,?3,?4,1,?5,?6,?7) ON CONFLICT(file_path) DO UPDATE SET asset_id=excluded.asset_id, exists_on_disk=1, mtime_secs=excluded.mtime_secs, file_size=excluded.file_size",
+                params![aid, file_str, folder_name, is_archive, now, item.mtime_secs, item.file_size],
             )?;
             tx.execute(
                 "UPDATE asset_aliases SET exists_on_disk = 1 WHERE file_path = ?1",
@@ -797,9 +842,10 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
                 ],
             )?;
             let aid = tx.last_insert_rowid();
+            let _ = index_asset_color_buckets(&tx, aid, &item.colors);
             tx.execute(
-                "INSERT INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at) VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(file_path) DO UPDATE SET asset_id=excluded.asset_id, exists_on_disk=1",
-                params![aid, file_str, folder_name, is_archive, now],
+                "INSERT INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at, mtime_secs, file_size) VALUES (?1,?2,?3,?4,1,?5,?6,?7) ON CONFLICT(file_path) DO UPDATE SET asset_id=excluded.asset_id, exists_on_disk=1, mtime_secs=excluded.mtime_secs, file_size=excluded.file_size",
+                params![aid, file_str, folder_name, is_archive, now, item.mtime_secs, item.file_size],
             )?;
             new_assets += 1;
             aid
@@ -1054,13 +1100,15 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
         }
     }
 
-    rebuild_fts(&tx)?;
+    if !work_results_was_empty || new_assets > 0 || prompts_imported > 0 || lineage_edges_created > 0 {
+        rebuild_fts(&tx)?;
+    }
     tx.commit()?;
 
     Ok(ScanStats {
         scanned_files,
         new_assets,
-        dedup_aliases,
+        dedup_aliases: dedup_aliases + skipped_count,
         prompts_imported,
         lineage_edges_created,
         characters_synced,

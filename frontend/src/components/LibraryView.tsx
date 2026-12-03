@@ -135,10 +135,12 @@ export const LibraryView: React.FC<Props> = ({
   const [newTagName, setNewTagName] = useState('');
   const [newTagColor, setNewTagColor] = useState(TAG_PALETTE[0]);
 
-  // Assets & selection state
+  // Assets & selection state (paged infinite scroll for huge libraries)
   const [items, setItems] = useState<AssetItem[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
   const [activeId, setActiveId] = useState<number | null>(null);
   const [checkedIds, setCheckedIds] = useState<number[]>([]);
   const [detail, setDetail] = useState<AssetDetail | null>(null);
@@ -202,9 +204,11 @@ export const LibraryView: React.FC<Props> = ({
     }
   };
 
-  const loadAssets = async () => {
+  const loadAssets = async (append = false) => {
     if (smartView === 'pending_deletes') return;
-    setLoading(true);
+    if (append) setLoadingMore(true);
+    else setLoading(true);
+    const nextOffset = append ? items.length : 0;
     try {
       const res = await api.getAssets({
         q,
@@ -220,16 +224,33 @@ export const LibraryView: React.FC<Props> = ({
         aspect_ratio: aspectRatio,
         sort,
         collapse_stacks: collapseStacks,
-        limit: 240,
+        limit: 100,
+        offset: nextOffset,
       });
-      setItems(res.items);
+      setItems((prev) => (append ? [...prev, ...res.items] : res.items));
       setTotal(res.total);
     } catch (e: any) {
       onNotify(`加载素材失败: ${e.message}`);
     } finally {
       setLoading(false);
+      setLoadingMore(false);
     }
   };
+
+  useEffect(() => {
+    const el = loadMoreRef.current;
+    if (!el || items.length >= total || loading || loadingMore) return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          loadAssets(true);
+        }
+      },
+      { rootMargin: '320px' }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [items.length, total, loading, loadingMore]);
 
   useEffect(() => {
     if (smartView === 'pending_deletes') {
@@ -1301,6 +1322,11 @@ export const LibraryView: React.FC<Props> = ({
                     </div>
                   );
                 })}
+              </div>
+            )}
+            {items.length < total && (
+              <div ref={loadMoreRef} style={{ textAlign: 'center', padding: '18px 0', color: 'var(--text-dim)', fontSize: 12 }}>
+                {loadingMore ? '正在加载更多...' : `已显示 ${items.length} / ${total}，向下滚动自动加载`}
               </div>
             )}
           </div>

@@ -198,32 +198,47 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: syncKind === 'folder' ? '1fr 165px 2fr auto' : '1fr 150px 1.6fr 1fr 1fr auto',
+            gridTemplateColumns:
+              syncKind === 'folder' || syncKind === 'quark'
+                ? '1fr 185px 2fr auto'
+                : '1fr 170px 1.6fr 1fr 1fr auto',
             gap: 6,
           }}
         >
-          <input className="input" placeholder="目标名称（如 iCloud / 坚果云）" value={syncName} onChange={(e) => setSyncName(e.target.value)} />
+          <input className="input" placeholder="目标名称（如 夸克网盘 / 七牛云 / iCloud）" value={syncName} onChange={(e) => setSyncName(e.target.value)} />
           <select className="select" value={syncKind} onChange={(e) => setSyncKind(e.target.value)}>
-            <option value="folder">同步文件夹 (iCloud/云盘)</option>
-            <option value="webdav">WebDAV (NAS/坚果云)</option>
-            <option value="http_s3">S3 / HTTP 网关</option>
+            <option value="quark">夸克网盘 (Quark Drive)</option>
+            <option value="qiniu">七牛云 / 对象存储 (S3)</option>
+            <option value="webdav">WebDAV (坚果云 / NAS)</option>
+            <option value="folder">同步文件夹 (iCloud / 云盘)</option>
+            <option value="http_s3">自定义 HTTP / S3 网关</option>
           </select>
           <input
             className="input mono"
-            placeholder={syncKind === 'folder' ? '本地同步文件夹路径（如 iCloud Drive 目录）' : 'WebDAV 或 S3 网关 URL'}
+            placeholder={
+              syncKind === 'quark'
+                ? '夸克目标目录 FID（留空自动上传到默认目录）'
+                : syncKind === 'folder'
+                ? '本地同步文件夹路径（如 iCloud Drive 目录）'
+                : syncKind === 'qiniu'
+                ? '七牛云 S3 兼容 Endpoint URL（含 Bucket 路径）'
+                : 'WebDAV 或 S3 网关 URL'
+            }
             value={syncEndpoint}
             onChange={(e) => setSyncEndpoint(e.target.value)}
           />
-          {syncKind !== 'folder' && (
+          {syncKind !== 'folder' && syncKind !== 'quark' && (
             <>
-              <input className="input" placeholder="用户名" value={syncUser} onChange={(e) => setSyncUser(e.target.value)} />
+              <input className="input" placeholder="用户名 / AccessKey" value={syncUser} onChange={(e) => setSyncUser(e.target.value)} />
               <input className="input" type="password" placeholder="密码 / Token" value={syncSecret} onChange={(e) => setSyncSecret(e.target.value)} />
             </>
           )}
           <button
             className="btn btn-sm"
             onClick={async () => {
-              if (!syncName.trim() || !syncEndpoint.trim()) return onNotify('请填写名称和目标路径/URL');
+              if (!syncName.trim() || (!syncEndpoint.trim() && syncKind !== 'quark')) {
+                return onNotify('请填写名称和目标路径/URL');
+              }
               await api.saveSyncProfile({
                 name: syncName.trim(),
                 target_kind: syncKind,

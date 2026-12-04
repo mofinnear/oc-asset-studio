@@ -90,7 +90,7 @@ pub fn save_sync_profile(req: SaveSyncProfileReq) -> Result<i64> {
     ensure_sync_table()?;
     let name = req.name.trim().to_string();
     let endpoint = req.endpoint.trim().to_string();
-    if name.is_empty() || endpoint.is_empty() {
+    if name.is_empty() || (endpoint.is_empty() && req.target_kind != "quark") {
         bail!("配置名称和同步目标路径/URL 不能为空");
     }
     let conn = open_conn()?;
@@ -443,7 +443,45 @@ pub async fn push_encrypted_sync(profile_id: i64, passphrase: String) -> Result<
             fs::rename(&tmp_path, &file_path)?;
             file_path.to_string_lossy().to_string()
         }
-        "webdav" | "http_s3" => {
+        "quark" => {
+            let cli_path = std::env::var("QUARK_DRIVE_CLI")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| {
+                    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/mac".to_string());
+                    PathBuf::from(home).join(".codex/skills/quarkclouddrive/scripts/quark-drive.cjs")
+                });
+            if !cli_path.exists() {
+                bail!("未找到夸克网盘 CLI: {}", cli_path.display());
+            }
+            let stage_dir = PathBuf::from(crate::config::CACHE_ROOT).join("cloud-backups");
+            fs::create_dir_all(&stage_dir)?;
+            let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let file_path = stage_dir.join(format!("asset-studio-vault-{}.studio-sync.enc", day));
+            let tmp_path = stage_dir.join(format!("asset-studio-vault-{}.studio-sync.enc.tmp", day));
+            fs::write(&tmp_path, &encrypted)?;
+            fs::rename(&tmp_path, &file_path)?;
+
+            let mut cmd = tokio::process::Command::new("node");
+            cmd.env("NO_PROXY", "*")
+                .env("no_proxy", "*")
+                .env("NODE_OPTIONS", "--dns-result-order=ipv4first")
+                .arg(&cli_path)
+                .arg("upload")
+                .arg(&file_path);
+            if !endpoint.trim().is_empty() {
+                cmd.arg("--parent-fid").arg(endpoint.trim());
+            }
+            let out = cmd.output().await?;
+            if !out.status.success() {
+                bail!(
+                    "夸克网盘上传失败: {}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            format!("夸克网盘 ({})", file_path.file_name().unwrap_or_default().to_string_lossy())
+        }
+        "webdav" | "http_s3" | "qiniu" => {
             let url = if endpoint.ends_with(".enc") {
                 endpoint.clone()
             } else {
@@ -499,7 +537,16 @@ pub async fn pull_encrypted_sync(profile_id: i64, passphrase: String) -> Result<
             }
             fs::read(&file_path)?
         }
-        "webdav" | "http_s3" => {
+        "quark" => {
+            let stage_dir = PathBuf::from(crate::config::CACHE_ROOT).join("cloud-backups");
+            let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let file_path = stage_dir.join(format!("asset-studio-vault-{}.studio-sync.enc", day));
+            if !file_path.exists() {
+                bail!("请先从夸克网盘下载 .studio-sync.enc 密文包到 {} 后再执行解密拉取", stage_dir.display());
+            }
+            fs::read(&file_path)?
+        }
+        "webdav" | "http_s3" | "qiniu" => {
             let url = if endpoint.ends_with(".enc") {
                 endpoint.clone()
             } else {

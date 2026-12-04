@@ -37,6 +37,11 @@ use oc_asset_studio::sync::{
     delete_sync_profile, list_sync_profiles, pull_encrypted_sync, push_encrypted_sync,
     save_sync_profile, RunSyncReq, SaveSyncProfileReq,
 };
+use oc_asset_studio::worlds::{
+    add_character_relation, add_world_location, delete_character_relation, delete_world,
+    delete_world_location, get_character_world_context, get_world_detail, list_worlds, save_world,
+    update_world_member, SaveLocationReq, SaveRelationReq, SaveWorldReq, WorldMemberReq,
+};
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1800,6 +1805,137 @@ async fn api_promote_ai_tag(AxumPath(id): AxumPath<i64>) -> Response {
     }
 }
 
+async fn api_list_worlds() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        list_worlds(&conn)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_save_world(Json(req): Json<SaveWorldReq>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        save_world(&conn, req)
+    })
+    .await
+    {
+        Ok(Ok(id)) => Json(json!({ "ok": true, "id": id })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_get_world(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        get_world_detail(&conn, id)
+    })
+    .await
+    {
+        Ok(Ok(Some(v))) => Json(v).into_response(),
+        Ok(Ok(None)) => err_resp(StatusCode::NOT_FOUND, "作品不存在"),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_delete_world(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        delete_world(&conn, id)
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_world_member(AxumPath(id): AxumPath<i64>, Json(req): Json<WorldMemberReq>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        update_world_member(&conn, id, req)
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_add_world_location(AxumPath(id): AxumPath<i64>, Json(req): Json<SaveLocationReq>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        add_world_location(&conn, id, req)
+    })
+    .await
+    {
+        Ok(Ok(lid)) => Json(json!({ "ok": true, "id": lid })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_delete_world_location(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        delete_world_location(&conn, id)
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_add_world_relation(AxumPath(id): AxumPath<i64>, Json(req): Json<SaveRelationReq>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        add_character_relation(&conn, id, req)
+    })
+    .await
+    {
+        Ok(Ok(rid)) => Json(json!({ "ok": true, "id": rid })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_delete_world_relation(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        delete_character_relation(&conn, id)
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_character_world_context(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        get_character_world_context(&conn, id)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 fn is_allowed_local_origin(origin: &str) -> bool {
     let o = origin.trim();
     o.starts_with("http://127.0.0.1:")
@@ -1840,6 +1976,16 @@ async fn main() -> anyhow::Result<()> {
     let mut app = Router::new()
         .route("/api/summary", get(api_summary))
         .route("/api/characters", get(api_characters))
+        .route("/api/characters/{id}/world-context", get(api_character_world_context))
+        .route("/api/worlds", get(api_list_worlds))
+        .route("/api/worlds", post(api_save_world))
+        .route("/api/worlds/{id}", get(api_get_world))
+        .route("/api/worlds/{id}", delete(api_delete_world))
+        .route("/api/worlds/{id}/members", post(api_world_member))
+        .route("/api/worlds/{id}/locations", post(api_add_world_location))
+        .route("/api/worlds/locations/{id}", delete(api_delete_world_location))
+        .route("/api/worlds/{id}/relations", post(api_add_world_relation))
+        .route("/api/worlds/relations/{id}", delete(api_delete_world_relation))
         .route("/api/tags", get(api_list_tags))
         .route("/api/tags", post(api_create_tag))
         .route("/api/tags/{id}", delete(api_delete_tag))

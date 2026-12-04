@@ -263,3 +263,68 @@ export interface PackRecord {
   log_text: string;
   created_at: string;
 }
+
+export interface WorldMemberItem {
+  character_id: number;
+  code: string;
+  name_zh: string;
+  name_en: string;
+  archetype: string;
+  canonical_asset_id: number | null;
+  canonical_thumb: string | null;
+  palette: string[];
+  faction: string;
+  role_in_world: string;
+}
+
+export interface WorldLocationItem {
+  id: number;
+  world_id: number;
+  name: string;
+  description: string;
+  atmosphere: string;
+  asset_id: number | null;
+  thumb_url: string | null;
+}
+
+export interface CharacterRelationItem {
+  id: number;
+  world_id: number;
+  from_character_id: number;
+  from_name: string;
+  to_character_id: number;
+  to_name: string;
+  relation_label: string;
+  note: string;
+  color: string;
+}
+
+export interface WorldSummary {
+  id: number;
+  name: string;
+  era: string;
+  environment_desc: string;
+  art_direction: string;
+  palette: string[];
+  cover_asset_id: number | null;
+  cover_thumb: string | null;
+  notes: string;
+  member_count: number;
+  location_count: number;
+  relation_count: number;
+  member_previews: WorldMemberItem[];
+}
+
+export interface WorldDetail {
+  world: WorldSummary;
+  members: WorldMemberItem[];
+  locations: WorldLocationItem[];
+  relations: CharacterRelationItem[];
+  assets: AssetItem[];
+}
+
+export interface CharacterWorldContext {
+  worlds: WorldSummary[];
+  relations: CharacterRelationItem[];
+  locations: WorldLocationItem[];
+}

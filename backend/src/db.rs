@@ -244,6 +244,52 @@ CREATE TABLE IF NOT EXISTS asset_ai_tags (
 CREATE INDEX IF NOT EXISTS idx_ai_tags_asset ON asset_ai_tags(asset_id);
 CREATE INDEX IF NOT EXISTS idx_ai_tags_name ON asset_ai_tags(name);
 
+CREATE TABLE IF NOT EXISTS worlds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    era TEXT NOT NULL DEFAULT '',
+    environment_desc TEXT NOT NULL DEFAULT '',
+    art_direction TEXT NOT NULL DEFAULT '',
+    palette_json TEXT NOT NULL DEFAULT '[]',
+    cover_asset_id INTEGER REFERENCES assets(id) ON DELETE SET NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS world_members (
+    world_id INTEGER NOT NULL REFERENCES worlds(id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+    faction TEXT NOT NULL DEFAULT '',
+    role_in_world TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (world_id, character_id)
+);
+
+CREATE TABLE IF NOT EXISTS world_locations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    world_id INTEGER NOT NULL REFERENCES worlds(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    atmosphere TEXT NOT NULL DEFAULT '',
+    asset_id INTEGER REFERENCES assets(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS character_relations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    world_id INTEGER NOT NULL REFERENCES worlds(id) ON DELETE CASCADE,
+    from_character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+    to_character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+    relation_label TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    color TEXT NOT NULL DEFAULT '#67E8F9',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_world_members_char ON world_members(character_id);
+CREATE INDEX IF NOT EXISTS idx_world_locations_world ON world_locations(world_id);
+CREATE INDEX IF NOT EXISTS idx_char_relations_world ON character_relations(world_id);
+
 CREATE INDEX IF NOT EXISTS idx_assets_perf_newest ON assets(is_removed, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_assets_perf_default ON assets(is_removed, status, rating DESC, version_num DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_color_buckets_key ON asset_color_buckets(bucket_key);

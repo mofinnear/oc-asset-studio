@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Copy, GitBranch, Layers, Sparkles, ArrowLeft } from 'lucide-react';
+import { Copy, GitBranch, Layers, Sparkles, ArrowLeft, Globe, Plus, Trash2, Users } from 'lucide-react';
 import { api } from '../api';
-import type { AssetItem, CharacterItem } from '../types';
+import type { AssetItem, CharacterItem, CharacterWorldContext, WorldSummary } from '../types';
+import { WorldDetailView } from './WorldDetailView';
 
 interface Props {
   characters: CharacterItem[];
@@ -12,16 +13,39 @@ interface Props {
 export const RosterView: React.FC<Props> = ({ characters, onOpenLineage, onNotify }) => {
   const [selected, setSelected] = useState<CharacterItem | null>(null);
   const [charAssets, setCharAssets] = useState<AssetItem[]>([]);
+  const [charWorldCtx, setCharWorldCtx] = useState<CharacterWorldContext | null>(null);
   const [loadingAssets, setLoadingAssets] = useState(false);
 
+  // World / Series view state
+  const [viewMode, setViewMode] = useState<'characters' | 'worlds'>('characters');
+  const [worlds, setWorlds] = useState<WorldSummary[]>([]);
+  const [activeWorldId, setActiveWorldId] = useState<number | null>(null);
+  const [showNewWorld, setShowNewWorld] = useState(false);
+  const [wName, setWName] = useState('');
+  const [wEra, setWEra] = useState('');
+  const [wEnv, setWEnv] = useState('');
+  const [wArt, setWArt] = useState('');
+
+  const loadWorlds = () => {
+    api.getWorlds().then(setWorlds).catch(() => {});
+  };
+
   useEffect(() => {
-    if (!selected) return;
+    loadWorlds();
+  }, []);
+
+  useEffect(() => {
+    if (!selected) {
+      setCharWorldCtx(null);
+      return;
+    }
     setLoadingAssets(true);
     api
       .getAssets({ character_id: selected.id, limit: 200 })
       .then((res) => setCharAssets(res.items))
       .catch((e) => onNotify(`加载角色资产失败: ${e.message}`))
       .finally(() => setLoadingAssets(false));
+    api.getCharacterWorldContext(selected.id).then(setCharWorldCtx).catch(() => {});
   }, [selected?.id]);
 
   const copyText = (text: string, label: string) => {
@@ -30,6 +54,23 @@ export const RosterView: React.FC<Props> = ({ characters, onOpenLineage, onNotif
   };
 
   const cleanMd = (s: string) => s.replace(/\*\*(.+?)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
+
+  if (activeWorldId !== null && !selected) {
+    return (
+      <WorldDetailView
+        worldId={activeWorldId}
+        allCharacters={characters}
+        onBack={() => setActiveWorldId(null)}
+        onSelectCharacter={(cid) => {
+          const found = characters.find((c) => c.id === cid);
+          if (found) setSelected(found);
+        }}
+        onOpenLineage={(aid) => onOpenLineage(aid)}
+        onNotify={onNotify}
+        onWorldsChanged={loadWorlds}
+      />
+    );
+  }
 
   if (selected) {
     // Deduplicate by asset id so cards never appear twice
@@ -116,6 +157,51 @@ export const RosterView: React.FC<Props> = ({ characters, onOpenLineage, onNotif
                 <div>
                   <b style={{ color: 'var(--final)' }}>适配场景：</b>
                   {cleanMd(selected.scene_fit)}
+                </div>
+              )}
+              {charWorldCtx && (charWorldCtx.worlds.length > 0 || charWorldCtx.relations.length > 0) && (
+                <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {charWorldCtx.worlds.length > 0 && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <b style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>所属作品：</b>
+                      {charWorldCtx.worlds.map((w) => (
+                        <button
+                          key={w.id}
+                          className="chip chip-accent"
+                          style={{ cursor: 'pointer', border: '1px solid var(--accent)' }}
+                          onClick={() => {
+                            setSelected(null);
+                            setViewMode('worlds');
+                            setActiveWorldId(w.id);
+                          }}
+                        >
+                          <Globe size={10} /> {w.name}{w.era ? ` · ${w.era}` : ''}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {charWorldCtx.relations.length > 0 && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <b style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>同作品熟人：</b>
+                      {charWorldCtx.relations.map((r) => {
+                        const otherId = r.from_character_id === selected.id ? r.to_character_id : r.from_character_id;
+                        const otherName = r.from_character_id === selected.id ? r.to_name : r.from_name;
+                        return (
+                          <button
+                            key={r.id}
+                            className="chip"
+                            style={{ cursor: 'pointer', borderColor: r.color }}
+                            onClick={() => {
+                              const target = characters.find((c) => c.id === otherId);
+                              if (target) setSelected(target);
+                            }}
+                          >
+                            {otherName}（{r.relation_label}）
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -224,16 +310,128 @@ export const RosterView: React.FC<Props> = ({ characters, onOpenLineage, onNotif
 
   return (
     <div className="scroll-area" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
         <div>
-          <h2 style={{ margin: 0, fontSize: 17 }}>原创主角图鉴（{characters.length} 位）</h2>
+          <h2 style={{ margin: 0, fontSize: 17 }}>
+            {viewMode === 'worlds'
+              ? `作品与世界观设定（${worlds.length} 部）`
+              : `原创主角图鉴（${characters.length} 位）`}
+          </h2>
           <div style={{ color: 'var(--text-muted)', fontSize: 12, marginTop: 2 }}>
-            自动同步自 prompts/anime-protagonist-roster.md 与 final-protagonist-prompts.md，点击卡片查看定妆演进与全部入景壁纸
+            {viewMode === 'worlds'
+              ? '按作品组织时代背景、生活环境地标、同作品角色群像并排对比与可视化人物关系网'
+              : '点击卡片查看角色视觉档案、所属作品关系网、定妆演进与全部入景壁纸'}
           </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div className="segmented">
+            <button className={viewMode === 'characters' ? 'active' : ''} onClick={() => setViewMode('characters')}>
+              <Users size={13} /> 全部角色 ({characters.length})
+            </button>
+            <button className={viewMode === 'worlds' ? 'active' : ''} onClick={() => setViewMode('worlds')}>
+              <Globe size={13} /> 作品 / 世界观 ({worlds.length})
+            </button>
+          </div>
+          {viewMode === 'worlds' && (
+            <button className="btn btn-primary btn-sm" onClick={() => setShowNewWorld((v) => !v)}>
+              <Plus size={13} /> 新建作品世界观
+            </button>
+          )}
         </div>
       </div>
 
-      <div className="grid-cards">
+      {viewMode === 'worlds' ? (
+        <>
+          {showNewWorld && (
+            <div className="section-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="section-label"><span>新建作品 / 世界观设定集</span></div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <input className="input" placeholder="作品名称（如：海滨胶片物语）" value={wName} onChange={(e) => setWName(e.target.value)} />
+                <input className="input" placeholder="时代背景（如：1998年 · 镰仓夏末 / 2087近未来）" value={wEra} onChange={(e) => setWEra(e.target.value)} />
+                <input className="input" placeholder="生活环境风貌（如：海滨电车老街、雨后咖啡馆、天台）" value={wEnv} onChange={(e) => setWEnv(e.target.value)} />
+                <input className="input" placeholder="统一美术基调（如：清新低饱和青蓝 + 胶片暖高光）" value={wArt} onChange={(e) => setWArt(e.target.value)} />
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button className="btn btn-sm" onClick={() => setShowNewWorld(false)}>取消</button>
+                <button
+                  className="btn btn-primary btn-sm"
+                  disabled={!wName.trim()}
+                  onClick={async () => {
+                    try {
+                      const res = await api.saveWorld({
+                        name: wName.trim(),
+                        era: wEra.trim(),
+                        environment_desc: wEnv.trim(),
+                        art_direction: wArt.trim(),
+                      });
+                      setWName('');
+                      setWEra('');
+                      setWEnv('');
+                      setWArt('');
+                      setShowNewWorld(false);
+                      loadWorlds();
+                      setActiveWorldId(res.id);
+                      onNotify('已创建作品世界观');
+                    } catch (e: any) {
+                      onNotify(`创建失败: ${e.message}`);
+                    }
+                  }}
+                >
+                  创建并进入编辑
+                </button>
+              </div>
+            </div>
+          )}
+
+          {worlds.length === 0 ? (
+            <div className="section-box" style={{ textAlign: 'center', padding: 40, color: 'var(--text-dim)' }}>
+              暂未创建作品世界观。点击右上角「新建作品世界观」，即可把同一部作品的角色、时代背景、生活环境与人物关系网组织在一起。
+            </div>
+          ) : (
+            <div className="grid-cards">
+              {worlds.map((w) => (
+                <div key={w.id} className="card" onClick={() => setActiveWorldId(w.id)} style={{ cursor: 'pointer' }}>
+                  <div className="card-body" style={{ gap: 8 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div className="card-title" style={{ fontSize: 15 }}>{w.name}</div>
+                      <button
+                        className="icon-btn"
+                        style={{ width: 22, height: 22 }}
+                        title="删除作品（不删角色与图片）"
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          if (!window.confirm(`确认删除作品「${w.name}」？（仅移除作品分组与关系，不会删除任何角色或图片）`)) return;
+                          await api.deleteWorld(w.id);
+                          loadWorlds();
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                    {w.era && <span className="chip chip-violet" style={{ alignSelf: 'flex-start' }}>{w.era}</span>}
+                    {w.environment_desc && (
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{w.environment_desc}</div>
+                    )}
+                    {w.member_previews.length > 0 && (
+                      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 4 }}>
+                        {w.member_previews.map((m) => (
+                          <span key={m.character_id} className="chip">#{m.code} {m.name_zh}</span>
+                        ))}
+                      </div>
+                    )}
+                    <div className="card-meta" style={{ marginTop: 4 }}>
+                      <span>{w.member_count} 位角色 · {w.relation_count} 条关系</span>
+                      <span>{w.location_count} 处环境地标</span>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="grid-cards">
         {characters.map((c) => (
           <div key={c.id} className="card" onClick={() => setSelected(c)} style={{ cursor: 'pointer' }}>
             <div className="thumb-wrap">
@@ -290,7 +488,8 @@ export const RosterView: React.FC<Props> = ({ characters, onOpenLineage, onNotif
             </div>
           </div>
         ))}
-      </div>
+        </div>
+      )}
     </div>
   );
 };

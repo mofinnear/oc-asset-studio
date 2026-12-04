@@ -15,6 +15,9 @@ import type {
   TagItem,
   TemplateEntityItem,
   WorkspaceTemplate,
+  WorldDetail,
+  WorldSummary,
+  CharacterWorldContext,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -32,6 +35,33 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getSummary: () => request<SummaryStats>('/api/summary'),
   getCharacters: () => request<CharacterItem[]>('/api/characters'),
+  getCharacterWorldContext: (id: number) => request<CharacterWorldContext>(`/api/characters/${id}/world-context`),
+  getWorlds: () => request<WorldSummary[]>('/api/worlds'),
+  getWorldDetail: (id: number) => request<WorldDetail>(`/api/worlds/${id}`),
+  saveWorld: (body: {
+    id?: number;
+    name: string;
+    era?: string;
+    environment_desc?: string;
+    art_direction?: string;
+    palette?: string[];
+    notes?: string;
+  }) => request<{ ok: boolean; id: number }>('/api/worlds', { method: 'POST', body: JSON.stringify(body) }),
+  deleteWorld: (id: number) => request<{ ok: boolean }>(`/api/worlds/${id}`, { method: 'DELETE' }),
+  updateWorldMember: (
+    worldId: number,
+    body: { character_id: number; action?: 'upsert' | 'remove'; faction?: string; role_in_world?: string }
+  ) => request<{ ok: boolean }>(`/api/worlds/${worldId}/members`, { method: 'POST', body: JSON.stringify(body) }),
+  addWorldLocation: (
+    worldId: number,
+    body: { name: string; description?: string; atmosphere?: string; asset_id?: number }
+  ) => request<{ ok: boolean; id: number }>(`/api/worlds/${worldId}/locations`, { method: 'POST', body: JSON.stringify(body) }),
+  deleteWorldLocation: (locId: number) => request<{ ok: boolean }>(`/api/worlds/locations/${locId}`, { method: 'DELETE' }),
+  addWorldRelation: (
+    worldId: number,
+    body: { from_character_id: number; to_character_id: number; relation_label: string; note?: string; color?: string }
+  ) => request<{ ok: boolean; id: number }>(`/api/worlds/${worldId}/relations`, { method: 'POST', body: JSON.stringify(body) }),
+  deleteWorldRelation: (relId: number) => request<{ ok: boolean }>(`/api/worlds/relations/${relId}`, { method: 'DELETE' }),
   getTags: () => request<TagItem[]>('/api/tags'),
   createTag: (name: string, color?: string, group_name?: string) =>
     request<{ ok: boolean; id: number; name: string }>('/api/tags', {

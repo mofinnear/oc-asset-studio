@@ -16,6 +16,7 @@ import type {
   TemplateEntityItem,
   WorkspaceTemplate,
   WorldDetail,
+  WorldLocationItem,
   WorldSummary,
   CharacterWorldContext,
 } from './types';
@@ -38,6 +39,7 @@ export const api = {
   getCharacterWorldContext: (id: number) => request<CharacterWorldContext>(`/api/characters/${id}/world-context`),
   getWorlds: () => request<WorldSummary[]>('/api/worlds'),
   getWorldDetail: (id: number) => request<WorldDetail>(`/api/worlds/${id}`),
+  getAllWorldLocations: () => request<WorldLocationItem[]>('/api/worlds/locations'),
   saveWorld: (body: {
     id?: number;
     name: string;
@@ -54,7 +56,7 @@ export const api = {
   ) => request<{ ok: boolean }>(`/api/worlds/${worldId}/members`, { method: 'POST', body: JSON.stringify(body) }),
   addWorldLocation: (
     worldId: number,
-    body: { name: string; description?: string; atmosphere?: string; asset_id?: number }
+    body: { name: string; world_line_code?: string; description?: string; atmosphere?: string; asset_id?: number }
   ) => request<{ ok: boolean; id: number }>(`/api/worlds/${worldId}/locations`, { method: 'POST', body: JSON.stringify(body) }),
   deleteWorldLocation: (locId: number) => request<{ ok: boolean }>(`/api/worlds/locations/${locId}`, { method: 'DELETE' }),
   addWorldRelation: (
@@ -142,6 +144,11 @@ export const api = {
     }),
   deleteTemplate: (id: number) =>
     request<{ ok: boolean }>(`/api/templates/${id}`, { method: 'DELETE' }),
+  toggleTemplate: (id: number, enabled: boolean) =>
+    request<{ ok: boolean; enabled: boolean }>(`/api/templates/${id}/toggle`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
   getTemplateEntities: (slug: string) =>
     request<TemplateEntityItem[]>(`/api/templates/${slug}/entities`),
   saveTemplateEntity: (slug: string, body: Record<string, unknown>) =>

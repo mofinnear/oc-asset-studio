@@ -415,8 +415,14 @@ pub struct WorkspaceTemplate {
     pub compare_title: String,
     pub default_view: String,
     pub is_builtin: bool,
+    pub enabled: bool,
     pub fields: Vec<TemplateFieldDef>,
     pub entity_count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ToggleTemplateReq {
+    pub enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]

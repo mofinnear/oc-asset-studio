@@ -17,7 +17,8 @@ use oc_asset_studio::db::{
     get_asset_detail, get_lineage_graph, get_summary, init_db, list_agent_providers,
     list_ai_tags_summary, list_characters, list_collections, list_packs, list_pending_deletes,
     list_scan_roots, list_tags, list_template_entities, list_workspace_templates, open_conn,
-    query_assets, sync_fts_for_asset, sync_fts_for_assets, utc_now_iso, AssetFilter,
+    query_assets, sync_fts_for_asset, sync_fts_for_assets, toggle_workspace_template, utc_now_iso,
+    AssetFilter,
 };
 use oc_asset_studio::fs_browser::{
     add_folder_to_library, annotate_fs_file, batch_rename_fs_entries, browse_directory,
@@ -29,8 +30,8 @@ use oc_asset_studio::models::{
     AddAiTagReq, AddLineageReq, AddPromptReq, AddScanRootReq, AgentChatReq, BatchAiTagReq,
     BatchClaimReq, BatchUpdateReq, BuildPackReq, CollectionAssetsReq, CreateCollectionReq,
     CreateTagReq, EntityAssetsReq, ExportCollectionReq, SafeRemoveReq, SaveAgentProviderReq,
-    SaveAssetCustomFieldsReq, SaveEntityReq, SaveTemplateReq, StageDeleteReq, TriggerAiTagReq,
-    UpdateAiTagReq, UpdateAssetReq,
+    SaveAssetCustomFieldsReq, SaveEntityReq, SaveTemplateReq, StageDeleteReq, ToggleTemplateReq,
+    TriggerAiTagReq, UpdateAiTagReq, UpdateAssetReq,
 };
 use oc_asset_studio::scanner::run_scan;
 use oc_asset_studio::sync::{
@@ -39,8 +40,9 @@ use oc_asset_studio::sync::{
 };
 use oc_asset_studio::worlds::{
     add_character_relation, add_world_location, delete_character_relation, delete_world,
-    delete_world_location, get_character_world_context, get_world_detail, list_worlds, save_world,
-    update_world_member, SaveLocationReq, SaveRelationReq, SaveWorldReq, WorldMemberReq,
+    delete_world_location, get_character_world_context, get_world_detail, list_all_world_locations,
+    list_worlds, save_world, update_world_member, SaveLocationReq, SaveRelationReq, SaveWorldReq,
+    WorldMemberReq,
 };
 use rusqlite::params;
 use serde::Deserialize;
@@ -1478,8 +1480,21 @@ async fn api_delete_template(AxumPath(id): AxumPath<i64>) -> Response {
     .await
     {
         Ok(Ok(true)) => Json(json!({ "ok": true })).into_response(),
-        Ok(Ok(false)) => err_resp(StatusCode::BAD_REQUEST, "官方内置模板不可删除，可修改或新建自定义模板"),
+        Ok(Ok(false)) => err_resp(StatusCode::BAD_REQUEST, "官方内置模块不可删除，可直接拨动开关拔出隐藏"),
         Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_toggle_template(AxumPath(id): AxumPath<i64>, Json(req): Json<ToggleTemplateReq>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        toggle_workspace_template(&conn, id, req.enabled)
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true, "enabled": req.enabled })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -1871,6 +1886,19 @@ async fn api_world_member(AxumPath(id): AxumPath<i64>, Json(req): Json<WorldMemb
     }
 }
 
+async fn api_list_all_locations() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        list_all_world_locations(&conn)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 async fn api_add_world_location(AxumPath(id): AxumPath<i64>, Json(req): Json<SaveLocationReq>) -> Response {
     match tokio::task::spawn_blocking(move || {
         let conn = open_conn()?;
@@ -1982,6 +2010,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/worlds/{id}", get(api_get_world))
         .route("/api/worlds/{id}", delete(api_delete_world))
         .route("/api/worlds/{id}/members", post(api_world_member))
+        .route("/api/worlds/locations", get(api_list_all_locations))
         .route("/api/worlds/{id}/locations", post(api_add_world_location))
         .route("/api/worlds/locations/{id}", delete(api_delete_world_location))
         .route("/api/worlds/{id}/relations", post(api_add_world_relation))
@@ -2000,6 +2029,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/templates", get(api_list_templates))
         .route("/api/templates", post(api_save_template))
         .route("/api/templates/{id}", delete(api_delete_template))
+        .route("/api/templates/{id}/toggle", post(api_toggle_template))
         .route("/api/templates/{slug}/entities", get(api_list_template_entities))
         .route("/api/templates/{slug}/entities", post(api_save_template_entity))
         .route("/api/templates/entities/{id}", delete(api_delete_template_entity))

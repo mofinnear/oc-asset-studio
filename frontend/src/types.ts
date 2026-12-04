@@ -67,6 +67,7 @@ export interface WorkspaceTemplate {
   compare_title: string;
   default_view: string;
   is_builtin: boolean;
+  enabled: boolean;
   fields: TemplateFieldDef[];
   entity_count: number;
 }
@@ -280,6 +281,8 @@ export interface WorldMemberItem {
 export interface WorldLocationItem {
   id: number;
   world_id: number;
+  world_name: string;
+  world_line_code: string;
   name: string;
   description: string;
   atmosphere: string;

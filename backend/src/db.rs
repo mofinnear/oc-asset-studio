@@ -194,6 +194,7 @@ CREATE TABLE IF NOT EXISTS workspace_templates (
     compare_title TEXT NOT NULL DEFAULT '对比工作台',
     default_view TEXT NOT NULL DEFAULT 'masonry',
     is_builtin INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 0,
     fields_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL
 );
@@ -268,6 +269,7 @@ CREATE TABLE IF NOT EXISTS world_members (
 CREATE TABLE IF NOT EXISTS world_locations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     world_id INTEGER NOT NULL REFERENCES worlds(id) ON DELETE CASCADE,
+    world_line_code TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     atmosphere TEXT NOT NULL DEFAULT '',
@@ -346,12 +348,45 @@ pub fn init_db_on_conn(conn: &Connection) -> Result<()> {
         conn.execute("ALTER TABLE asset_aliases ADD COLUMN mtime_secs INTEGER NOT NULL DEFAULT 0", [])?;
         conn.execute("ALTER TABLE asset_aliases ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0", [])?;
     }
+    let has_tpl_enabled: bool = conn
+        .prepare("PRAGMA table_info(workspace_templates)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|x| x.ok())
+        .any(|col| col == "enabled");
+    if !has_tpl_enabled {
+        conn.execute("ALTER TABLE workspace_templates ADD COLUMN enabled INTEGER NOT NULL DEFAULT 0", [])?;
+        conn.execute("UPDATE workspace_templates SET enabled = 1 WHERE slug IN ('anime_oc', 'scenes')", [])?;
+    }
+    let has_loc_wl: bool = conn
+        .prepare("PRAGMA table_info(world_locations)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|x| x.ok())
+        .any(|col| col == "world_line_code");
+    if !has_loc_wl {
+        conn.execute("ALTER TABLE world_locations ADD COLUMN world_line_code TEXT NOT NULL DEFAULT ''", [])?;
+    }
     // Create indexes on migrated columns AFTER migrations so fresh & legacy DBs both succeed cleanly
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_assets_media_kind ON assets(is_removed, media_kind);
-         CREATE INDEX IF NOT EXISTS idx_assets_color_label ON assets(is_removed, color_label);",
+         CREATE INDEX IF NOT EXISTS idx_assets_color_label ON assets(is_removed, color_label);
+         CREATE INDEX IF NOT EXISTS idx_world_locations_wl ON world_locations(world_line_code);",
     )?;
     seed_starter_taxonomy(conn)?;
+    // Ensure the built-in Scenes cartridge exists even on pre-existing DBs
+    let now_sc = utc_now_iso();
+    let sc_fields = serde_json::json!([
+        {"key": "world_line", "label": "所属世界线", "placeholder": "如 WL-I 汐风电铁 / WL-V 云海雪境"},
+        {"key": "time_weather", "label": "时段与天气", "placeholder": "如 黄昏逆光 / 雨夜霓虹 / 飘雪清晨"},
+        {"key": "lighting", "label": "光影氛围", "placeholder": "如 丁达尔效应 / 暖灯冷雪对比"},
+        {"key": "composition", "label": "景别构图", "placeholder": "如 广角大远景 / 街头中景 / 室内特写"}
+    ])
+    .to_string();
+    conn.execute(
+        "INSERT OR IGNORE INTO workspace_templates (slug, name, hub_title, entity_label, compare_title, default_view, is_builtin, enabled, fields_json, created_at)
+         VALUES ('scenes', '场景与氛围', '场景库', '地标场景', '场景对比台', 'masonry', 1, 1, ?1, ?2)",
+        params![sc_fields, now_sc],
+    )?;
+    conn.execute("UPDATE workspace_templates SET enabled = 1 WHERE slug = 'anime_oc' AND (SELECT COUNT(*) FROM workspace_templates WHERE enabled = 1) = 0", [])?;
     backfill_color_buckets_if_empty(conn)?;
     Ok(())
 }
@@ -1777,18 +1812,20 @@ pub fn list_workspace_templates(conn: &Connection) -> Result<Vec<WorkspaceTempla
     let mut stmt = conn.prepare(
         r#"
         SELECT wt.id, wt.slug, wt.name, wt.hub_title, wt.entity_label, wt.compare_title,
-               wt.default_view, wt.is_builtin, wt.fields_json,
+               wt.default_view, wt.is_builtin, COALESCE(wt.enabled, 0), wt.fields_json,
                CASE WHEN wt.slug = 'anime_oc'
                     THEN (SELECT COUNT(*) FROM characters)
+                    WHEN wt.slug = 'scenes'
+                    THEN (SELECT COUNT(*) FROM world_locations)
                     ELSE (SELECT COUNT(*) FROM template_entities te WHERE te.template_slug = wt.slug)
                END AS ent_cnt
         FROM workspace_templates wt
-        ORDER BY wt.is_builtin DESC, wt.id ASC
+        ORDER BY wt.enabled DESC, wt.is_builtin DESC, wt.id ASC
         "#,
     )?;
     let list = stmt
         .query_map([], |r| {
-            let f_str: String = r.get(8)?;
+            let f_str: String = r.get(9)?;
             let fields: Vec<TemplateFieldDef> = serde_json::from_str(&f_str).unwrap_or_default();
             Ok(WorkspaceTemplate {
                 id: r.get(0)?,
@@ -1799,13 +1836,22 @@ pub fn list_workspace_templates(conn: &Connection) -> Result<Vec<WorkspaceTempla
                 compare_title: r.get(5)?,
                 default_view: r.get(6)?,
                 is_builtin: r.get::<_, i64>(7)? != 0,
+                enabled: r.get::<_, i64>(8)? != 0,
                 fields,
-                entity_count: r.get(9)?,
+                entity_count: r.get(10)?,
             })
         })?
         .filter_map(|x| x.ok())
         .collect();
     Ok(list)
+}
+
+pub fn toggle_workspace_template(conn: &Connection, id: i64, enabled: bool) -> Result<()> {
+    conn.execute(
+        "UPDATE workspace_templates SET enabled = ?1 WHERE id = ?2",
+        params![if enabled { 1 } else { 0 }, id],
+    )?;
+    Ok(())
 }
 
 pub fn list_template_entities(conn: &Connection, slug: &str) -> Result<Vec<TemplateEntityItem>> {

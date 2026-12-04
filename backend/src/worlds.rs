@@ -23,6 +23,8 @@ pub struct WorldMemberItem {
 pub struct WorldLocationItem {
     pub id: i64,
     pub world_id: i64,
+    pub world_name: String,
+    pub world_line_code: String,
     pub name: String,
     pub description: String,
     pub atmosphere: String,
@@ -99,6 +101,7 @@ pub struct WorldMemberReq {
 #[derive(Debug, Deserialize)]
 pub struct SaveLocationReq {
     pub name: String,
+    pub world_line_code: Option<String>,
     pub description: Option<String>,
     pub atmosphere: Option<String>,
     pub asset_id: Option<i64>,
@@ -150,8 +153,9 @@ fn load_world_members(conn: &Connection, world_id: i64) -> Result<Vec<WorldMembe
 fn load_world_locations(conn: &Connection, world_id: i64) -> Result<Vec<WorldLocationItem>> {
     let mut stmt = conn.prepare(
         r#"
-        SELECT l.id, l.world_id, l.name, l.description, l.atmosphere, l.asset_id, a.thumb_rel
+        SELECT l.id, l.world_id, w.name, COALESCE(l.world_line_code, ''), l.name, l.description, l.atmosphere, l.asset_id, a.thumb_rel
         FROM world_locations l
+        JOIN worlds w ON w.id = l.world_id
         LEFT JOIN assets a ON a.id = l.asset_id
         WHERE l.world_id = ?1
         ORDER BY l.id DESC
@@ -159,14 +163,47 @@ fn load_world_locations(conn: &Connection, world_id: i64) -> Result<Vec<WorldLoc
     )?;
     let rows = stmt
         .query_map([world_id], |r| {
-            let thumb: Option<String> = r.get(6)?;
+            let thumb: Option<String> = r.get(8)?;
             Ok(WorldLocationItem {
                 id: r.get(0)?,
                 world_id: r.get(1)?,
-                name: r.get(2)?,
-                description: r.get(3)?,
-                atmosphere: r.get(4)?,
-                asset_id: r.get(5)?,
+                world_name: r.get(2)?,
+                world_line_code: r.get(3)?,
+                name: r.get(4)?,
+                description: r.get(5)?,
+                atmosphere: r.get(6)?,
+                asset_id: r.get(7)?,
+                thumb_url: thumb.filter(|t| !t.is_empty()).map(|t| format!("/media/thumb/{}", t)),
+            })
+        })?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(rows)
+}
+
+/// List all scene landmarks across all worlds (single source of truth for the pluggable Scene Library module).
+pub fn list_all_world_locations(conn: &Connection) -> Result<Vec<WorldLocationItem>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT l.id, l.world_id, w.name, COALESCE(l.world_line_code, ''), l.name, l.description, l.atmosphere, l.asset_id, a.thumb_rel
+        FROM world_locations l
+        JOIN worlds w ON w.id = l.world_id
+        LEFT JOIN assets a ON a.id = l.asset_id
+        ORDER BY COALESCE(l.world_line_code, '') ASC, l.world_id ASC, l.id ASC
+        "#,
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let thumb: Option<String> = r.get(8)?;
+            Ok(WorldLocationItem {
+                id: r.get(0)?,
+                world_id: r.get(1)?,
+                world_name: r.get(2)?,
+                world_line_code: r.get(3)?,
+                name: r.get(4)?,
+                description: r.get(5)?,
+                atmosphere: r.get(6)?,
+                asset_id: r.get(7)?,
                 thumb_url: thumb.filter(|t| !t.is_empty()).map(|t| format!("/media/thumb/{}", t)),
             })
         })?
@@ -368,10 +405,11 @@ pub fn add_world_location(conn: &Connection, world_id: i64, req: SaveLocationReq
         bail!("环境/地标名称不能为空");
     }
     conn.execute(
-        "INSERT INTO world_locations (world_id, name, description, atmosphere, asset_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO world_locations (world_id, world_line_code, name, description, atmosphere, asset_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             world_id,
+            req.world_line_code.unwrap_or_default().trim(),
             name,
             req.description.unwrap_or_default().trim(),
             req.atmosphere.unwrap_or_default().trim(),
@@ -510,6 +548,7 @@ mod tests {
             wid,
             SaveLocationReq {
                 name: "海滨旧车站天台".into(),
+                world_line_code: Some("WL-I".into()),
                 description: Some("放学后常去的看海据点".into()),
                 atmosphere: Some("黄昏逆光 · 海风".into()),
                 asset_id: None,
@@ -517,6 +556,9 @@ mod tests {
         )
         .unwrap();
         assert!(lid > 0);
+        let all_locs = list_all_world_locations(&conn).unwrap();
+        assert_eq!(all_locs.len(), 1);
+        assert_eq!(all_locs[0].world_line_code, "WL-I");
 
         let rid = add_character_relation(
             &conn,

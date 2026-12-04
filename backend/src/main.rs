@@ -33,6 +33,8 @@ use oc_asset_studio::models::{
     SaveAssetCustomFieldsReq, SaveEntityReq, SaveTemplateReq, StageDeleteReq, ToggleTemplateReq,
     TriggerAiTagReq, UpdateAiTagReq, UpdateAssetReq,
 };
+use oc_asset_studio::provenance;
+use oc_asset_studio::provenance_html;
 use oc_asset_studio::scanner::run_scan;
 use oc_asset_studio::sync::{
     delete_sync_profile, list_sync_profiles, pull_encrypted_sync, push_encrypted_sync,
@@ -78,6 +80,135 @@ async fn api_characters() -> Response {
     .await
     {
         Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+// ---------------------------------------------------- 创作过程档案（原创证明）
+
+fn html_response(html: String, filename: Option<&str>) -> Response {
+    let mut resp = html.into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    if let Some(name) = filename {
+        if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", name)) {
+            headers.insert(header::CONTENT_DISPOSITION, v);
+        }
+    }
+    resp
+}
+
+async fn api_provenance_overview() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        provenance::library_overview(&conn)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_provenance_sessions() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        provenance::list_sessions(&conn)
+    })
+    .await
+    {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_provenance_characters() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        provenance::character_summaries(&conn)
+    })
+    .await
+    {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_provenance_character(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        provenance::character_detail(&conn, id)
+    })
+    .await
+    {
+        Ok(Ok(Some(detail))) => Json(detail).into_response(),
+        Ok(Ok(None)) => err_resp(StatusCode::NOT_FOUND, format!("角色 {} 不存在", id)),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_provenance_character_export(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        let detail = provenance::character_detail(&conn, id)?;
+        let html = provenance_html::character_html(&conn, id)?;
+        Ok::<(provenance::CharacterProvenanceDetail, String), anyhow::Error>(match (
+            detail,
+            html,
+        ) {
+            (Some(d), Some(h)) => (d, h),
+            _ => {
+                return Err(anyhow::anyhow!("角色 {} 不存在", id));
+            }
+        })
+    })
+    .await
+    {
+        Ok(Ok((detail, html))) => {
+            let name = format!(
+                "provenance-{}-{}.html",
+                detail.summary.code.replace('/', "-"),
+                detail.summary.slug.replace('/', "-")
+            );
+            html_response(html, Some(&name))
+        }
+        Ok(Err(e)) => err_resp(StatusCode::NOT_FOUND, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_provenance_export() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        provenance_html::library_html(&conn)
+    })
+    .await
+    {
+        Ok(Ok(html)) => {
+            let stamp = chrono::Utc::now().format("%Y%m%d").to_string();
+            html_response(html, Some(&format!("provenance-library-{}.html", stamp)))
+        }
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_provenance_backfill() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        provenance::backfill(&conn, false)
+    })
+    .await
+    {
+        Ok(Ok(report)) => Json(report).into_response(),
         Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -2088,6 +2219,16 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/sync/profiles/{id}", delete(api_delete_sync_profile))
         .route("/api/sync/push", post(api_sync_push))
         .route("/api/sync/pull", post(api_sync_pull))
+        .route("/api/provenance/overview", get(api_provenance_overview))
+        .route("/api/provenance/sessions", get(api_provenance_sessions))
+        .route("/api/provenance/characters", get(api_provenance_characters))
+        .route("/api/provenance/characters/{id}", get(api_provenance_character))
+        .route(
+            "/api/provenance/characters/{id}/export",
+            get(api_provenance_character_export),
+        )
+        .route("/api/provenance/export", get(api_provenance_export))
+        .route("/api/provenance/backfill", post(api_provenance_backfill))
         .route("/media/thumb/{name}", get(media_thumb))
         .route("/media/raw/{id}", get(media_raw))
         .layer(middleware::from_fn(local_origin_guard))

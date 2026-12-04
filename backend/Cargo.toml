@@ -15,6 +15,10 @@ path = "src/main.rs"
 name = "studio-log"
 path = "src/bin/studio_log.rs"
 
+[[bin]]
+name = "backfill-provenance"
+path = "src/bin/backfill_provenance.rs"
+
 [dependencies]
 anyhow = "1.0"
 argon2 = "0.5"

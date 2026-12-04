@@ -397,6 +397,8 @@ pub fn init_db_on_conn(conn: &Connection) -> Result<()> {
     )?;
     conn.execute("UPDATE workspace_templates SET enabled = 1 WHERE slug = 'anime_oc' AND (SELECT COUNT(*) FROM workspace_templates WHERE enabled = 1) = 0", [])?;
     backfill_color_buckets_if_empty(conn)?;
+    // 创作过程档案表（creation_sessions / asset_process）
+    crate::provenance::ensure_schema(conn)?;
     Ok(())
 }
 

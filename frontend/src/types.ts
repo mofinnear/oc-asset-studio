@@ -331,3 +331,123 @@ export interface CharacterWorldContext {
   relations: CharacterRelationItem[];
   locations: WorldLocationItem[];
 }
+
+export interface ProvenanceStageCounts {
+  explore: number;
+  candidate: number;
+  selected: number;
+  discarded: number;
+}
+
+export interface ProvenanceEvidenceCounts {
+  full: number;
+  partial: number;
+  none: number;
+}
+
+export interface ProvenanceOverview {
+  character_count: number;
+  asset_total: number;
+  session_count: number;
+  stages: ProvenanceStageCounts;
+  evidence: ProvenanceEvidenceCounts;
+  evidence_coverage_percent: number;
+  prompt_covered: number;
+  generated_at: string;
+}
+
+export interface ProvenanceSession {
+  id: number;
+  slug: string;
+  title: string;
+  batch_dir: string;
+  world_line_code: string;
+  scope: string;
+  tool_chain: string;
+  started_at: string;
+  ended_at: string;
+  notes: string;
+  created_at: string;
+  asset_count: number;
+  character_count: number;
+}
+
+export interface ProvenanceCharacterSummary {
+  character_id: number;
+  code: string;
+  slug: string;
+  name_zh: string;
+  name_en: string;
+  archetype: string;
+  world_line_code: string;
+  world_names: string[];
+  canonical_asset_id: number | null;
+  asset_total: number;
+  stages: ProvenanceStageCounts;
+  evidence: ProvenanceEvidenceCounts;
+  prompt_covered: number;
+  lineage_covered: number;
+  session_count: number;
+  sessions: string[];
+  first_asset_at: string;
+  last_asset_at: string;
+}
+
+export interface ProvenancePromptItem {
+  prompt_text: string;
+  negative_prompt?: string;
+  model_name?: string;
+  seed?: string;
+  source_doc?: string;
+  created_at?: string;
+}
+
+export interface ProvenanceEntry {
+  asset_id: number;
+  filename: string;
+  primary_path: string;
+  folder_name: string;
+  sha256: string;
+  asset_type: string;
+  engine: string;
+  status: string;
+  version_num: number;
+  stage: 'explore' | 'candidate' | 'selected' | 'discarded' | string;
+  stage_label: string;
+  evidence: 'full' | 'partial' | 'none' | string;
+  evidence_label: string;
+  iteration_note: string;
+  selected_reason: string;
+  created_at: string;
+  recorded_at: string;
+  updated_at: string;
+  session_id: number | null;
+  session_slug: string;
+  session_title: string;
+  prompt_count: number;
+  lineage_in: number;
+  lineage_out: number;
+  prompts: ProvenancePromptItem[];
+  is_canonical: boolean;
+  thumb_rel: string;
+}
+
+export interface ProvenanceLineageLink {
+  edge_id: number;
+  direction: 'parent' | 'child' | string;
+  relation_type: string;
+  note: string;
+  asset_id: number;
+  filename: string;
+  sha256: string;
+  primary_path: string;
+  scope: 'character' | 'roster' | 'outside' | string;
+  in_scope: boolean;
+}
+
+export interface ProvenanceCharacterDetail {
+  summary: ProvenanceCharacterSummary;
+  entries: ProvenanceEntry[];
+  lineage_links: ProvenanceLineageLink[];
+  disclosure: string[];
+}

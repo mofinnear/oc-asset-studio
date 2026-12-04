@@ -19,6 +19,10 @@ import type {
   WorldLocationItem,
   WorldSummary,
   CharacterWorldContext,
+  ProvenanceOverview,
+  ProvenanceSession,
+  ProvenanceCharacterSummary,
+  ProvenanceCharacterDetail,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -64,6 +68,10 @@ export const api = {
     body: { from_character_id: number; to_character_id: number; relation_label: string; note?: string; color?: string }
   ) => request<{ ok: boolean; id: number }>(`/api/worlds/${worldId}/relations`, { method: 'POST', body: JSON.stringify(body) }),
   deleteWorldRelation: (relId: number) => request<{ ok: boolean }>(`/api/worlds/relations/${relId}`, { method: 'DELETE' }),
+  getProvenanceOverview: () => request<ProvenanceOverview>('/api/provenance/overview'),
+  getProvenanceSessions: () => request<ProvenanceSession[]>('/api/provenance/sessions'),
+  getProvenanceCharacters: () => request<ProvenanceCharacterSummary[]>('/api/provenance/characters'),
+  getProvenanceCharacterDetail: (id: number) => request<ProvenanceCharacterDetail>(`/api/provenance/characters/${id}`),
   getTags: () => request<TagItem[]>('/api/tags'),
   createTag: (name: string, color?: string, group_name?: string) =>
     request<{ ok: boolean; id: number; name: string }>('/api/tags', {

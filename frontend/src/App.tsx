@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Bot, FolderTree, GitBranch, Globe, Images, Inbox, Layers, MapPin, Plus, Puzzle, RefreshCw } from 'lucide-react';
+import { Bot, FileCheck2, FolderTree, GitBranch, Globe, Images, Inbox, Layers, MapPin, Plus, Puzzle, RefreshCw } from 'lucide-react';
 import { api } from './api';
 import { AgentDrawer } from './components/AgentDrawer';
 import { BridgeExplorerView } from './components/BridgeExplorerView';
 import { IngestPackView } from './components/IngestPackView';
 import { LibraryView } from './components/LibraryView';
 import { LineageWorkbench } from './components/LineageWorkbench';
+import { ProvenanceView } from './components/ProvenanceView';
 import { RosterView } from './components/RosterView';
 import { ScenesHubView } from './components/ScenesHubView';
 import { TemplateHubView } from './components/TemplateHubView';
@@ -20,7 +21,7 @@ import type {
   WorkspaceTemplate,
 } from './types';
 
-type Tab = 'bridge' | 'library' | 'hub' | 'lineage' | 'ingest';
+type Tab = 'bridge' | 'library' | 'hub' | 'lineage' | 'provenance' | 'ingest';
 
 export default function App() {
   const [lang, setLang] = useState<Lang>(detectInitialLang);
@@ -200,6 +201,9 @@ export default function App() {
           <button className={`nav-tab ${tab === 'lineage' ? 'active' : ''}`} onClick={() => setTab('lineage')}>
             <GitBranch size={13} /> {t(lang, 'nav_lineage')}
           </button>
+          <button className={`nav-tab ${tab === 'provenance' ? 'active' : ''}`} onClick={() => setTab('provenance')}>
+            <FileCheck2 size={13} /> 创作过程档案
+          </button>
           <button className={`nav-tab ${tab === 'ingest' ? 'active' : ''}`} onClick={() => setTab('ingest')}>
             <Inbox size={13} /> {t(lang, 'nav_ingest')}
           </button>
@@ -372,6 +376,9 @@ export default function App() {
             }}
             onNotify={notify}
           />
+        )}
+        {tab === 'provenance' && (
+          <ProvenanceView onOpenLineage={openLineage} onNotify={notify} />
         )}
         {tab === 'ingest' && (
           <IngestPackView characters={characters} onNotify={notify} onRefreshAll={refreshCore} />

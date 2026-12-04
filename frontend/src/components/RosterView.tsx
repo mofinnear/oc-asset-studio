@@ -29,9 +29,13 @@ export const RosterView: React.FC<Props> = ({ characters, onOpenLineage, onNotif
     onNotify(`已复制${label}`);
   };
 
+  const cleanMd = (s: string) => s.replace(/\*\*(.+?)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
+
   if (selected) {
-    const sheets = charAssets.filter((a) => a.asset_type === 'sheet').sort((a, b) => a.version_num - b.version_num);
-    const scenes = charAssets.filter((a) => a.asset_type !== 'sheet');
+    // Deduplicate by asset id so cards never appear twice
+    const uniqueAssets = Array.from(new Map(charAssets.map((a) => [a.id, a])).values());
+    const sheets = uniqueAssets.filter((a) => a.asset_type === 'sheet').sort((a, b) => a.version_num - b.version_num);
+    const scenes = uniqueAssets.filter((a) => a.asset_type !== 'sheet');
 
     return (
       <div className="scroll-area" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -99,26 +103,26 @@ export const RosterView: React.FC<Props> = ({ characters, onOpenLineage, onNotif
               {selected.visual_hooks && (
                 <div>
                   <b style={{ color: 'var(--accent)' }}>视觉记忆点：</b>
-                  {selected.visual_hooks}
+                  {cleanMd(selected.visual_hooks)}
                 </div>
               )}
               {selected.outfit && (
                 <div>
                   <b style={{ color: 'var(--accent-2)' }}>常服穿搭：</b>
-                  {selected.outfit}
+                  {cleanMd(selected.outfit)}
                 </div>
               )}
               {selected.scene_fit && (
                 <div>
                   <b style={{ color: 'var(--final)' }}>适配场景：</b>
-                  {selected.scene_fit}
+                  {cleanMd(selected.scene_fit)}
                 </div>
               )}
             </div>
 
             <div className="section-box" style={{ flex: 1 }}>
               <div className="section-label">
-                <span>锁定基线 Prompt（Codex 复用）</span>
+                <span>锁定基线 Prompt（生图参考）</span>
                 {selected.baseline_prompt && (
                   <button
                     className="btn btn-sm"
@@ -185,7 +189,7 @@ export const RosterView: React.FC<Props> = ({ characters, onOpenLineage, onNotif
           </div>
           {scenes.length === 0 ? (
             <div style={{ color: 'var(--text-dim)', padding: '12px 0' }}>
-              该角色暂未关联场景壁纸，可前往「入库认领」批量关联或交给 Codex 传入定妆表生成新场景。
+              该角色暂未关联场景壁纸，可前往「归集与入库」批量关联或直接拖拽素材到此角色分组。
             </div>
           ) : (
             <div className="grid-cards">
@@ -239,10 +243,16 @@ export const RosterView: React.FC<Props> = ({ characters, onOpenLineage, onNotif
                 <div style={{ padding: 36, textAlign: 'center', color: 'var(--text-dim)' }}>待绑定定妆表</div>
               )}
               <div className="thumb-badges">
-                <span className="chip chip-accent">#{c.code}</span>
+                <span className="chip chip-accent" style={{ background: 'rgba(10,12,18,0.82)', color: '#67e8f9', borderColor: 'rgba(103,232,249,0.45)', backdropFilter: 'blur(4px)' }}>
+                  #{c.code}
+                </span>
                 <div className="thumb-badges-group">
-                  <span className="chip">定妆 {c.sheet_count}</span>
-                  <span className="chip chip-violet">场景 {c.wallpaper_count}</span>
+                  <span className="chip" style={{ background: 'rgba(10,12,18,0.82)', color: '#e2e8f0', borderColor: 'rgba(255,255,255,0.2)', backdropFilter: 'blur(4px)' }}>
+                    定妆 {c.sheet_count}
+                  </span>
+                  <span className="chip chip-violet" style={{ background: 'rgba(10,12,18,0.82)', color: '#c4b5fd', borderColor: 'rgba(167,139,250,0.45)', backdropFilter: 'blur(4px)' }}>
+                    场景 {c.wallpaper_count}
+                  </span>
                 </div>
               </div>
             </div>

@@ -189,22 +189,37 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
       {/* E2EE Cloud Sync Card */}
       <div className="section-box">
         <div className="section-label">
-          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }} title="底层加密算法：Argon2id 密钥派生 + XChaCha20-Poly1305 AEAD">
             <ShieldCheck size={14} color="var(--final)" />
-            端到端加密云同步（Argon2id + XChaCha20-Poly1305 · 零知识本地加密）
+            端到端零知识加密云同步（仅上传密文）
           </span>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px 1.6fr 1fr 1fr auto', gap: 6 }}>
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: syncKind === 'folder' ? '1fr 165px 2fr auto' : '1fr 150px 1.6fr 1fr 1fr auto',
+            gap: 6,
+          }}
+        >
           <input className="input" placeholder="目标名称（如 iCloud / 坚果云）" value={syncName} onChange={(e) => setSyncName(e.target.value)} />
           <select className="select" value={syncKind} onChange={(e) => setSyncKind(e.target.value)}>
             <option value="folder">同步文件夹 (iCloud/云盘)</option>
             <option value="webdav">WebDAV (NAS/坚果云)</option>
             <option value="http_s3">S3 / HTTP 网关</option>
           </select>
-          <input className="input mono" placeholder="本地云盘路径 或 WebDAV/S3 URL" value={syncEndpoint} onChange={(e) => setSyncEndpoint(e.target.value)} />
-          <input className="input" placeholder="用户名 (可选)" value={syncUser} onChange={(e) => setSyncUser(e.target.value)} />
-          <input className="input" type="password" placeholder="密码/Token (可选)" value={syncSecret} onChange={(e) => setSyncSecret(e.target.value)} />
+          <input
+            className="input mono"
+            placeholder={syncKind === 'folder' ? '本地同步文件夹路径（如 iCloud Drive 目录）' : 'WebDAV 或 S3 网关 URL'}
+            value={syncEndpoint}
+            onChange={(e) => setSyncEndpoint(e.target.value)}
+          />
+          {syncKind !== 'folder' && (
+            <>
+              <input className="input" placeholder="用户名" value={syncUser} onChange={(e) => setSyncUser(e.target.value)} />
+              <input className="input" type="password" placeholder="密码 / Token" value={syncSecret} onChange={(e) => setSyncSecret(e.target.value)} />
+            </>
+          )}
           <button
             className="btn btn-sm"
             onClick={async () => {
@@ -377,8 +392,8 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
                   onClick={() => toggleSelect(a.id)}
                   style={{ cursor: 'pointer' }}
                 >
-                  <div className="thumb-wrap">
-                    <img src={a.thumb_url} alt={a.filename} loading="lazy" />
+                  <div className="thumb-wrap" style={{ height: 108, aspectRatio: '16 / 10' }}>
+                    <img src={a.thumb_url} alt={a.filename} loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                   </div>
                   <div className="card-body" style={{ padding: 6 }}>
                     <div className="card-title" style={{ fontSize: 11 }}>{a.filename}</div>
@@ -393,7 +408,7 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
         {/* Build Pack Bridge */}
         <div className="section-box">
           <div className="section-label">
-            <span>一键 4K 多端壁纸打包（直连 build_pack.py）</span>
+            <span>一键 4K 多端壁纸打包导出</span>
             <button className="btn btn-sm" onClick={loadData}>刷新状态</button>
           </div>
 

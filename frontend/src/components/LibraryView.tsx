@@ -710,8 +710,21 @@ export const LibraryView: React.FC<Props> = ({
 
   const handleTileClick = (item: AssetItem, e: React.MouseEvent) => {
     if (e.metaKey || e.ctrlKey) {
-      toggleCheck(item.id);
+      setCheckedIds((prev) => {
+        // Finder/Bridge/Eagle muscle memory: if user focused item A then ⌘+clicks item B, include A automatically
+        const seed = prev.length === 0 && activeId && activeId !== item.id ? [activeId] : prev;
+        return seed.includes(item.id) ? seed.filter((x) => x !== item.id) : [...seed, item.id];
+      });
       return;
+    }
+    if (e.shiftKey && activeId) {
+      const i1 = items.findIndex((x) => x.id === activeId);
+      const i2 = items.findIndex((x) => x.id === item.id);
+      if (i1 >= 0 && i2 >= 0) {
+        const [s, en] = i1 < i2 ? [i1, i2] : [i2, i1];
+        setCheckedIds(items.slice(s, en + 1).map((x) => x.id));
+        return;
+      }
     }
     loadDetail(item.id);
   };
@@ -1326,7 +1339,7 @@ export const LibraryView: React.FC<Props> = ({
               {showLeftSidebar ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
             </button>
 
-            <div style={{ position: 'relative', width: 260, maxWidth: '45%' }}>
+            <div style={{ position: 'relative', flex: '1 1 220px', maxWidth: 320, minWidth: 180 }}>
               <Search size={13} style={{ position: 'absolute', left: 10, top: 8, color: 'var(--text-dim)' }} />
               <input
                 ref={searchRef}
@@ -1338,8 +1351,22 @@ export const LibraryView: React.FC<Props> = ({
               />
             </div>
 
+            <select
+              className="select"
+              style={{ padding: '4px 8px', fontSize: 12, flexShrink: 0 }}
+              value={sort}
+              onChange={(e) => setSort(e.target.value)}
+              title="排序方式"
+            >
+              <option value="default">推荐排序</option>
+              <option value="newest">最新优先</option>
+              <option value="rating">高星优先</option>
+              <option value="name">名称 A→Z</option>
+              <option value="size">大尺寸优先</option>
+            </select>
+
             {/* Single Clean Filter Popover */}
-            <div className="popover-anchor">
+            <div className="popover-anchor" style={{ flexShrink: 0 }}>
               <button
                 className={`btn btn-sm ${showFilterPopover || activeFilterCount > 0 ? 'active' : ''}`}
                 style={{
@@ -1673,8 +1700,12 @@ export const LibraryView: React.FC<Props> = ({
                       <span>{a.filename}</span>
                     </td>
                     <td className="mono" style={{ padding: '6px 10px', color: 'var(--text-muted)' }}>{a.width}×{a.height}</td>
-                    <td style={{ padding: '6px 10px', color: 'var(--text-dim)' }}>{a.media_kind}</td>
-                    <td style={{ padding: '6px 10px', color: a.status === 'final' ? 'var(--final)' : 'var(--text-dim)' }}>{a.status}</td>
+                    <td style={{ padding: '6px 10px', color: 'var(--text-dim)' }}>
+                      {({ image: '图片', video: '视频', audio: '音频', document: '文档', vector: '矢量', model3d: '3D', cad: 'CAD' } as Record<string, string>)[a.media_kind] || a.media_kind}
+                    </td>
+                    <td style={{ padding: '6px 10px', color: a.status === 'final' ? 'var(--final)' : 'var(--text-dim)' }}>
+                      {a.status === 'final' ? '定稿' : a.status === 'candidate' ? '候选' : '草稿'}
+                    </td>
                     <td style={{ padding: '6px 10px', color: 'var(--warn)' }}>{a.rating > 0 ? '★'.repeat(a.rating) : '-'}</td>
                     <td style={{ padding: '6px 10px', color: 'var(--accent)' }}>{a.tags.map((t) => `#${t.name}`).join(' ') || '-'}</td>
                   </tr>
@@ -2374,10 +2405,71 @@ export const LibraryView: React.FC<Props> = ({
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <b>{lightboxAsset.filename}</b>
               <span className="chip">{lightboxAsset.width}×{lightboxAsset.height}</span>
-              {lightboxAsset.status === 'final' && <span className="chip chip-final">定稿</span>}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 2 }} title="快捷评分 (1-5)">
+                {[1, 2, 3, 4, 5].map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={async () => {
+                      const next = s === lightboxAsset.rating ? 0 : s;
+                      const d = await api.updateAsset(lightboxAsset.id, { rating: next });
+                      setDetail(d);
+                      loadAssets();
+                    }}
+                    style={{
+                      border: 'none',
+                      background: 'transparent',
+                      cursor: 'pointer',
+                      padding: '0 1px',
+                      fontSize: 15,
+                      color: s <= lightboxAsset.rating ? '#fbbf24' : '#475569',
+                    }}
+                  >
+                    ★
+                  </button>
+                ))}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5 }} title="颜色标签 (6-9 / 0清除)">
+                {BRIDGE_COLOR_LABELS.map((c) => (
+                  <button
+                    key={c.key}
+                    type="button"
+                    title={c.name}
+                    onClick={async () => {
+                      const next = lightboxAsset.color_label === c.key ? '' : c.key;
+                      const d = await api.updateAsset(lightboxAsset.id, { color_label: next });
+                      setDetail(d);
+                      loadAssets();
+                    }}
+                    style={{
+                      width: 13,
+                      height: 13,
+                      borderRadius: '50%',
+                      background: c.hex,
+                      border: lightboxAsset.color_label === c.key ? '2px solid #fff' : 'none',
+                      opacity: lightboxAsset.color_label === c.key ? 1 : 0.45,
+                      cursor: 'pointer',
+                      padding: 0,
+                    }}
+                  />
+                ))}
+              </div>
+              <button
+                className={`btn btn-sm ${lightboxAsset.status === 'final' ? 'btn-primary' : ''}`}
+                style={{ padding: '2px 8px', fontSize: 11 }}
+                onClick={async () => {
+                  const next = lightboxAsset.status === 'final' ? 'draft' : 'final';
+                  const d = await api.updateAsset(lightboxAsset.id, { status: next });
+                  setDetail(d);
+                  loadAssets();
+                  onRefreshAll();
+                }}
+              >
+                {lightboxAsset.status === 'final' ? '★ 定稿' : '设为定稿'}
+              </button>
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>←/→ 切图 · 1-5 打星 · F 定稿 · Esc 退出</span>
+              <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>←/→ 切图 · 1-5 打星 · 6-9 标色 · F 定稿 · Esc 退出</span>
               <button
                 className="btn btn-primary btn-sm"
                 onClick={() => {

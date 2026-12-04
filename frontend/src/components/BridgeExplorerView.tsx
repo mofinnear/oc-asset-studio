@@ -435,6 +435,30 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
       {showLeft && (
         <aside className="dam-sidebar">
           <div className="sidebar-section">
+            <div className="sidebar-heading">当前目录子文件夹 ({folders.length})</div>
+            {folders.length === 0 ? (
+              <div style={{ padding: '4px 10px', fontSize: 11, color: 'var(--text-dim)' }}>无子目录</div>
+            ) : (
+              <div style={{ maxHeight: 200, overflowY: 'auto' }}>
+                {folders.map((f) => (
+                  <button
+                    key={f.path}
+                    className="sidebar-item"
+                    onClick={() => navigateTo(f.path)}
+                    onContextMenu={(e) => openFolderCtx(f, e)}
+                    title={f.path}
+                  >
+                    <span className="sidebar-item-left">
+                      <Folder size={13} color="var(--accent-2)" />
+                      <span className="sidebar-item-label">{f.name}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="sidebar-section">
             <div className="sidebar-heading">{t(lang, 'pinned')}</div>
             {PINNED_DEFAULTS.map((p) => (
               <button

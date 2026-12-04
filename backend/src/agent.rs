@@ -9,7 +9,7 @@ use std::process::Command;
 use crate::config::{thumb_dir, SAFE_RM_BIN};
 use crate::db::{
     get_provider_with_secret, get_summary, list_characters, list_collections, list_tags, open_conn,
-    query_assets, rebuild_fts, utc_now_iso, AssetFilter,
+    query_assets, sync_fts_for_asset, sync_fts_for_assets, utc_now_iso, AssetFilter,
 };
 use crate::models::{AgentChatMessage, AgentChatResp, AgentToolTrace};
 
@@ -120,7 +120,7 @@ pub fn stage_assets_for_deletion(
         }));
     }
 
-    rebuild_fts(&conn)?;
+    sync_fts_for_assets(&conn, asset_ids)?;
     Ok(json!({
         "ok": true,
         "staged_count": staged.len(),
@@ -170,7 +170,7 @@ pub fn restore_pending_delete(pending_id: i64) -> Result<Value> {
         "UPDATE assets SET is_removed = 0, primary_path = ?1, updated_at = ?2 WHERE id = ?3",
         params![orig_path, now, asset_id],
     )?;
-    rebuild_fts(&conn)?;
+    sync_fts_for_asset(&conn, asset_id)?;
 
     Ok(json!({
         "ok": true,
@@ -378,7 +378,7 @@ pub fn execute_tool(name: &str, args: &Value, actor: &str) -> Result<(Value, Str
                     }
                 }
             }
-            rebuild_fts(&conn)?;
+            sync_fts_for_assets(&conn, &asset_ids)?;
             let summary = format!("对 {} 项资产{}标签 [{}]", asset_ids.len(), if action == "remove" { "移除" } else { "添加" }, tag_names.join(", "));
             Ok((json!({ "ok": true, "updated_assets": asset_ids.len(), "tags": tag_names }), summary))
         }
@@ -440,7 +440,7 @@ pub fn execute_tool(name: &str, args: &Value, actor: &str) -> Result<(Value, Str
                     }
                 }
             }
-            rebuild_fts(&conn)?;
+            sync_fts_for_assets(&conn, &asset_ids)?;
             let summary = format!("批量更新 {} 项资产属性", asset_ids.len());
             Ok((json!({ "ok": true, "updated": asset_ids.len() }), summary))
         }
@@ -831,7 +831,7 @@ pub async fn vision_tag_asset(
             )?;
             inserted.push(clean);
         }
-        rebuild_fts(&conn)?;
+        sync_fts_for_asset(&conn, asset_id)?;
         Ok(inserted)
     })
     .await??;

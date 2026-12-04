@@ -429,7 +429,8 @@ pub async fn push_encrypted_sync(profile_id: i64, passphrase: String) -> Result<
         tokio::task::spawn_blocking(move || load_profile_secret(profile_id)).await??;
     let snap = tokio::task::spawn_blocking(build_metadata_snapshot).await??;
     let plaintext = serde_json::to_vec(&snap)?;
-    let encrypted = encrypt_blob(&plaintext, &passphrase)?;
+    let pass_enc = passphrase.clone();
+    let encrypted = tokio::task::spawn_blocking(move || encrypt_blob(&plaintext, &pass_enc)).await??;
     let enc_bytes = encrypted.len();
 
     let target_desc = match kind.as_str() {
@@ -437,7 +438,9 @@ pub async fn push_encrypted_sync(profile_id: i64, passphrase: String) -> Result<
             let dir = PathBuf::from(&endpoint);
             fs::create_dir_all(&dir)?;
             let file_path = dir.join("asset-studio-vault.studio-sync.enc");
-            fs::write(&file_path, &encrypted)?;
+            let tmp_path = dir.join("asset-studio-vault.studio-sync.enc.tmp");
+            fs::write(&tmp_path, &encrypted)?;
+            fs::rename(&tmp_path, &file_path)?;
             file_path.to_string_lossy().to_string()
         }
         "webdav" | "http_s3" => {
@@ -520,7 +523,8 @@ pub async fn pull_encrypted_sync(profile_id: i64, passphrase: String) -> Result<
         _ => bail!("不支持的同步类型: {}", kind),
     };
 
-    let plaintext = decrypt_blob(&encrypted, &passphrase)?;
+    let pass_dec = passphrase.clone();
+    let plaintext = tokio::task::spawn_blocking(move || decrypt_blob(&encrypted, &pass_dec)).await??;
     let snap: Value = serde_json::from_slice(&plaintext)?;
     let merge_res = tokio::task::spawn_blocking(move || apply_metadata_snapshot(&snap)).await??;
 
@@ -535,4 +539,29 @@ pub async fn pull_encrypted_sync(profile_id: i64, passphrase: String) -> Result<
     .await;
 
     Ok(merge_res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_e2ee_roundtrip_and_tamper_rejection() {
+        let secret_msg = b"{\"assets\":[{\"sha256\":\"abc123\",\"rating\":5}]}";
+        let blob = encrypt_blob(secret_msg, "StrongPassphrase!2026").expect("encrypt");
+        assert_ne!(blob, secret_msg);
+
+        // Correct passphrase decrypts identically
+        let plain = decrypt_blob(&blob, "StrongPassphrase!2026").expect("decrypt");
+        assert_eq!(plain, secret_msg);
+
+        // Wrong passphrase must fail
+        assert!(decrypt_blob(&blob, "WrongPassphrase!").is_err());
+
+        // 1-byte tamper in ciphertext must fail AEAD authentication
+        let mut tampered = blob.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(decrypt_blob(&tampered, "StrongPassphrase!2026").is_err());
+    }
 }

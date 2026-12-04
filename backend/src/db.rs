@@ -64,11 +64,13 @@ CREATE TABLE IF NOT EXISTS assets (
     height INTEGER NOT NULL DEFAULT 0,
     aspect_ratio TEXT NOT NULL DEFAULT '',
     file_size INTEGER NOT NULL DEFAULT 0,
+    media_kind TEXT NOT NULL DEFAULT 'image',
     asset_type TEXT NOT NULL DEFAULT 'wallpaper',
     style_line TEXT NOT NULL DEFAULT 'cel-anime',
     engine TEXT NOT NULL DEFAULT 'codex',
     status TEXT NOT NULL DEFAULT 'draft',
     rating INTEGER NOT NULL DEFAULT 0,
+    color_label TEXT NOT NULL DEFAULT '',
     stack_key TEXT NOT NULL DEFAULT '',
     version_num INTEGER NOT NULL DEFAULT 1,
     iteration_note TEXT NOT NULL DEFAULT '',
@@ -244,7 +246,6 @@ CREATE INDEX IF NOT EXISTS idx_ai_tags_name ON asset_ai_tags(name);
 
 CREATE INDEX IF NOT EXISTS idx_assets_perf_newest ON assets(is_removed, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_assets_perf_default ON assets(is_removed, status, rating DESC, version_num DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_assets_media_kind ON assets(is_removed, media_kind);
 CREATE INDEX IF NOT EXISTS idx_color_buckets_key ON asset_color_buckets(bucket_key);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
@@ -269,6 +270,10 @@ CREATE INDEX IF NOT EXISTS idx_collection_assets_col ON collection_assets(collec
 
 pub fn init_db() -> Result<()> {
     let conn = open_conn()?;
+    init_db_on_conn(&conn)
+}
+
+pub fn init_db_on_conn(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
     let has_media_kind: bool = conn
         .prepare("PRAGMA table_info(assets)")?
@@ -295,8 +300,13 @@ pub fn init_db() -> Result<()> {
         conn.execute("ALTER TABLE asset_aliases ADD COLUMN mtime_secs INTEGER NOT NULL DEFAULT 0", [])?;
         conn.execute("ALTER TABLE asset_aliases ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0", [])?;
     }
-    seed_starter_taxonomy(&conn)?;
-    backfill_color_buckets_if_empty(&conn)?;
+    // Create indexes on migrated columns AFTER migrations so fresh & legacy DBs both succeed cleanly
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_assets_media_kind ON assets(is_removed, media_kind);
+         CREATE INDEX IF NOT EXISTS idx_assets_color_label ON assets(is_removed, color_label);",
+    )?;
+    seed_starter_taxonomy(conn)?;
+    backfill_color_buckets_if_empty(conn)?;
     Ok(())
 }
 
@@ -555,6 +565,63 @@ pub fn rebuild_fts(conn: &Connection) -> Result<()> {
     )?;
     for row in rows {
         ins.execute(params![row.0, row.1, row.2, row.3, row.4, row.5, row.6])?;
+    }
+    Ok(())
+}
+
+/// O(1) incremental FTS5 sync for a single asset (safe for 10M+ row libraries).
+pub fn sync_fts_for_asset(conn: &Connection, asset_id: i64) -> Result<()> {
+    conn.execute("DELETE FROM assets_fts WHERE asset_id = ?1", [asset_id])?;
+    let row: Option<(i64, String, String, String, String, String, String)> = conn
+        .query_row(
+            r#"
+            SELECT
+                a.id,
+                a.filename,
+                a.folder_name,
+                a.stack_key,
+                a.iteration_note,
+                COALESCE(GROUP_CONCAT(DISTINCT p.prompt_text), ''),
+                COALESCE(GROUP_CONCAT(DISTINCT c.name_zh || ' ' || c.slug), '')
+                    || ' ' || COALESCE(GROUP_CONCAT(DISTINCT t.name), '')
+                    || ' ' || COALESCE(GROUP_CONCAT(DISTINCT ait.name), '')
+            FROM assets a
+            LEFT JOIN prompt_records p ON p.asset_id = a.id
+            LEFT JOIN asset_characters ac ON ac.asset_id = a.id
+            LEFT JOIN characters c ON c.id = ac.character_id
+            LEFT JOIN asset_tags atg ON atg.asset_id = a.id
+            LEFT JOIN tags t ON t.id = atg.tag_id
+            LEFT JOIN asset_ai_tags ait ON ait.asset_id = a.id
+            WHERE a.id = ?1 AND a.is_removed = 0
+            GROUP BY a.id
+            "#,
+            [asset_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .ok();
+    if let Some(r) = row {
+        conn.execute(
+            "INSERT INTO assets_fts (asset_id, filename, folder_name, stack_key, iteration_note, prompt_text, character_names) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![r.0, r.1, r.2, r.3, r.4, r.5, r.6],
+        )?;
+    }
+    Ok(())
+}
+
+/// O(k) incremental FTS5 sync for a batch of asset IDs.
+pub fn sync_fts_for_assets(conn: &Connection, asset_ids: &[i64]) -> Result<()> {
+    for &id in asset_ids {
+        sync_fts_for_asset(conn, id)?;
     }
     Ok(())
 }
@@ -961,15 +1028,150 @@ fn load_stack_counts(conn: &Connection) -> Result<HashMap<String, i64>> {
     Ok(map)
 }
 
+/// O(page_size) batch hydration of characters/tags/ai_tags/collections/stack_count ONLY for visible page items.
+fn hydrate_asset_relations(conn: &Connection, items: &mut [AssetItem]) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = items.iter().map(|i| i.id).collect();
+    let ph = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let id_params: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|i| i as &dyn rusqlite::ToSql).collect();
+
+    let mut chars_map: HashMap<i64, Vec<CharacterBrief>> = HashMap::new();
+    {
+        let sql = format!(
+            "SELECT ac.asset_id, c.id, c.code, c.slug, c.name_zh, c.name_en
+             FROM asset_characters ac JOIN characters c ON c.id = ac.character_id
+             WHERE ac.asset_id IN ({}) ORDER BY c.code ASC, c.id ASC",
+            ph
+        );
+        let mut st = conn.prepare(&sql)?;
+        for row in st
+            .query_map(id_params.as_slice(), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    CharacterBrief {
+                        id: r.get(1)?,
+                        code: r.get(2)?,
+                        slug: r.get(3)?,
+                        name_zh: r.get(4)?,
+                        name_en: r.get(5)?,
+                    },
+                ))
+            })?
+            .flatten()
+        {
+            chars_map.entry(row.0).or_default().push(row.1);
+        }
+    }
+
+    let mut tags_map: HashMap<i64, Vec<TagBrief>> = HashMap::new();
+    {
+        let sql = format!(
+            "SELECT atg.asset_id, t.id, t.name, t.color
+             FROM asset_tags atg JOIN tags t ON t.id = atg.tag_id
+             WHERE atg.asset_id IN ({}) ORDER BY t.name ASC",
+            ph
+        );
+        let mut st = conn.prepare(&sql)?;
+        for row in st
+            .query_map(id_params.as_slice(), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    TagBrief {
+                        id: r.get(1)?,
+                        name: r.get(2)?,
+                        color: r.get(3)?,
+                    },
+                ))
+            })?
+            .flatten()
+        {
+            tags_map.entry(row.0).or_default().push(row.1);
+        }
+    }
+
+    let mut ai_tags_map: HashMap<i64, Vec<AiTagItem>> = HashMap::new();
+    {
+        let sql = format!(
+            "SELECT id, asset_id, name, confidence, status, model_name
+             FROM asset_ai_tags WHERE asset_id IN ({})
+             ORDER BY (status = 'verified') DESC, confidence DESC, id ASC",
+            ph
+        );
+        let mut st = conn.prepare(&sql)?;
+        for row in st
+            .query_map(id_params.as_slice(), |r| {
+                Ok(AiTagItem {
+                    id: r.get(0)?,
+                    asset_id: r.get(1)?,
+                    name: r.get(2)?,
+                    confidence: r.get(3)?,
+                    status: r.get(4)?,
+                    model_name: r.get(5)?,
+                })
+            })?
+            .flatten()
+        {
+            ai_tags_map.entry(row.asset_id).or_default().push(row);
+        }
+    }
+
+    let mut cols_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    {
+        let sql = format!(
+            "SELECT asset_id, collection_id FROM collection_assets WHERE asset_id IN ({})",
+            ph
+        );
+        let mut st = conn.prepare(&sql)?;
+        for row in st
+            .query_map(id_params.as_slice(), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+            .flatten()
+        {
+            cols_map.entry(row.0).or_default().push(row.1);
+        }
+    }
+
+    let stack_keys: Vec<String> = items
+        .iter()
+        .map(|i| i.stack_key.clone())
+        .filter(|s| !s.is_empty())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut stack_counts: HashMap<String, i64> = HashMap::new();
+    if !stack_keys.is_empty() {
+        let sph = stack_keys.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sp: Vec<&dyn rusqlite::ToSql> = stack_keys.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let sql = format!(
+            "SELECT stack_key, COUNT(*) FROM assets WHERE is_removed = 0 AND stack_key IN ({}) GROUP BY stack_key",
+            sph
+        );
+        let mut st = conn.prepare(&sql)?;
+        for row in st
+            .query_map(sp.as_slice(), |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .flatten()
+        {
+            stack_counts.insert(row.0, row.1);
+        }
+    }
+
+    for item in items.iter_mut() {
+        item.characters = chars_map.remove(&item.id).unwrap_or_default();
+        item.tags = tags_map.remove(&item.id).unwrap_or_default();
+        item.ai_tags = ai_tags_map.remove(&item.id).unwrap_or_default();
+        item.collection_ids = cols_map.remove(&item.id).unwrap_or_default();
+        if !item.stack_key.is_empty() {
+            item.stack_count = *stack_counts.get(&item.stack_key).unwrap_or(&1);
+        }
+    }
+    Ok(())
+}
+
 pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetItem>> {
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    let chars_map = load_asset_chars_map(conn)?;
-    let tags_map = load_asset_tags_map(conn)?;
-    let ai_tags_map = load_asset_ai_tags_map(conn)?;
-    let cols_map = load_asset_collections_map(conn)?;
-    let stack_counts = load_stack_counts(conn)?;
     let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let sql = format!(
         r#"
@@ -991,17 +1193,11 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
     );
     let mut stmt = conn.prepare(&sql)?;
     let params_vec: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|i| i as &dyn rusqlite::ToSql).collect();
-    let rows = stmt
+    let mut rows: Vec<AssetItem> = stmt
         .query_map(params_vec.as_slice(), |r| {
             let id: i64 = r.get(0)?;
             let colors_str: String = r.get(17)?;
             let thumb_rel: String = r.get(18)?;
-            let stack_key: String = r.get(14)?;
-            let stack_count = if stack_key.is_empty() {
-                1
-            } else {
-                *stack_counts.get(&stack_key).unwrap_or(&1)
-            };
             Ok(AssetItem {
                 id,
                 sha256: r.get(1)?,
@@ -1019,9 +1215,9 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
                 status: r.get(12)?,
                 rating: r.get(13)?,
                 color_label: r.get(23)?,
-                stack_key,
+                stack_key: r.get(14)?,
                 version_num: r.get(15)?,
-                stack_count,
+                stack_count: 1,
                 iteration_note: r.get(16)?,
                 dominant_colors: serde_json::from_str(&colors_str).unwrap_or_default(),
                 thumb_url: format!("/media/thumb/{}", thumb_rel),
@@ -1029,14 +1225,15 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
                 created_at: r.get(19)?,
                 alias_count: r.get(20)?,
                 has_prompt: r.get::<_, i64>(21)? > 0,
-                characters: chars_map.get(&id).cloned().unwrap_or_default(),
-                tags: tags_map.get(&id).cloned().unwrap_or_default(),
-                ai_tags: ai_tags_map.get(&id).cloned().unwrap_or_default(),
-                collection_ids: cols_map.get(&id).cloned().unwrap_or_default(),
+                characters: vec![],
+                tags: vec![],
+                ai_tags: vec![],
+                collection_ids: vec![],
             })
         })?
         .filter_map(|x| x.ok())
         .collect();
+    hydrate_asset_relations(conn, &mut rows)?;
     Ok(rows)
 }
 
@@ -1065,12 +1262,6 @@ pub struct AssetFilter {
 }
 
 pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<AssetItem>, i64)> {
-    let chars_map = load_asset_chars_map(conn)?;
-    let tags_map = load_asset_tags_map(conn)?;
-    let ai_tags_map = load_asset_ai_tags_map(conn)?;
-    let cols_map = load_asset_collections_map(conn)?;
-    let stack_counts = load_stack_counts(conn)?;
-
     let mut where_clauses = vec!["a.is_removed = 0".to_string()];
     let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -1259,12 +1450,6 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
             let id: i64 = r.get(0)?;
             let colors_str: String = r.get(17)?;
             let thumb_rel: String = r.get(18)?;
-            let stack_key: String = r.get(14)?;
-            let stack_count = if stack_key.is_empty() {
-                1
-            } else {
-                *stack_counts.get(&stack_key).unwrap_or(&1)
-            };
             Ok(AssetItem {
                 id,
                 sha256: r.get(1)?,
@@ -1282,9 +1467,9 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
                 status: r.get(12)?,
                 rating: r.get(13)?,
                 color_label: r.get(23)?,
-                stack_key,
+                stack_key: r.get(14)?,
                 version_num: r.get(15)?,
-                stack_count,
+                stack_count: 1,
                 iteration_note: r.get(16)?,
                 dominant_colors: serde_json::from_str(&colors_str).unwrap_or_default(),
                 thumb_url: format!("/media/thumb/{}", thumb_rel),
@@ -1292,10 +1477,10 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
                 created_at: r.get(19)?,
                 alias_count: r.get(20)?,
                 has_prompt: r.get::<_, i64>(21)? > 0,
-                characters: chars_map.get(&id).cloned().unwrap_or_default(),
-                tags: tags_map.get(&id).cloned().unwrap_or_default(),
-                ai_tags: ai_tags_map.get(&id).cloned().unwrap_or_default(),
-                collection_ids: cols_map.get(&id).cloned().unwrap_or_default(),
+                characters: vec![],
+                tags: vec![],
+                ai_tags: vec![],
+                collection_ids: vec![],
             })
         })?
         .filter_map(|x| x.ok())
@@ -1336,13 +1521,16 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
     }
 
     if use_sql_pagination {
+        hydrate_asset_relations(conn, &mut all_items)?;
         return Ok((all_items, sql_total));
     }
 
     let total = all_items.len() as i64;
     let start = (offset as usize).min(all_items.len());
     let end = (start + limit as usize).min(all_items.len());
-    Ok((all_items[start..end].to_vec(), total))
+    let mut page = all_items[start..end].to_vec();
+    hydrate_asset_relations(conn, &mut page)?;
+    Ok((page, total))
 }
 
 pub fn get_asset_detail(conn: &Connection, asset_id: i64) -> Result<Option<AssetDetail>> {
@@ -1606,4 +1794,51 @@ pub fn list_template_entities(conn: &Connection, slug: &str) -> Result<Vec<Templ
         .filter_map(|x| x.ok())
         .collect();
     Ok(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fresh_init_db_incremental_fts_and_paged_query() {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        // Must NOT crash on fresh DB (previously failed with `no such column: media_kind`)
+        init_db_on_conn(&conn).expect("init_db_on_conn on fresh DB");
+
+        let now = utc_now_iso();
+        conn.execute(
+            "INSERT INTO assets (sha256, primary_path, filename, folder_name, media_kind, status, rating, color_label, created_at, updated_at)
+             VALUES ('sha_test_1', '/tmp/hero_01.png', 'hero_01.png', 'shots', 'image', 'final', 5, 'green', ?1, ?1)",
+            [&now],
+        )
+        .expect("insert asset");
+        let aid = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO asset_ai_tags (asset_id, name, confidence, status, model_name, created_at)
+             VALUES (?1, 'cyberpunk_neon', 0.95, 'verified', 'test', ?2)",
+            params![aid, &now],
+        )
+        .expect("insert ai tag");
+
+        // O(1) incremental FTS sync
+        sync_fts_for_asset(&conn, aid).expect("sync_fts_for_asset");
+
+        // Query by FTS + color_label using paged hydration
+        let filter = AssetFilter {
+            q: Some("cyberpunk_neon".to_string()),
+            color_label: Some("green".to_string()),
+            limit: 20,
+            offset: 0,
+            ..Default::default()
+        };
+        let (items, total) = query_assets(&conn, &filter).expect("query_assets");
+        assert_eq!(total, 1);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].filename, "hero_01.png");
+        assert_eq!(items[0].color_label, "green");
+        assert_eq!(items[0].ai_tags.len(), 1);
+        assert_eq!(items[0].ai_tags[0].name, "cyberpunk_neon");
+    }
 }

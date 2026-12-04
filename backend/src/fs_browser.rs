@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agent::stage_assets_for_deletion;
 use crate::config::{thumb_dir, SAFE_RM_BIN};
-use crate::db::{open_conn, rebuild_fts, utc_now_iso};
+use crate::db::{open_conn, sync_fts_for_asset, sync_fts_for_assets, utc_now_iso};
 use crate::scanner::ensure_single_file_indexed;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -445,21 +445,24 @@ pub fn reveal_path_in_os(path_str: &str) {
     }
 }
 
-/// Cross-platform "Open file with system default application"
+/// Cross-platform "Open file with system default application" (safe: no shell command interpolation!)
 pub fn open_path_with_os(path_str: &str) {
+    let target = PathBuf::from(path_str.trim());
+    if !target.exists() {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(path_str).spawn();
+        let _ = std::process::Command::new("open").arg(&target).spawn();
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", path_str])
-            .spawn();
+        // Use explorer directly (never `cmd /C start`) to prevent shell metacharacter injection
+        let _ = std::process::Command::new("explorer").arg(&target).spawn();
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("xdg-open").arg(path_str).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
     }
 }
 
@@ -547,7 +550,7 @@ pub fn annotate_fs_file(req: FsAnnotateReq) -> Result<serde_json::Value> {
             }
         }
     }
-    rebuild_fts(&conn)?;
+    sync_fts_for_asset(&conn, asset_id)?;
 
     let mut manifest_updated = false;
     if let Some(parent) = target.parent() {
@@ -579,21 +582,30 @@ pub fn stage_delete_fs_file(path_str: &str, reason: &str) -> Result<serde_json::
         );
         let trash_path = safe_move_to_trash(&target, &safe_reason)?;
 
-        // Mark any indexed assets under this folder as removed
+        // Mark any indexed assets under this folder as removed (escaped LIKE prefix)
         let conn = open_conn()?;
-        let prefix_unix = format!("{}/", target_str.trim_end_matches('/'));
-        let prefix_win = format!("{}\\", target_str.trim_end_matches('\\'));
-        let like_unix = format!("{}%", prefix_unix);
-        let like_win = format!("{}%", prefix_win);
+        let escape_like = |s: &str| s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let like_unix = format!("{}%", escape_like(&format!("{}/", target_str.trim_end_matches('/'))));
+        let like_win = format!("{}%", escape_like(&format!("{}\\", target_str.trim_end_matches('\\'))));
+        let affected_ids: Vec<i64> = {
+            let mut st = conn.prepare(
+                "SELECT id FROM assets WHERE primary_path LIKE ?1 ESCAPE '\\' OR primary_path LIKE ?2 ESCAPE '\\'",
+            )?;
+            let ids = st
+                .query_map(params![like_unix, like_win], |r| r.get::<_, i64>(0))?
+                .filter_map(|x| x.ok())
+                .collect();
+            ids
+        };
         let _ = conn.execute(
-            "UPDATE asset_aliases SET exists_on_disk = 0 WHERE file_path LIKE ?1 OR file_path LIKE ?2",
+            "UPDATE asset_aliases SET exists_on_disk = 0 WHERE file_path LIKE ?1 ESCAPE '\\' OR file_path LIKE ?2 ESCAPE '\\'",
             params![like_unix, like_win],
         );
         let _ = conn.execute(
-            "UPDATE assets SET is_removed = 1, updated_at = ?3 WHERE primary_path LIKE ?1 OR primary_path LIKE ?2",
+            "UPDATE assets SET is_removed = 1, updated_at = ?3 WHERE primary_path LIKE ?1 ESCAPE '\\' OR primary_path LIKE ?2 ESCAPE '\\'",
             params![like_unix, like_win, utc_now_iso()],
         );
-        let _ = rebuild_fts(&conn);
+        let _ = sync_fts_for_assets(&conn, &affected_ids);
         return Ok(serde_json::json!({
             "ok": true,
             "is_dir": true,
@@ -688,8 +700,12 @@ fn sync_db_path_change(old_path: &Path, new_path: &Path, is_dir: bool) -> Result
     let conn = open_conn()?;
     let now = utc_now_iso();
     let mut updated = 0usize;
+    let mut affected_ids: Vec<i64> = Vec::new();
 
     if !is_dir {
+        if let Ok(aid) = conn.query_row::<i64, _, _>("SELECT id FROM assets WHERE primary_path = ?1", [&old_str], |r| r.get(0)) {
+            affected_ids.push(aid);
+        }
         updated += conn.execute(
             "UPDATE assets SET primary_path = ?1, filename = ?2, folder_name = ?3, updated_at = ?4 WHERE primary_path = ?5",
             params![new_str, new_name, new_folder_name, now, old_str],
@@ -703,10 +719,14 @@ fn sync_db_path_change(old_path: &Path, new_path: &Path, is_dir: bool) -> Result
     } else {
         let old_prefix = format!("{}/", old_str.trim_end_matches('/'));
         let new_prefix = format!("{}/", new_str.trim_end_matches('/'));
-        let like_pat = format!("{}%", old_prefix);
+        let escaped_prefix = old_prefix
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let like_pat = format!("{}%", escaped_prefix);
 
         let asset_rows: Vec<(i64, String)> = {
-            let mut st = conn.prepare("SELECT id, primary_path FROM assets WHERE primary_path LIKE ?1")?;
+            let mut st = conn.prepare("SELECT id, primary_path FROM assets WHERE primary_path LIKE ?1 ESCAPE '\\'")?;
             let rows = st
                 .query_map([&like_pat], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
                 .filter_map(|r| r.ok())
@@ -716,6 +736,7 @@ fn sync_db_path_change(old_path: &Path, new_path: &Path, is_dir: bool) -> Result
         for (aid, p) in asset_rows {
             if let Some(rest) = p.strip_prefix(&old_prefix) {
                 let np = format!("{}{}", new_prefix, rest);
+                affected_ids.push(aid);
                 updated += conn.execute(
                     "UPDATE assets SET primary_path = ?1, updated_at = ?2 WHERE id = ?3",
                     params![np, now, aid],
@@ -724,7 +745,7 @@ fn sync_db_path_change(old_path: &Path, new_path: &Path, is_dir: bool) -> Result
         }
 
         let alias_rows: Vec<(i64, String)> = {
-            let mut st = conn.prepare("SELECT id, file_path FROM asset_aliases WHERE file_path LIKE ?1")?;
+            let mut st = conn.prepare("SELECT id, file_path FROM asset_aliases WHERE file_path LIKE ?1 ESCAPE '\\'")?;
             let rows = st
                 .query_map([&like_pat], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
                 .filter_map(|r| r.ok())
@@ -748,8 +769,8 @@ fn sync_db_path_change(old_path: &Path, new_path: &Path, is_dir: bool) -> Result
         );
     }
 
-    if updated > 0 {
-        let _ = rebuild_fts(&conn);
+    if !affected_ids.is_empty() {
+        let _ = sync_fts_for_assets(&conn, &affected_ids);
     }
     Ok(updated)
 }
@@ -954,6 +975,24 @@ pub fn batch_rename_fs_entries(items: &[BatchRenameItem]) -> Result<serde_json::
         "renamed": renamed,
         "errors": errors
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_safe_filename_security() {
+        assert!(validate_safe_filename("character_01.png").is_ok());
+        assert!(validate_safe_filename("角色设定图.webp").is_ok());
+        assert!(validate_safe_filename("").is_err());
+        assert!(validate_safe_filename("..").is_err());
+        assert!(validate_safe_filename("../etc/passwd").is_err());
+        assert!(validate_safe_filename("foo/bar.png").is_err());
+        assert!(validate_safe_filename("foo\\bar.png").is_err());
+        assert!(validate_safe_filename("._appledouble.png").is_err());
+        assert!(validate_safe_filename("bad:name*.png").is_err());
+    }
 }
 
 #[derive(Debug, Clone)]

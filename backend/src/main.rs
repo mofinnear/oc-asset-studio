@@ -1,6 +1,7 @@
 use axum::{
-    extract::{Path as AxumPath, Query},
-    http::{header, StatusCode},
+    extract::{Path as AxumPath, Query, Request},
+    http::{header, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
     Json, Router,
@@ -16,7 +17,7 @@ use oc_asset_studio::db::{
     get_asset_detail, get_lineage_graph, get_summary, init_db, list_agent_providers,
     list_ai_tags_summary, list_characters, list_collections, list_packs, list_pending_deletes,
     list_scan_roots, list_tags, list_template_entities, list_workspace_templates, open_conn,
-    query_assets, rebuild_fts, utc_now_iso, AssetFilter,
+    query_assets, sync_fts_for_asset, sync_fts_for_assets, utc_now_iso, AssetFilter,
 };
 use oc_asset_studio::fs_browser::{
     add_folder_to_library, annotate_fs_file, batch_rename_fs_entries, browse_directory,
@@ -42,7 +43,7 @@ use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tokio::process::Command;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 fn err_resp(code: StatusCode, msg: impl ToString) -> Response {
@@ -197,7 +198,7 @@ async fn api_update_asset(AxumPath(id): AxumPath<i64>, Json(req): Json<UpdateAss
                 conn.execute("INSERT OR IGNORE INTO collection_assets (collection_id, asset_id, sort_order, added_at) VALUES (?1, ?2, 0, ?3)", params![cid, id, now])?;
             }
         }
-        rebuild_fts(&conn)?;
+        sync_fts_for_asset(&conn, id)?;
         get_asset_detail(&conn, id)
     })
     .await
@@ -225,7 +226,7 @@ async fn api_add_prompt(AxumPath(id): AxumPath<i64>, Json(req): Json<AddPromptRe
                 now
             ],
         )?;
-        rebuild_fts(&conn)?;
+        sync_fts_for_asset(&conn, id)?;
         get_asset_detail(&conn, id)
     })
     .await
@@ -315,7 +316,7 @@ async fn api_safe_remove(AxumPath(id): AxumPath<i64>, Json(req): Json<SafeRemove
             )?;
             conn.execute("UPDATE assets SET primary_path = ?1, updated_at = ?2 WHERE id = ?3", params![next_primary, now, id])?;
         }
-        rebuild_fts(&conn)?;
+        sync_fts_for_asset(&conn, id)?;
         Ok(())
     })
     .await;
@@ -387,7 +388,7 @@ async fn api_batch_claim(Json(req): Json<BatchClaimReq>) -> Response {
         let conn = open_conn()?;
         let now = utc_now_iso();
         let count = req.asset_ids.len();
-        for aid in req.asset_ids {
+        for &aid in &req.asset_ids {
             if let Some(ref cids) = req.character_ids {
                 for cid in cids {
                     conn.execute(
@@ -432,7 +433,7 @@ async fn api_batch_claim(Json(req): Json<BatchClaimReq>) -> Response {
                 }
             }
         }
-        rebuild_fts(&conn)?;
+        sync_fts_for_assets(&conn, &req.asset_ids)?;
         Ok(count)
     })
     .await
@@ -638,7 +639,7 @@ async fn media_thumb(AxumPath(name): AxumPath<String>) -> Response {
     }
 }
 
-async fn media_raw(AxumPath(id): AxumPath<i64>) -> Response {
+async fn media_raw(AxumPath(id): AxumPath<i64>, req: Request) -> Response {
     let path_res = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
         let conn = open_conn()?;
         let p: String = conn.query_row("SELECT primary_path FROM assets WHERE id = ?1", [id], |r| r.get(0))?;
@@ -651,33 +652,11 @@ async fn media_raw(AxumPath(id): AxumPath<i64>) -> Response {
         _ => return err_resp(StatusCode::NOT_FOUND, "资产不存在"),
     };
     let path = PathBuf::from(&path_str);
-    let mime = match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        "mp4" | "m4v" => "video/mp4",
-        "mov" => "video/quicktime",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "flac" => "audio/flac",
-        "m4a" => "audio/mp4",
-        "ogg" => "audio/ogg",
-        "pdf" => "application/pdf",
-        _ => "application/octet-stream",
-    };
-
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, mime),
-                (header::CACHE_CONTROL, "public, max-age=3600"),
-            ],
-            bytes,
-        )
-            .into_response(),
+    if !path.is_file() {
+        return err_resp(StatusCode::NOT_FOUND, "原图文件已不存在");
+    }
+    match ServeFile::new(&path).try_call(req).await {
+        Ok(resp) => resp.into_response(),
         Err(_) => err_resp(StatusCode::NOT_FOUND, "原图文件已不存在"),
     }
 }
@@ -723,8 +702,13 @@ async fn api_create_tag(Json(req): Json<CreateTagReq>) -> Response {
 async fn api_delete_tag(AxumPath(id): AxumPath<i64>) -> Response {
     match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let conn = open_conn()?;
+        let affected_ids: Vec<i64> = {
+            let mut st = conn.prepare("SELECT asset_id FROM asset_tags WHERE tag_id = ?1")?;
+            let ids = st.query_map([id], |r| r.get::<_, i64>(0))?.filter_map(|x| x.ok()).collect();
+            ids
+        };
         conn.execute("DELETE FROM tags WHERE id = ?1", [id])?;
-        rebuild_fts(&conn)?;
+        sync_fts_for_assets(&conn, &affected_ids)?;
         Ok(())
     })
     .await
@@ -926,6 +910,7 @@ async fn api_batch_update(Json(req): Json<BatchUpdateReq>) -> Response {
         let conn = open_conn()?;
         let now = utc_now_iso();
         let n = req.asset_ids.len();
+        let synced_ids = req.asset_ids.clone();
         for aid in req.asset_ids {
             if let Some(ref tids) = req.add_tag_ids {
                 for tid in tids {
@@ -976,7 +961,7 @@ async fn api_batch_update(Json(req): Json<BatchUpdateReq>) -> Response {
                 }
             }
         }
-        rebuild_fts(&conn)?;
+        sync_fts_for_assets(&conn, &synced_ids)?;
         Ok(n)
     })
     .await
@@ -1044,43 +1029,13 @@ async fn api_fs_thumb(Query(q): Query<FsPathQuery>) -> Response {
     }
 }
 
-async fn api_fs_raw(Query(q): Query<FsPathQuery>) -> Response {
+async fn api_fs_raw(Query(q): Query<FsPathQuery>, req: Request) -> Response {
     let path = PathBuf::from(&q.path);
     if !path.is_file() {
         return err_resp(StatusCode::NOT_FOUND, "文件不存在");
     }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        "mp4" | "m4v" => "video/mp4",
-        "mov" => "video/quicktime",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "flac" => "audio/flac",
-        "m4a" => "audio/mp4",
-        "ogg" => "audio/ogg",
-        "pdf" => "application/pdf",
-        "md" | "txt" | "json" | "yaml" | "yml" | "csv" => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    };
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, mime),
-                (header::CACHE_CONTROL, "public, max-age=300"),
-            ],
-            bytes,
-        )
-            .into_response(),
+    match ServeFile::new(&path).try_call(req).await {
+        Ok(resp) => resp.into_response(),
         Err(_) => err_resp(StatusCode::NOT_FOUND, "无法读取文件"),
     }
 }
@@ -1754,7 +1709,7 @@ async fn api_add_ai_tag(AxumPath(asset_id): AxumPath<i64>, Json(req): Json<AddAi
             params![asset_id, name],
             |r| r.get(0),
         )?;
-        rebuild_fts(&conn)?;
+        sync_fts_for_asset(&conn, asset_id)?;
         Ok(json!({ "ok": true, "id": id }))
     })
     .await
@@ -1768,6 +1723,9 @@ async fn api_add_ai_tag(AxumPath(asset_id): AxumPath<i64>, Json(req): Json<AddAi
 async fn api_update_ai_tag(AxumPath(id): AxumPath<i64>, Json(req): Json<UpdateAiTagReq>) -> Response {
     match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let conn = open_conn()?;
+        let asset_id: Option<i64> = conn
+            .query_row("SELECT asset_id FROM asset_ai_tags WHERE id=?1", [id], |r| r.get(0))
+            .ok();
         if let Some(ref name) = req.name {
             let clean = name.trim();
             if !clean.is_empty() {
@@ -1779,7 +1737,9 @@ async fn api_update_ai_tag(AxumPath(id): AxumPath<i64>, Json(req): Json<UpdateAi
                 conn.execute("UPDATE asset_ai_tags SET status=?1 WHERE id=?2", params![st, id])?;
             }
         }
-        rebuild_fts(&conn)?;
+        if let Some(aid) = asset_id {
+            sync_fts_for_asset(&conn, aid)?;
+        }
         Ok(())
     })
     .await
@@ -1793,8 +1753,13 @@ async fn api_update_ai_tag(AxumPath(id): AxumPath<i64>, Json(req): Json<UpdateAi
 async fn api_delete_ai_tag(AxumPath(id): AxumPath<i64>) -> Response {
     match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let conn = open_conn()?;
+        let asset_id: Option<i64> = conn
+            .query_row("SELECT asset_id FROM asset_ai_tags WHERE id=?1", [id], |r| r.get(0))
+            .ok();
         conn.execute("DELETE FROM asset_ai_tags WHERE id=?1", [id])?;
-        rebuild_fts(&conn)?;
+        if let Some(aid) = asset_id {
+            sync_fts_for_asset(&conn, aid)?;
+        }
         Ok(())
     })
     .await
@@ -1824,7 +1789,7 @@ async fn api_promote_ai_tag(AxumPath(id): AxumPath<i64>) -> Response {
             params![asset_id, tag_id],
         )?;
         conn.execute("UPDATE asset_ai_tags SET status='verified' WHERE id=?1", [id])?;
-        rebuild_fts(&conn)?;
+        sync_fts_for_asset(&conn, asset_id)?;
         Ok(json!({ "ok": true, "tag_id": tag_id, "name": name }))
     })
     .await
@@ -1835,14 +1800,42 @@ async fn api_promote_ai_tag(AxumPath(id): AxumPath<i64>) -> Response {
     }
 }
 
+fn is_allowed_local_origin(origin: &str) -> bool {
+    let o = origin.trim();
+    o.starts_with("http://127.0.0.1:")
+        || o.starts_with("http://localhost:")
+        || o == "http://127.0.0.1"
+        || o == "http://localhost"
+}
+
+/// Security middleware: blocks any cross-origin browser request from external websites (CSRF / local RCE defense).
+async fn local_origin_guard(req: Request, next: Next) -> Response {
+    if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if !is_allowed_local_origin(origin) {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                format!("安全拦截：拒绝来自外部来源 ({}) 的跨域访问", origin),
+            );
+        }
+    }
+    next.run(req).await
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_db()?;
 
+    let p = port();
+    let allowed_origins = [
+        HeaderValue::from_str(&format!("http://127.0.0.1:{}", p))?,
+        HeaderValue::from_str(&format!("http://localhost:{}", p))?,
+        HeaderValue::from_static("http://127.0.0.1:5173"),
+        HeaderValue::from_static("http://localhost:5173"),
+    ];
     let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_origin(AllowOrigin::list(allowed_origins))
+        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, header::ACCEPT]);
 
     let mut app = Router::new()
         .route("/api/summary", get(api_summary))
@@ -1921,6 +1914,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/sync/pull", post(api_sync_pull))
         .route("/media/thumb/{name}", get(media_thumb))
         .route("/media/raw/{id}", get(media_raw))
+        .layer(middleware::from_fn(local_origin_guard))
         .layer(cors);
 
     let dist = dist_dir();

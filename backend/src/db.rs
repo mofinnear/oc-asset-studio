@@ -248,6 +248,7 @@ CREATE INDEX IF NOT EXISTS idx_ai_tags_name ON asset_ai_tags(name);
 CREATE TABLE IF NOT EXISTS worlds (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
+    world_line_code TEXT NOT NULL DEFAULT '',
     era TEXT NOT NULL DEFAULT '',
     environment_desc TEXT NOT NULL DEFAULT '',
     art_direction TEXT NOT NULL DEFAULT '',
@@ -364,6 +365,14 @@ pub fn init_db_on_conn(conn: &Connection) -> Result<()> {
         .any(|col| col == "world_line_code");
     if !has_loc_wl {
         conn.execute("ALTER TABLE world_locations ADD COLUMN world_line_code TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    let has_world_wl: bool = conn
+        .prepare("PRAGMA table_info(worlds)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|x| x.ok())
+        .any(|col| col == "world_line_code");
+    if !has_world_wl {
+        conn.execute("ALTER TABLE worlds ADD COLUMN world_line_code TEXT NOT NULL DEFAULT ''", [])?;
     }
     // Create indexes on migrated columns AFTER migrations so fresh & legacy DBs both succeed cleanly
     conn.execute_batch(

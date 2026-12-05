@@ -357,6 +357,46 @@ fn infer_version_and_stack(path: &Path, asset_type: &str, matched_slugs: &[Strin
     (key.chars().take(64).collect(), vnum)
 }
 
+/// 汉字/CJK 判定（用于中文名边界检查）。
+fn is_cjk_char(c: char) -> bool {
+    let cp = c as u32;
+    (0x4E00..=0x9FFF).contains(&cp)      // CJK 统一表意文字
+        || (0x3400..=0x4DBF).contains(&cp) // 扩展 A
+        || (0xF900..=0xFAFF).contains(&cp) // 兼容表意文字
+        || (0x3040..=0x30FF).contains(&cp) // 日文假名
+        || (0xAC00..=0xD7AF).contains(&cp) // 韩文音节
+}
+
+/// 中文角色名命中判定。
+///
+/// 旧实现是裸子串包含（`combined_raw.contains(&compact_zh)`），会把「光」「空」「春」
+/// 这类单字名命中到任意含该字的目录名或文件名（例如父目录 `16-逢魔微光`），
+/// 从而把场景图/主题图错误归属到角色名下。改为：
+///   1) 中文名去除空格后至少 2 个字符（单字名不参与中文名匹配）；
+///   2) 命中处前后相邻字符不得为汉字（避免 `流星` 命中 `流星海滩`）。
+/// 罗马名 slug 仍按原有的边界锚定规则匹配，不受影响。
+fn zh_name_hit_bounded(compact_zh: &str, combined_raw: &str) -> bool {
+    let needle: Vec<char> = compact_zh.chars().collect();
+    if needle.len() < 2 {
+        return false;
+    }
+    let hay: Vec<char> = combined_raw.chars().collect();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    for i in 0..=(hay.len() - needle.len()) {
+        if hay[i..i + needle.len()] != needle[..] {
+            continue;
+        }
+        let prev_ok = i == 0 || !is_cjk_char(hay[i - 1]);
+        let next_ok = i + needle.len() == hay.len() || !is_cjk_char(hay[i + needle.len()]);
+        if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
+}
+
 fn detect_characters(path: &Path, char_lookup: &[(i64, String, String)]) -> Vec<i64> {
     let fname = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let parent = path
@@ -374,7 +414,7 @@ fn detect_characters(path: &Path, char_lookup: &[(i64, String, String)]) -> Vec<
         let slug_hit = Regex::new(&pat)
             .map(|re| re.is_match(&combined_lower))
             .unwrap_or(false);
-        if slug_hit || (!compact_zh.is_empty() && combined_raw.contains(&compact_zh)) {
+        if slug_hit || zh_name_hit_bounded(&compact_zh, &combined_raw) {
             matched.push(*cid);
         }
     }
@@ -1212,4 +1252,64 @@ pub fn ensure_single_file_indexed(path: &Path) -> Result<i64> {
     )?;
     rebuild_fts(&conn)?;
     Ok(aid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(path: &str, lookup: &[(i64, String, String)]) -> Vec<i64> {
+        detect_characters(Path::new(path), lookup)
+    }
+
+    /// 中文名单字名不得命中（避免 `16-逢魔微光` 之类父目录把场景图绑到角色「光」）。
+    #[test]
+    fn test_zh_single_char_name_does_not_match() {
+        let lookup = vec![
+            (1i64, "hikari".to_string(), "光".to_string()),
+            (2i64, "sora".to_string(), "空".to_string()),
+        ];
+        assert!(ids("/x/16-逢魔微光/SC-43-twilight-seawall-first-lamp.png", &lookup).is_empty());
+        assert!(ids(
+            "/x/2026-12-02-流萤低调聚光丰润定稿-codex/02-流萤-浅水镜面斜光独舞.png",
+            &lookup
+        )
+        .is_empty());
+    }
+
+    /// 中文名需成词（至少 2 字）且左右不得紧邻其它汉字。
+    #[test]
+    fn test_zh_name_requires_cjk_boundary() {
+        let lookup = vec![(1i64, "ryusei".to_string(), "流星".to_string())];
+        // 「流星海滩」是场景名，不应命中角色「流星」
+        assert!(ids(
+            "/x/日漫二次元二十连-收官百图-2026-12-03/18-流星海滩-赤足踏浪少女.png",
+            &lookup
+        )
+        .is_empty());
+        // 独立的「流星」应命中
+        assert_eq!(
+            ids("/x/批次/01-流星-星空.png", &lookup),
+            vec![1i64]
+        );
+    }
+
+    /// 多字中文名的正常命中不受影响（角色编号-名字-场景 的既有命名）。
+    #[test]
+    fn test_zh_name_still_matches() {
+        let lookup = vec![(1i64, "nagi".to_string(), "苍井 凪".to_string())];
+        assert_eq!(
+            ids("/x/2026-11-30-场景版v2-AB-Krea2/01-苍井凪-02-天台举相机.png", &lookup),
+            vec![1i64]
+        );
+    }
+
+    /// 罗马名 slug 仍按边界锚定匹配（NN-slug.png 立绘）。
+    #[test]
+    fn test_slug_still_matches() {
+        let lookup = vec![(1i64, "hayato".to_string(), "林 阳向".to_string())];
+        assert_eq!(ids("/x/01-萌系主角定妆表/48-hayato.png", &lookup), vec![1i64]);
+        // 子串不匹配：chinatown 不应命中 hina
+        assert!(ids("/x/scene-chinatown.png", &lookup).is_empty());
+    }
 }

@@ -399,17 +399,27 @@ pub fn library_html(conn: &Connection) -> Result<String> {
         prompt_covered += s.prompt_covered;
         lineage_covered += s.lineage_covered;
     }
+    let library_asset_total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM assets WHERE is_removed = 0", [], |r| r.get(0))
+        .unwrap_or(0);
+    let library_coverage_percent = if library_asset_total > 0 {
+        (assets as f64 / library_asset_total as f64) * 100.0
+    } else {
+        0.0
+    };
     html.push_str(&format!(
         "<div class='card'><div class='grid'>\
          <div class='kv'><div class='k'>原创角色</div><div class='v'>{}</div></div>\
-         <div class='kv'><div class='k'>过程稿</div><div class='v'>{}</div></div>\
+         <div class='kv'><div class='k'>已归档过程稿 / 全库资产</div><div class='v'>{} / {} ({:.1}%)</div></div>\
          <div class='kv'><div class='k'>创作批次</div><div class='v'>{}</div></div>\
-         <div class='kv'><div class='k'>提示词可查证</div><div class='v'>{} / {}</div></div>\
-         <div class='kv'><div class='k'>谱系可查证</div><div class='v'>{} / {}</div></div>\
-         <div class='kv'><div class='k'>证据加权覆盖率</div><div class='v'>{:.1}%</div></div>\
+         <div class='kv'><div class='k'>提示词可查证（已归档子集）</div><div class='v'>{} / {}</div></div>\
+         <div class='kv'><div class='k'>谱系可查证（已归档子集）</div><div class='v'>{} / {}</div></div>\
+         <div class='kv'><div class='k'>子集证据加权覆盖率</div><div class='v'>{:.1}%</div></div>\
          </div><div style='margin-top:14px'>{}</div></div>",
         summaries.len(),
         assets,
+        library_asset_total,
+        library_coverage_percent,
         sessions.len(),
         prompt_covered,
         assets,

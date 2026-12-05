@@ -603,27 +603,43 @@ export const ProvenanceView: React.FC<Props> = ({ onOpenLineage, onNotify }) => 
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>全集可追溯档案</div>
         </div>
         <div className="section-box" style={{ gap: 4 }}>
-          <div style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>归档过程稿条目</div>
-          <div style={{ fontSize: 24, fontWeight: 700, color: '#fff' }}>{overview.asset_total}</div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>全库过程覆盖率</div>
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+            <span
+              style={{
+                fontSize: 24,
+                fontWeight: 700,
+                color: overview.library_coverage_percent < 20 ? '#fbbf24' : '#34d399',
+              }}
+            >
+              {overview.library_coverage_percent.toFixed(1)}%
+            </span>
+            <span className="mono" style={{ fontSize: 12, color: 'var(--text-dim)' }}>
+              {overview.assets_with_process} / {overview.library_asset_total}
+            </span>
+          </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            探索 {overview.stages.explore} · 候选 {overview.stages.candidate} · 入选 {overview.stages.selected}
+            已归档 {overview.assets_with_process} 条（探索 {overview.stages.explore} · 候选 {overview.stages.candidate} · 入选 {overview.stages.selected}）
           </div>
         </div>
         <div className="section-box" style={{ gap: 4 }}>
           <div style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>创作批次</div>
           <div style={{ fontSize: 24, fontWeight: 700, color: 'var(--accent-2)' }}>{overview.session_count}</div>
-          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>提示词覆盖 {overview.prompt_covered} 项</div>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>提示词覆盖 {overview.prompt_covered} / {overview.assets_with_process} 项</div>
         </div>
         <div className="section-box" style={{ gap: 4 }}>
-          <div style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>加权证据覆盖率</div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>已归档子集证据覆盖率</div>
           <div style={{ fontSize: 24, fontWeight: 700, color: '#34d399' }}>
             {overview.evidence_coverage_percent.toFixed(1)}%
+          </div>
+          <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+            仅统计已归档 {overview.assets_with_process} 条子集（非全库）
           </div>
           <EvidenceTriBar
             full={overview.evidence.full}
             partial={overview.evidence.partial}
             none={overview.evidence.none}
-            total={overview.asset_total}
+            total={overview.assets_with_process}
           />
         </div>
       </div>

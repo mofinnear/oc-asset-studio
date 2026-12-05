@@ -1139,9 +1139,19 @@ pub fn library_overview(conn: &Connection) -> Result<serde_json::Value> {
         assets += s.asset_total;
         prompt_covered += s.prompt_covered;
     }
+    let library_asset_total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM assets WHERE is_removed = 0", [], |r| r.get(0))
+        .unwrap_or(0);
+    let library_coverage_percent = if library_asset_total > 0 {
+        (assets as f64 / library_asset_total as f64) * 100.0
+    } else {
+        0.0
+    };
     Ok(serde_json::json!({
         "character_count": summaries.len(),
-        "asset_total": assets,
+        "assets_with_process": assets,
+        "library_asset_total": library_asset_total,
+        "library_coverage_percent": library_coverage_percent,
         "session_count": sessions.len(),
         "stages": stages,
         "evidence": evidence,

@@ -347,7 +347,9 @@ export interface ProvenanceEvidenceCounts {
 
 export interface ProvenanceOverview {
   character_count: number;
-  asset_total: number;
+  assets_with_process: number;
+  library_asset_total: number;
+  library_coverage_percent: number;
   session_count: number;
   stages: ProvenanceStageCounts;
   evidence: ProvenanceEvidenceCounts;

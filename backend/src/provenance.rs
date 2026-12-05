@@ -1103,7 +1103,11 @@ pub fn character_detail(conn: &Connection, character_id: i64) -> Result<Option<C
 /// 全部角色的档案摘要。
 pub fn character_summaries(conn: &Connection) -> Result<Vec<CharacterProvenanceSummary>> {
     let ids: Vec<i64> = {
-        let mut stmt = conn.prepare("SELECT id FROM characters ORDER BY code")?;
+        // code 是文本列，库内既有零填充 '01'..'47' 也有 '48'..'197'，
+        // 文本排序会把 '100' 排到 '48' 前面；统一按数值排序，code 文本作为次级键保证确定性。
+        let mut stmt = conn.prepare(
+            "SELECT id FROM characters ORDER BY CAST(code AS INTEGER) ASC, code ASC, id ASC",
+        )?;
         let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
         let mut v = Vec::new();
         for r in rows {

@@ -1043,7 +1043,7 @@ pub fn list_characters(conn: &Connection) -> Result<Vec<CharacterItem>> {
             (SELECT COUNT(*) FROM asset_characters ac JOIN assets a ON a.id = ac.asset_id WHERE ac.character_id = c.id AND a.is_removed = 0) AS total_assets
         FROM characters c
         LEFT JOIN assets ca ON ca.id = c.canonical_asset_id
-        ORDER BY c.code ASC, c.id ASC
+        ORDER BY CAST(c.code AS INTEGER) ASC, c.code ASC, c.id ASC
         "#,
     )?;
     let rows = stmt
@@ -1084,7 +1084,7 @@ fn load_asset_chars_map(conn: &Connection) -> Result<HashMap<i64, Vec<CharacterB
         SELECT ac.asset_id, c.id, c.code, c.slug, c.name_zh, c.name_en
         FROM asset_characters ac
         JOIN characters c ON c.id = ac.character_id
-        ORDER BY c.code ASC, c.id ASC
+        ORDER BY CAST(c.code AS INTEGER) ASC, c.code ASC, c.id ASC
         "#,
     )?;
     let mut map: HashMap<i64, Vec<CharacterBrief>> = HashMap::new();
@@ -1134,7 +1134,7 @@ fn hydrate_asset_relations(conn: &Connection, items: &mut [AssetItem]) -> Result
         let sql = format!(
             "SELECT ac.asset_id, c.id, c.code, c.slug, c.name_zh, c.name_en
              FROM asset_characters ac JOIN characters c ON c.id = ac.character_id
-             WHERE ac.asset_id IN ({}) ORDER BY c.code ASC, c.id ASC",
+             WHERE ac.asset_id IN ({}) ORDER BY CAST(c.code AS INTEGER) ASC, c.code ASC, c.id ASC",
             ph
         );
         let mut st = conn.prepare(&sql)?;

@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""
+OC Asset Studio 源头旁车记账工具 (studio-log)
+
+用途：在生图/修图/导出脚本落盘图片的同时，原子写入同前缀 `<stem>.asset.json` 旁车文件，
+使 `backend/src/scanner.rs` (`read_sidecar`) 在扫描/入库时自动写入 `prompt_records` 与
+`lineage_edges`，从源头消除“零旁车 / 仅文件指纹”问题。
+
+诚实红线：
+- 上游未返回 seed 时必须留空 `""`（严禁编造或用时间戳替代）。
+- 无真实迭代说明时 `note` 必须留空 `""`（严禁填写“正常生成”等空话）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sidecar_path_for(image_path: Path) -> Path:
+    """Matches Rust `path.with_extension("asset.json")` in backend/src/scanner.rs:172."""
+    return image_path.with_suffix(".asset.json")
+
+
+def atomic_write_json(target: Path, payload: dict) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".studio-log-", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def trigger_quick_index(folder: Path, studio_url: str) -> dict:
+    url = f"{studio_url.rstrip('/')}/api/fs/quick-index"
+    body = json.dumps({"path": str(folder)}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="studio-log",
+        description="Write `<stem>.asset.json` provenance sidecar alongside a generated image.",
+    )
+    p.add_argument("--image", required=True, help="Absolute or relative path to the image file.")
+    p.add_argument("--prompt", default="", help="Exact generation prompt used.")
+    p.add_argument("--prompt-file", default="", help="Read prompt text from a UTF-8 file.")
+    p.add_argument("--negative-prompt", default="", help="Exact negative prompt (if any).")
+    p.add_argument("--model", default="", help="Generator / model identifier (e.g. codex-image-gen).")
+    p.add_argument(
+        "--seed",
+        default="",
+        help="Exact seed returned by upstream; leave empty if upstream does not return a seed.",
+    )
+    p.add_argument("--parent-path", default="", help="Absolute path to parent iteration image (evolved_from).")
+    p.add_argument(
+        "--ref-path",
+        action="append",
+        default=[],
+        help="Absolute path to reference image (ref_character); may be passed multiple times.",
+    )
+    p.add_argument("--note", default="", help="Real iteration note; leave empty if none.")
+    p.add_argument("--session", default="", help="Optional creation session / batch slug.")
+    p.add_argument(
+        "--stage",
+        default="",
+        choices=["", "explore", "candidate", "selected", "discarded"],
+        help="Optional explicit process stage.",
+    )
+    p.add_argument(
+        "--index",
+        action="store_true",
+        help="After writing sidecar, call POST /api/fs/quick-index on the image's parent folder.",
+    )
+    p.add_argument(
+        "--studio-url",
+        default=os.environ.get("OC_STUDIO_URL", "http://127.0.0.1:8788"),
+        help="Asset Studio base URL when --index is set (default: http://127.0.0.1:8788).",
+    )
+    p.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Overwrite existing .asset.json if present (default: fail safely).",
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    image_path = Path(args.image).expanduser().resolve()
+    if not image_path.is_file():
+        print(f"[studio-log] ERROR: image not found: {image_path}", file=sys.stderr)
+        return 2
+
+    prompt = args.prompt.strip()
+    if args.prompt_file:
+        prompt = Path(args.prompt_file).expanduser().read_text(encoding="utf-8").strip()
+
+    if not prompt and not args.parent_path and not args.ref_path:
+        print(
+            "[studio-log] ERROR: must provide at least --prompt/--prompt-file, --parent-path, or --ref-path.",
+            file=sys.stderr,
+        )
+        return 2
+
+    sc_path = sidecar_path_for(image_path)
+    if sc_path.exists() and not args.overwrite:
+        print(f"[studio-log] ERROR: sidecar already exists (pass --overwrite to replace): {sc_path}", file=sys.stderr)
+        return 3
+
+    parent_path = str(Path(args.parent_path).expanduser().resolve()) if args.parent_path.strip() else ""
+    ref_paths = [str(Path(r).expanduser().resolve()) for r in args.ref_path if r.strip()]
+
+    payload = {
+        "schema_version": 1,
+        "recorded_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "image_path": str(image_path),
+        "image_sha256": sha256_file(image_path),
+        "prompt": prompt,
+        "negative_prompt": args.negative_prompt.strip(),
+        "model": args.model.strip(),
+        "seed": args.seed.strip(),
+        "parent_path": parent_path,
+        "ref_paths": ref_paths,
+        "note": args.note.strip(),
+        "session": args.session.strip(),
+        "stage": args.stage.strip(),
+    }
+
+    atomic_write_json(sc_path, payload)
+    result: dict = {"ok": True, "sidecar": str(sc_path), "image_sha256": payload["image_sha256"]}
+
+    if args.index:
+        try:
+            result["quick_index"] = trigger_quick_index(image_path.parent, args.studio_url)
+        except (urllib.error.URLError, TimeoutError, ValueError) as e:
+            result["quick_index_error"] = str(e)
+
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

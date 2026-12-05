@@ -15,6 +15,21 @@ interface Props {
 
 const REL_COLORS = ['#67E8F9', '#F472B6', '#FBBF24', '#34D399', '#A78BFA', '#FB7185'];
 
+/** 安全渲染关系 note 中的 `**...**` 粗体标记（不改写库内原文，不使用 innerHTML） */
+function renderInlineBold(text: string): React.ReactNode {
+  if (!text.includes('**')) return text;
+  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, idx) =>
+    part.startsWith('**') && part.endsWith('**') && part.length > 4 ? (
+      <strong key={idx} style={{ color: '#f8fafc', fontWeight: 600 }}>
+        {part.slice(2, -2)}
+      </strong>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    )
+  );
+}
+
 export const WorldDetailView: React.FC<Props> = ({
   worldId,
   allCharacters,
@@ -354,7 +369,7 @@ export const WorldDetailView: React.FC<Props> = ({
                   <span key={r.id} className="chip" style={{ borderColor: r.color, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                     <span>
                       {r.from_name} — <b style={{ color: r.color }}>{r.relation_label}</b> — {r.to_name}
-                      {r.note ? `（${r.note}）` : ''}
+                      {r.note ? <>（{renderInlineBold(r.note)}）</> : ''}
                     </span>
                     <button type="button" style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: 0 }} onClick={async () => { await api.deleteWorldRelation(r.id); load(); onWorldsChanged(); }}>×</button>
                   </span>

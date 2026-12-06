@@ -591,7 +591,15 @@ pub fn backfill(conn: &Connection, dry_run: bool) -> Result<BackfillReport> {
                    tool_chain = excluded.tool_chain,
                    started_at = excluded.started_at,
                    ended_at = excluded.ended_at,
-                   notes = excluded.notes",
+                   notes = excluded.notes
+                 WHERE creation_sessions.title IS NOT excluded.title
+                    OR creation_sessions.batch_dir IS NOT excluded.batch_dir
+                    OR creation_sessions.world_line_code IS NOT excluded.world_line_code
+                    OR creation_sessions.scope IS NOT excluded.scope
+                    OR creation_sessions.tool_chain IS NOT excluded.tool_chain
+                    OR creation_sessions.started_at IS NOT excluded.started_at
+                    OR creation_sessions.ended_at IS NOT excluded.ended_at
+                    OR creation_sessions.notes IS NOT excluded.notes",
                 params![
                     slug,
                     batch_name,
@@ -678,7 +686,12 @@ pub fn backfill(conn: &Connection, dry_run: bool) -> Result<BackfillReport> {
                    evidence = excluded.evidence,
                    iteration_note = excluded.iteration_note,
                    selected_reason = excluded.selected_reason,
-                   updated_at = excluded.updated_at",
+                   updated_at = excluded.updated_at
+                 WHERE asset_process.session_id IS NOT excluded.session_id
+                    OR asset_process.stage IS NOT excluded.stage
+                    OR asset_process.evidence IS NOT excluded.evidence
+                    OR asset_process.iteration_note IS NOT excluded.iteration_note
+                    OR asset_process.selected_reason IS NOT excluded.selected_reason",
                 params![a.id, session_id, stage, evidence, note, reason, ts, ts],
             )?;
         }

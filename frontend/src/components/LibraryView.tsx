@@ -186,6 +186,10 @@ export const LibraryView: React.FC<Props> = ({
   } | null>(null);
   // 服务端已消费的行数（折叠后的行），作为无限滚动的追加游标
   const loadedServerCountRef = useRef(0);
+  // 服务端最新总数（镜像），尾部锚定时用来算探测窗口
+  const totalRef = useRef(0);
+  // 是否已经取到服务端尾部：没有更多行时立刻停止请求，避免原地空转
+  const [exhausted, setExhausted] = useState(false);
 
   // Inspector editing state
   const [tagInput, setTagInput] = useState('');
@@ -313,14 +317,24 @@ export const LibraryView: React.FC<Props> = ({
         // 删除会让服务端行序整体位移，去重避免同一张图出现两次
         const seen = new Set(itemsRef.current.map((i) => i.id));
         const fresh = res.items.filter((i) => !seen.has(i.id));
-        setItemsSafe([...itemsRef.current, ...fresh]);
+        if (fresh.length > 0) {
+          setItemsSafe([...itemsRef.current, ...fresh]);
+          loadedServerCountRef.current = nextOffset + res.items.length;
+          setExhausted(false);
+        } else if (res.items.length > 0) {
+          // 这一页全是已加载过的行（行序漂移导致游标偏到已加载区），
+          // 游标照旧前进，下一页才会命中真正没加载过的行
+          loadedServerCountRef.current = nextOffset + res.items.length;
+        } else {
+          // 服务端已经没有更多行：标记到底，停止继续请求，避免无限空转
+          setExhausted(true);
+        }
       } else {
         setItemsSafe(res.items);
+        loadedServerCountRef.current = res.items.length;
+        setExhausted(res.items.length >= res.total);
       }
-      // 游标按「服务端已返回的行数」推进（不是本地新增数），保持与服务端行序对齐
-      loadedServerCountRef.current = append
-        ? loadedServerCountRef.current + res.items.length
-        : res.items.length;
+      totalRef.current = res.total;
       setTotal(res.total);
     } catch (e: any) {
       onNotify(`加载素材失败: ${e.message}`);
@@ -367,19 +381,30 @@ export const LibraryView: React.FC<Props> = ({
     pendingRemovalRef.current = { ids, preList, info };
   };
 
-  // 尾部锚定：在已加载尾部附近取一小段服务端数据，找到本地最后一项的真实行号，
-  // 用它校准追加游标（删除/顶替会让服务端行序整体位移，只按计数扣减会错位）
-  const reanchorCursor = async (list: AssetItem[]) => {
+  // 尾部锚定：服务端行序会被新入库素材顶动（offset 分页的固有漂移），
+  // 只按计数扣减游标会错位，越界后一直取不到新行。这里直接向服务端尾部要一段数据，
+  // 找到「本地最后一项」在服务端当前行序里的真实位置，把追加游标校准到它的下一行。
+  const reanchorCursor = async (list: AssetItem[], totalNow: number) => {
     const last = list[list.length - 1];
     if (!last) {
       loadedServerCountRef.current = 0;
       return;
     }
-    const probeOffset = Math.max(0, loadedServerCountRef.current - 20);
+    const probeLimit = Math.min(500, Math.max(1, totalNow));
+    const probeOffset = Math.max(0, totalNow - probeLimit);
     try {
-      const res = await api.getAssets(buildAssetQuery(40, probeOffset));
+      const res = await api.getAssets(buildAssetQuery(probeLimit, probeOffset));
       const j = res.items.findIndex((i) => i.id === last.id);
-      if (j >= 0) loadedServerCountRef.current = probeOffset + j + 1;
+      if (j >= 0) {
+        loadedServerCountRef.current = probeOffset + j + 1;
+        setExhausted(loadedServerCountRef.current >= res.total);
+        return;
+      }
+      // 尾部窗口里没有它（本地只加载了很短一段）：退回在原游标附近再找一次
+      const nearOffset = Math.max(0, loadedServerCountRef.current - 40);
+      const res2 = await api.getAssets(buildAssetQuery(80, nearOffset));
+      const k = res2.items.findIndex((i) => i.id === last.id);
+      if (k >= 0) loadedServerCountRef.current = nearOffset + k + 1;
     } catch {
       // 锚定失败则保留原计数（applyLocalRemoval 已按删除行数扣减过）
     }
@@ -398,6 +423,7 @@ export const LibraryView: React.FC<Props> = ({
     const offset = Math.max(0, minIdx - 10);
     try {
       const res = await api.getAssets(buildAssetQuery(60, offset));
+      totalRef.current = res.total;
       setTotal(res.total);
       // 「同一堆叠被顶替上来的新版本」：本地没有、服务端有、堆叠键一致
       const preIds = new Set(preList.map((i) => i.id));
@@ -428,7 +454,7 @@ export const LibraryView: React.FC<Props> = ({
         if (meta.col !== undefined) masonryAssignRef.current.set(rep.id, meta.col);
       });
       setItemsSafe(nextList);
-      await reanchorCursor(nextList);
+      await reanchorCursor(nextList, res.total);
     } catch {
       // 对账失败不影响已经完成的本地移除
     }
@@ -437,6 +463,8 @@ export const LibraryView: React.FC<Props> = ({
   useEffect(() => {
     const el = loadMoreRef.current;
     if (!el || items.length >= total || loading || loadingMore) return;
+    // 已经取到服务端尾部就不再请求，否则会反复取空页
+    if (exhausted) return;
     const obs = new IntersectionObserver(
       (entries) => {
         if (entries[0]?.isIntersecting) {
@@ -447,7 +475,7 @@ export const LibraryView: React.FC<Props> = ({
     );
     obs.observe(el);
     return () => obs.disconnect();
-  }, [items.length, total, loading, loadingMore]);
+  }, [items.length, total, loading, loadingMore, exhausted]);
 
   useEffect(() => {
     if (smartView === 'pending_deletes') {
@@ -457,6 +485,7 @@ export const LibraryView: React.FC<Props> = ({
     // 过滤/排序条件变化后，旧的列分配不再适用，清空后按新结果重新分配
     masonryAssignRef.current.clear();
     pendingRemovalRef.current = null;
+    setExhausted(false);
     const t = setTimeout(loadAssets, 120);
     return () => clearTimeout(t);
   }, [
@@ -2015,7 +2044,11 @@ export const LibraryView: React.FC<Props> = ({
             )}
             {items.length < total && (
               <div ref={loadMoreRef} style={{ textAlign: 'center', padding: '18px 0', color: 'var(--text-dim)', fontSize: 12 }}>
-                {loadingMore ? '正在加载更多...' : `已显示 ${items.length} / ${total}，向下滚动自动加载`}
+                {loadingMore
+                  ? '正在加载更多...'
+                  : exhausted
+                    ? `已显示 ${items.length} / ${total}，已加载到当前末尾`
+                    : `已显示 ${items.length} / ${total}，向下滚动自动加载`}
               </div>
             )}
           </div>

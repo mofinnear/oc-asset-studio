@@ -714,11 +714,11 @@ export const ProvenanceView: React.FC<Props> = ({ onOpenLineage, onNotify }) => 
         </div>
       </div>
 
-      {/* 47 Characters Evidence Matrix */}
+      {/* Characters Evidence Matrix */}
       <div className="section-box">
         <div className="section-label" style={{ flexWrap: 'wrap', gap: 8 }}>
           <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <GitBranch size={13} color="var(--accent-2)" /> 47 位角色证据分布表（点击任意行查看完整证明档案）
+            <GitBranch size={13} color="var(--accent-2)" /> {characters.length} 位角色证据分布表（点击任意行查看完整证明档案）
           </span>
           <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
             <select

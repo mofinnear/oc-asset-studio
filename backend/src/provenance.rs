@@ -221,6 +221,7 @@ pub struct CharacterProvenanceSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CharacterProvenanceDetail {
     pub summary: CharacterProvenanceSummary,
+    pub roster_character_count: i64,
     pub entries: Vec<ProcessEntry>,
     pub lineage_links: Vec<LineageNeighbor>,
     /// 档案口径说明（诚实声明），逐条落到档案页与导出的 HTML 上。
@@ -1035,7 +1036,10 @@ pub fn character_detail(conn: &Connection, character_id: i64) -> Result<Option<C
         .iter()
         .any(|e| e.prompts.iter().any(|p| !p.seed.trim().is_empty()));
     let note_available = entries.iter().any(|e| !e.iteration_note.trim().is_empty());
-    // 范围外 = 端点不在 47 位原创角色全集内；跨角色 = 在全集内但不属于本角色
+    // 范围外 = 端点不在原创角色全集内；跨角色 = 在全集内但不属于本角色
+    let roster_character_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM characters", [], |r| r.get(0))
+        .unwrap_or(0);
     let external_links = lineage_links.iter().filter(|l| l.scope == "outside").count();
     let cross_character_links = lineage_links.iter().filter(|l| l.scope == "roster").count();
 
@@ -1054,11 +1058,14 @@ pub fn character_detail(conn: &Connection, character_id: i64) -> Result<Option<C
         "「仅文件指纹」证据等级表示该资产目前只有文件时间戳与 sha256 校验值两项可查证事实，不等同于完整的创作过程记录。".to_string(),
         "阶段（探索稿/候选稿/入选稿/淘汰稿）由库内状态字段与版本链推导：canonical 资产、status=final 或已收入合集者记为入选稿；status=candidate 或 version_num≥2 者记为候选稿；其余记为探索稿。".to_string(),
         if external_links == 0 {
-            "本角色的全部谱系端点（父稿/参考图）均落在「47 位原创角色」范围内，已逐条列出文件名、sha256 与关系类型，便于复核。".to_string()
+            format!(
+                "本角色的全部谱系端点（父稿/参考图）均落在「{} 位原创角色」范围内，已逐条列出文件名、sha256 与关系类型，便于复核。",
+                roster_character_count
+            )
         } else {
             format!(
-                "本角色有 {} 条谱系端点不在「47 位原创角色」范围内（属同一创作链路的外来素材，如风格参考图），已按原样列出文件名、sha256 与关系类型，便于复核，不做隐藏。",
-                external_links
+                "本角色有 {} 条谱系端点不在「{} 位原创角色」范围内（属同一创作链路的外来素材，如风格参考图），已按原样列出文件名、sha256 与关系类型，便于复核，不做隐藏。",
+                external_links, roster_character_count
             )
         },
         if cross_character_links == 0 {
@@ -1094,6 +1101,7 @@ pub fn character_detail(conn: &Connection, character_id: i64) -> Result<Option<C
 
     Ok(Some(CharacterProvenanceDetail {
         summary,
+        roster_character_count,
         entries,
         lineage_links,
         disclosure,

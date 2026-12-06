@@ -348,7 +348,10 @@ fn render_character(
     html.push_str("</div>");
 
     html.push_str("<h2>三、谱系链路（参考图 / 父稿关系）</h2>");
-    html.push_str("<div class='sub'>逐条列出参考图与父稿关系；标注「范围外」的端点表示它属于同一创作链路，但不在「47 位原创角色」范围内，此处照实列出以便复核。</div>");
+    html.push_str(&format!(
+        "<div class='sub'>逐条列出参考图与父稿关系；标注「范围外」的端点表示它属于同一创作链路，但不在「{} 位原创角色」范围内，此处照实列出以便复核。</div>",
+        detail.roster_character_count
+    ));
     html.push_str("<div class='card'>");
     html.push_str(&lineage_table(&detail.lineage_links));
     html.push_str("</div>");

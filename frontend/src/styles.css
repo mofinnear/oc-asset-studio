@@ -737,13 +737,25 @@ button {
 }
 
 /* Eagle-style Masonry & Uniform Grid */
+/* 瀑布流改为固定列的 flex 布局（列归属由 JS 按 id 固定分配）：
+   删除一张只会让该列向上补位，其余列一格不动，不会整屏重新平衡。 */
 .dam-masonry {
-  column-gap: 12px;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.dam-masonry-col {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 .dam-masonry .dam-tile {
   break-inside: avoid;
-  margin-bottom: 12px;
+  margin-bottom: 0;
 }
 
 .dam-grid {

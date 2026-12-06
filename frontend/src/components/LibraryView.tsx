@@ -166,6 +166,27 @@ export const LibraryView: React.FC<Props> = ({
   const [checkedIds, setCheckedIds] = useState<number[]>([]);
   const [detail, setDetail] = useState<AssetDetail | null>(null);
 
+  // ---- 删除后不整表重排：本地移除 + 稳定瀑布流列分配 ----
+  // 每个素材 id 固定分配到某一列（masonryAssignRef），删除时只有该列向上补位，其余列一格不动。
+  const masonryAssignRef = useRef<Map<number, number>>(new Map());
+  const masonryColsRef = useRef(0);
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const [canvasWidth, setCanvasWidth] = useState(0);
+  // 本地列表的同步镜像：删除后要按原顺序重建列表，不能依赖异步的 setState updater
+  const itemsRef = useRef<AssetItem[]>([]);
+  const setItemsSafe = (next: AssetItem[]) => {
+    itemsRef.current = next;
+    setItems(next);
+  };
+  // 待对账的删除现场：删除前的列表快照 + 被删项的原始位置/堆叠键/原列
+  const pendingRemovalRef = useRef<{
+    ids: number[];
+    preList: AssetItem[];
+    info: Map<number, { index: number; stackKey: string; col?: number }>;
+  } | null>(null);
+  // 服务端已消费的行数（折叠后的行），作为无限滚动的追加游标
+  const loadedServerCountRef = useRef(0);
+
   // Inspector editing state
   const [tagInput, setTagInput] = useState('');
   const [noteInput, setNoteInput] = useState('');
@@ -258,38 +279,158 @@ export const LibraryView: React.FC<Props> = ({
     }
   };
 
+  // 统一的素材查询参数（列表加载与删除后对账共用，保证口径一致）
+  const buildAssetQuery = (limit: number, offset: number) => ({
+    q,
+    smart_view: smartView !== 'all' ? smartView : undefined,
+    collection_id: activeCollectionId ?? undefined,
+    character_id: activeCharacterId ?? undefined,
+    entity_id: activeEntityId ?? undefined,
+    tag_id: activeTagId ?? undefined,
+    ai_tag: activeAiTag || undefined,
+    color: activeColor || undefined,
+    color_label: activeColorLabel || undefined,
+    media_kind: mediaKind,
+    asset_type: assetType,
+    engine,
+    aspect_ratio: aspectRatio,
+    sort,
+    collapse_stacks: collapseStacks,
+    limit,
+    offset,
+  });
+
   const loadAssets = async (append = false) => {
     if (smartView === 'pending_deletes') return;
     if (append) setLoadingMore(true);
     else setLoading(true);
-    const nextOffset = append ? items.length : 0;
+    // 追加游标用「服务端已消费的行数」，而不是本地 items.length：
+    // 删除后本地可能少了一行（或多了一个顶替版本），两者会错位导致重复或漏项。
+    const nextOffset = append ? loadedServerCountRef.current : 0;
     try {
-      const res = await api.getAssets({
-        q,
-        smart_view: smartView !== 'all' ? smartView : undefined,
-        collection_id: activeCollectionId ?? undefined,
-        character_id: activeCharacterId ?? undefined,
-        entity_id: activeEntityId ?? undefined,
-        tag_id: activeTagId ?? undefined,
-        ai_tag: activeAiTag || undefined,
-        color: activeColor || undefined,
-        color_label: activeColorLabel || undefined,
-        media_kind: mediaKind,
-        asset_type: assetType,
-        engine,
-        aspect_ratio: aspectRatio,
-        sort,
-        collapse_stacks: collapseStacks,
-        limit: 100,
-        offset: nextOffset,
-      });
-      setItems((prev) => (append ? [...prev, ...res.items] : res.items));
+      const res = await api.getAssets(buildAssetQuery(100, nextOffset));
+      if (append) {
+        // 删除会让服务端行序整体位移，去重避免同一张图出现两次
+        const seen = new Set(itemsRef.current.map((i) => i.id));
+        const fresh = res.items.filter((i) => !seen.has(i.id));
+        setItemsSafe([...itemsRef.current, ...fresh]);
+      } else {
+        setItemsSafe(res.items);
+      }
+      // 游标按「服务端已返回的行数」推进（不是本地新增数），保持与服务端行序对齐
+      loadedServerCountRef.current = append
+        ? loadedServerCountRef.current + res.items.length
+        : res.items.length;
       setTotal(res.total);
     } catch (e: any) {
       onNotify(`加载素材失败: ${e.message}`);
     } finally {
       setLoading(false);
       setLoadingMore(false);
+    }
+  };
+
+  // 删除后：立刻把已删项从本地列表移除（不整表重取、不清空已加载分页、不重置滚动位置）
+  const applyLocalRemoval = (ids: number[]) => {
+    const idSet = new Set(ids);
+    const preList = itemsRef.current;
+    const info = new Map<number, { index: number; stackKey: string; col?: number }>();
+    preList.forEach((it, index) => {
+      if (!idSet.has(it.id)) return;
+      info.set(it.id, {
+        index,
+        stackKey: it.stack_key || '',
+        col: masonryAssignRef.current.get(it.id),
+      });
+    });
+    // 服务端折叠后的行数变化：整个堆叠被删光才会少一行；只删一个版本则该堆叠仍在（由顶替版本补位）
+    const affectedStacks = new Map<string, { total: number; removed: number }>();
+    let rowsRemoved = 0;
+    preList.forEach((it) => {
+      if (!idSet.has(it.id)) return;
+      if (!collapseStacks) {
+        rowsRemoved += 1;
+        return;
+      }
+      const key = it.stack_key || `__solo_${it.id}`;
+      const rec = affectedStacks.get(key) ?? { total: it.stack_count || 1, removed: 0 };
+      rec.removed += 1;
+      affectedStacks.set(key, rec);
+    });
+    affectedStacks.forEach((rec) => {
+      if (rec.removed >= rec.total) rowsRemoved += 1;
+    });
+    loadedServerCountRef.current = Math.max(0, loadedServerCountRef.current - rowsRemoved);
+    setItemsSafe(preList.filter((i) => !idSet.has(i.id)));
+    setCheckedIds((prev) => prev.filter((id) => !idSet.has(id)));
+    idSet.forEach((id) => masonryAssignRef.current.delete(id));
+    pendingRemovalRef.current = { ids, preList, info };
+  };
+
+  // 尾部锚定：在已加载尾部附近取一小段服务端数据，找到本地最后一项的真实行号，
+  // 用它校准追加游标（删除/顶替会让服务端行序整体位移，只按计数扣减会错位）
+  const reanchorCursor = async (list: AssetItem[]) => {
+    const last = list[list.length - 1];
+    if (!last) {
+      loadedServerCountRef.current = 0;
+      return;
+    }
+    const probeOffset = Math.max(0, loadedServerCountRef.current - 20);
+    try {
+      const res = await api.getAssets(buildAssetQuery(40, probeOffset));
+      const j = res.items.findIndex((i) => i.id === last.id);
+      if (j >= 0) loadedServerCountRef.current = probeOffset + j + 1;
+    } catch {
+      // 锚定失败则保留原计数（applyLocalRemoval 已按删除行数扣减过）
+    }
+  };
+
+  // 删除后静默对账：只补 total 与「同一堆叠被顶替上来的版本」，
+  // 不整表替换 items（否则会把已加载的分页砍回第一页并让整屏重新排布）。
+  const reconcileAfterDelete = async () => {
+    const ctx = pendingRemovalRef.current;
+    if (!ctx) return;
+    pendingRemovalRef.current = null;
+    const { ids, preList, info } = ctx;
+    const idSet = new Set(ids);
+    const indices = [...info.values()].map((v) => v.index);
+    const minIdx = indices.length ? Math.min(...indices) : 0;
+    const offset = Math.max(0, minIdx - 10);
+    try {
+      const res = await api.getAssets(buildAssetQuery(60, offset));
+      setTotal(res.total);
+      // 「同一堆叠被顶替上来的新版本」：本地没有、服务端有、堆叠键一致
+      const preIds = new Set(preList.map((i) => i.id));
+      const repByStack = new Map<string, AssetItem>();
+      for (const s of res.items) {
+        if (!preIds.has(s.id) && s.stack_key && !repByStack.has(s.stack_key)) {
+          repByStack.set(s.stack_key, s);
+        }
+      }
+      // 按删除前的列表顺序重建：被删项的位置由顶替版本占据（沿用原列），
+      // 整堆删光则该行直接消失；其余卡片顺序与所在列都不变。
+      const usedStacks = new Set<string>();
+      const nextList: AssetItem[] = [];
+      preList.forEach((it) => {
+        if (!idSet.has(it.id)) {
+          nextList.push(it);
+          return;
+        }
+        const meta = info.get(it.id);
+        if (!meta) return;
+        const rep =
+          meta.stackKey && !usedStacks.has(meta.stackKey)
+            ? repByStack.get(meta.stackKey)
+            : undefined;
+        if (!rep) return;
+        usedStacks.add(meta.stackKey);
+        nextList.push(rep);
+        if (meta.col !== undefined) masonryAssignRef.current.set(rep.id, meta.col);
+      });
+      setItemsSafe(nextList);
+      await reanchorCursor(nextList);
+    } catch {
+      // 对账失败不影响已经完成的本地移除
     }
   };
 
@@ -313,6 +454,9 @@ export const LibraryView: React.FC<Props> = ({
       loadPendingDeletes();
       return;
     }
+    // 过滤/排序条件变化后，旧的列分配不再适用，清空后按新结果重新分配
+    masonryAssignRef.current.clear();
+    pendingRemovalRef.current = null;
     const t = setTimeout(loadAssets, 120);
     return () => clearTimeout(t);
   }, [
@@ -437,7 +581,8 @@ export const LibraryView: React.FC<Props> = ({
         if (ids.length > 0 && window.confirm(`确认将选中的 ${ids.length} 个文件安全移入待删除区（99_待删除）？\n（不会直接真删除，可在待删区一键还原）`)) {
           api.stagePendingDelete(ids, '快捷键移入待删除区', 'user').then(() => {
             setCheckedIds([]);
-            loadAssets();
+            applyLocalRemoval(ids);
+            void reconcileAfterDelete();
             onRefreshAll();
             onNotify(`已将 ${ids.length} 个文件安全移入待删除区`);
           });
@@ -653,7 +798,8 @@ export const LibraryView: React.FC<Props> = ({
               setActiveId(null);
               setDetail(null);
             }
-            loadAssets();
+            applyLocalRemoval(targetIds);
+            void reconcileAfterDelete();
             onRefreshAll();
             onNotify(`已安全移入待删除区（${targetIds.length} 项）`);
           } catch (err) {
@@ -866,7 +1012,8 @@ export const LibraryView: React.FC<Props> = ({
         setDetail(null);
         setActiveId(null);
       }
-      loadAssets();
+      applyLocalRemoval(ids);
+      void reconcileAfterDelete();
       onRefreshAll();
       onNotify(`已安全移入待删除区（${res.staged_count} 项），可随时一键还原`);
     } catch (e: any) {
@@ -908,6 +1055,136 @@ export const LibraryView: React.FC<Props> = ({
     if (tileSize >= 180) return Math.min(8, 5 + bonus);
     return Math.min(9, 6 + bonus);
   }, [tileSize, showLeftSidebar, showInspector]);
+
+  // 画布可用宽度（用于估算卡片高度，让各列高度接近）
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const update = () => setCanvasWidth(el.clientWidth);
+    update();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', update);
+      return () => window.removeEventListener('resize', update);
+    }
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [layoutMode]);
+
+  // 单列宽度估算：缩略图由后端等比生成（不裁剪），故可用素材元数据宽高比估算卡片高度
+  const masonryColWidth = useMemo(() => {
+    const gap = 12;
+    const avail = canvasWidth > 0 ? canvasWidth - 32 - gap * (masonryCols - 1) : 230 * masonryCols;
+    return Math.max(120, avail / masonryCols);
+  }, [canvasWidth, masonryCols]);
+
+  // 稳定瀑布流：id → 列号 固定分配。删除一张只会让该列向上补位，其余列一格不动。
+  const buildMasonryColumns = (list: AssetItem[], cols: number): AssetItem[][] => {
+    const assign = masonryAssignRef.current;
+    if (masonryColsRef.current !== cols) {
+      assign.clear();
+      masonryColsRef.current = cols;
+    }
+    const columns: AssetItem[][] = Array.from({ length: cols }, () => []);
+    const heights: number[] = new Array(cols).fill(0);
+    const live = new Set<number>();
+    for (const a of list) {
+      live.add(a.id);
+      let col = assign.get(a.id);
+      if (col === undefined || col < 0 || col >= cols) {
+        col = 0;
+        for (let i = 1; i < cols; i += 1) if (heights[i] < heights[col]) col = i;
+        assign.set(a.id, col);
+      }
+      columns[col].push(a);
+      const ratio = a.width > 0 && a.height > 0 ? a.height / a.width : 0.75;
+      const mediaH = a.media_kind === 'image' ? masonryColWidth * ratio : 120;
+      heights[col] += mediaH + 46;
+    }
+    assign.forEach((_v, k) => {
+      if (!live.has(k)) assign.delete(k);
+    });
+    return columns;
+  };
+
+  const masonryColumns = useMemo(
+    () => (layoutMode === 'masonry' ? buildMasonryColumns(items, masonryCols) : []),
+    [items, masonryCols, layoutMode, masonryColWidth]
+  );
+
+  const renderTile = (a: AssetItem) => {
+    const isChecked = checkedIds.includes(a.id);
+    const isActive = activeId === a.id;
+    return (
+      <div
+        key={a.id}
+        draggable
+        onDragStart={(e) => {
+          const ids = checkedIds.includes(a.id) ? checkedIds : [a.id];
+          e.dataTransfer.setData('text/asset-ids', JSON.stringify(ids));
+        }}
+        className={`dam-tile ${isActive ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
+        onClick={(e) => handleTileClick(a, e)}
+        onContextMenu={(e) => handleAssetContextMenu(a, e)}
+        onDoubleClick={() => {
+          loadDetail(a.id);
+          setLightboxId(a.id);
+        }}
+      >
+        <div
+          className="dam-tile-media"
+          style={
+            a.media_kind !== 'image' && (!a.thumb_url || a.thumb_url.endsWith('/'))
+              ? { height: 120, display: 'flex', alignItems: 'center', justifyContent: 'center' }
+              : undefined
+          }
+        >
+          {a.media_kind === 'image' || (a.thumb_url && !a.thumb_url.endsWith('/')) ? (
+            <img src={a.thumb_url} alt={a.filename} loading="lazy" />
+          ) : a.media_kind === 'video' ? (
+            <FileVideo size={36} color="#a78bfa" />
+          ) : a.media_kind === 'audio' ? (
+            <FileAudio size={36} color="#34d399" />
+          ) : a.media_kind === 'vector' ? (
+            <FileCode size={36} color="#38bdf8" />
+          ) : a.media_kind === 'model3d' ? (
+            <Box size={36} color="#f472b6" />
+          ) : (
+            <FileText size={36} color="#fbbf24" />
+          )}
+          <div className="dam-tile-check" onClick={(e) => toggleCheck(a.id, e)}>
+            {isChecked && <Check size={13} strokeWidth={3} />}
+          </div>
+          {(a.status === 'final' || a.stack_count > 1) && (
+            <div className="dam-tile-top-right">
+              {a.status === 'final' && <span className="dam-pill final">定稿</span>}
+              {a.stack_count > 1 && <span className="dam-pill stack">{a.stack_count}版</span>}
+            </div>
+          )}
+        </div>
+        <div className="dam-tile-footer">
+          <div className="dam-tile-name" title={a.filename} style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+            {colorLabelHex(a.color_label) && (
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  background: colorLabelHex(a.color_label)!,
+                  flexShrink: 0,
+                }}
+              />
+            )}
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{a.filename}</span>
+          </div>
+          <div className="dam-tile-sub">
+            <span>{a.characters[0]?.name_zh || a.aspect_ratio}</span>
+            <span>{a.rating > 0 ? '★'.repeat(a.rating) : `${a.width}×${a.height}`}</span>
+          </div>
+        </div>
+      </div>
+    );
+  };
 
   const activeCollection = collections.find((c) => c.id === activeCollectionId) || null;
   const lightboxAsset = lightboxId ? items.find((i) => i.id === lightboxId) || detail?.asset || null : null;
@@ -1715,86 +1992,25 @@ export const LibraryView: React.FC<Props> = ({
           </div>
         ) : (
           /* MAIN ARTWORK CANVAS */
-          <div className="dam-canvas">
+          <div className="dam-canvas" ref={canvasRef}>
             {items.length === 0 && !loading ? (
               <div style={{ textAlign: 'center', padding: 60, color: 'var(--text-dim)' }}>
                 没有匹配的素材，请尝试调整筛选条件。
               </div>
+            ) : layoutMode === 'masonry' ? (
+              <div className="dam-masonry">
+                {masonryColumns.map((colItems, ci) => (
+                  <div className="dam-masonry-col" key={ci}>
+                    {colItems.map(renderTile)}
+                  </div>
+                ))}
+              </div>
             ) : (
               <div
-                className={layoutMode === 'masonry' ? 'dam-masonry' : 'dam-grid'}
-                style={
-                  layoutMode === 'masonry'
-                    ? { columnCount: masonryCols }
-                    : { gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))` }
-                }
+                className="dam-grid"
+                style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))` }}
               >
-                {items.map((a) => {
-                  const isChecked = checkedIds.includes(a.id);
-                  const isActive = activeId === a.id;
-                  return (
-                    <div
-                      key={a.id}
-                      draggable
-                      onDragStart={(e) => {
-                        const ids = checkedIds.includes(a.id) ? checkedIds : [a.id];
-                        e.dataTransfer.setData('text/asset-ids', JSON.stringify(ids));
-                      }}
-                      className={`dam-tile ${isActive ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
-                      onClick={(e) => handleTileClick(a, e)}
-                      onContextMenu={(e) => handleAssetContextMenu(a, e)}
-                      onDoubleClick={() => {
-                        loadDetail(a.id);
-                        setLightboxId(a.id);
-                      }}
-                    >
-                      <div className="dam-tile-media" style={a.media_kind !== 'image' && (!a.thumb_url || a.thumb_url.endsWith('/')) ? { height: 120, display: 'flex', alignItems: 'center', justifyContent: 'center' } : undefined}>
-                        {a.media_kind === 'image' || (a.thumb_url && !a.thumb_url.endsWith('/')) ? (
-                          <img src={a.thumb_url} alt={a.filename} loading="lazy" />
-                        ) : a.media_kind === 'video' ? (
-                          <FileVideo size={36} color="#a78bfa" />
-                        ) : a.media_kind === 'audio' ? (
-                          <FileAudio size={36} color="#34d399" />
-                        ) : a.media_kind === 'vector' ? (
-                          <FileCode size={36} color="#38bdf8" />
-                        ) : a.media_kind === 'model3d' ? (
-                          <Box size={36} color="#f472b6" />
-                        ) : (
-                          <FileText size={36} color="#fbbf24" />
-                        )}
-                        <div className="dam-tile-check" onClick={(e) => toggleCheck(a.id, e)}>
-                          {isChecked && <Check size={13} strokeWidth={3} />}
-                        </div>
-                        {(a.status === 'final' || a.stack_count > 1) && (
-                          <div className="dam-tile-top-right">
-                            {a.status === 'final' && <span className="dam-pill final">定稿</span>}
-                            {a.stack_count > 1 && <span className="dam-pill stack">{a.stack_count}版</span>}
-                          </div>
-                        )}
-                      </div>
-                      <div className="dam-tile-footer">
-                        <div className="dam-tile-name" title={a.filename} style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                          {colorLabelHex(a.color_label) && (
-                            <span
-                              style={{
-                                width: 7,
-                                height: 7,
-                                borderRadius: '50%',
-                                background: colorLabelHex(a.color_label)!,
-                                flexShrink: 0,
-                              }}
-                            />
-                          )}
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{a.filename}</span>
-                        </div>
-                        <div className="dam-tile-sub">
-                          <span>{a.characters[0]?.name_zh || a.aspect_ratio}</span>
-                          <span>{a.rating > 0 ? '★'.repeat(a.rating) : `${a.width}×${a.height}`}</span>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
+                {items.map(renderTile)}
               </div>
             )}
             {items.length < total && (

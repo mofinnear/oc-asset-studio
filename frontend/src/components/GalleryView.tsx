@@ -110,7 +110,9 @@ export const GalleryView: React.FC<Props> = ({
       onNotify(`safe-rm 已移出 ${res.moved_files} 个文件`);
       setDetail(null);
       setSelectedId(null);
-      loadList();
+      // 删除后本地移除该条目，不整表重取（避免列表闪一下重新排）
+      setItems((prev) => prev.filter((i) => i.id !== detail.asset.id));
+      setTotal((prev) => Math.max(0, prev - 1));
       onRefreshSummary();
     } catch (e: any) {
       onNotify(`safe-rm 失败: ${e.message}`);

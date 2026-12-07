@@ -25,6 +25,8 @@ let pageURLString = "http://127.0.0.1:\(port)/"
 let probeFile = envValue("OC_STUDIO_PROBE_FILE")
 let probeSnapshot = envValue("OC_STUDIO_PROBE_SNAPSHOT")
 let probeExit = envValue("OC_STUDIO_PROBE_EXIT") == "1"
+/// 探针「实时采集」时长（秒）。>0 时会周期性把页面内的拖放事件、导出把手位置等写进探针文件。
+let probeLiveSeconds = Double(envValue("OC_STUDIO_PROBE_LIVE_SECONDS") ?? "0") ?? 0
 
 /// 资源目录：正常从 .app 启动时是 Contents/Resources
 let resourceDir: URL = {
@@ -458,6 +460,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             self?.collectProbe()
         }
+        if probeLiveSeconds > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.startLiveCollector()
+            }
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -469,6 +476,140 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     }
 
     // MARK: 探针（可证口径的取证手段）
+
+    /// 探针文件里累计的字段（初始探针 + 实时采集共用）
+    var probePayload: [String: Any] = [:]
+
+    /// 写探针 JSON（覆盖写）
+    func writeProbeFile() {
+        guard let path = probeFile else { return }
+        if let data = try? JSONSerialization.data(withJSONObject: probePayload, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        }
+    }
+
+    /// webView 在屏幕上的 Quartz 坐标（左上角原点、y 向下）。
+    /// 页面内 getBoundingClientRect 得到的是 CSS 像素坐标（左上角原点），
+    /// 两者相加即可得到屏幕点击点，用于自动化拖放取证。
+    func webViewQuartzFrame() -> [String: Double] {
+        guard let w = webView.window else { return [:] }
+        let b = webView.bounds
+        let p0 = webView.convert(CGPoint(x: 0, y: 0), to: nil)
+        let p1 = webView.convert(CGPoint(x: b.width, y: 0), to: nil)
+        let s0 = w.convertPoint(toScreen: p0)
+        let s1 = w.convertPoint(toScreen: p1)
+        let sh = (w.screen ?? NSScreen.screens.first)?.frame.height ?? 0
+        return [
+            "x": s0.x,
+            "y": sh - s0.y,
+            "w": abs(s1.x - s0.x),
+            "h": abs(s1.y - s0.y),
+        ]
+    }
+
+    /// 实时采集：周期性把页面内的拖放事件与导出把手位置写进探针文件。
+    /// 只在设置了 OC_STUDIO_PROBE_LIVE_SECONDS 时启用，不影响正常启动。
+    func startLiveCollector() {
+        // 注入拖放事件记录器（document 级捕获监听，只记录不改变行为）
+        let recorderJS = """
+        (function () {
+          if (window.__probeDragInstalled) return 'already';
+          window.__probeDragInstalled = true;
+          window.__probeDragEvents = [];
+          function rec(e) {
+            var t = e.target;
+            var desc = '?';
+            try {
+              if (t && t.closest) {
+                if (t.closest('.studio-export-handle')) desc = 'handle';
+                else if (t.closest('.dam-tile')) desc = 'tile';
+                else if (t.closest('.dam-tile-media')) desc = 'tile-media';
+                else desc = (t.tagName || '?');
+              }
+            } catch (err) { desc = 'err'; }
+            var types = '';
+            try { types = e.dataTransfer && e.dataTransfer.types ? Array.from(e.dataTransfer.types).join(',') : ''; } catch (err2) {}
+            window.__probeDragEvents.push({ type: e.type, target: desc, types: types, t: Date.now() });
+            if (window.__probeDragEvents.length > 300) window.__probeDragEvents.shift();
+          }
+          ['dragstart', 'dragenter', 'dragover', 'drop', 'dragend'].forEach(function (n) {
+            document.addEventListener(n, rec, true);
+          });
+          return 'installed';
+        })();
+        """
+        webView.evaluateJavaScript(recorderJS) { _, _ in }
+
+        let stateJS = """
+        (function () {
+          var handles = Array.from(document.querySelectorAll('.studio-export-handle')).slice(0, 6).map(function (h) {
+            var r = h.getBoundingClientRect();
+            return { x: r.x, y: r.y, w: r.width, h: r.height, cx: r.x + r.width / 2, cy: r.y + r.height / 2 };
+          });
+          var toast = document.querySelector('.toast');
+          var tiles = Array.from(document.querySelectorAll('.dam-tile')).slice(0, 3).map(function (t) {
+            var r = t.getBoundingClientRect();
+            var m = t.querySelector('.dam-tile-media');
+            var mr = m ? m.getBoundingClientRect() : null;
+            return { x: r.x, y: r.y, w: r.width, h: r.height,
+                     mx: mr ? mr.x : 0, my: mr ? mr.y : 0, mw: mr ? mr.width : 0, mh: mr ? mr.height : 0 };
+          });
+          var side = Array.from(document.querySelectorAll('.sidebar-item')).slice(0, 12).map(function (s) {
+            var r = s.getBoundingClientRect();
+            return { x: r.x, y: r.y, w: r.width, h: r.height,
+                     text: (s.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 24) };
+          });
+          return JSON.stringify({
+            exportHandleCount: document.querySelectorAll('.studio-export-handle').length,
+            exportHandleRects: handles,
+            tileRects: tiles,
+            sidebarItems: side,
+            dragEvents: (window.__probeDragEvents || []).slice(-60),
+            dropActive: document.body.classList.contains('studio-drop-active'),
+            toast: toast ? toast.textContent : null,
+            tileCount: document.querySelectorAll('.dam-tile').length,
+            innerWidth: window.innerWidth,
+            innerHeight: window.innerHeight,
+            devicePixelRatio: window.devicePixelRatio
+          });
+        })();
+        """
+        var tick = 0
+        let total = Int(probeLiveSeconds)
+        func poll() {
+            self.webView.evaluateJavaScript(stateJS) { result, _ in
+                if let s = result as? String, let d = s.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                    for (k, v) in obj { self.probePayload[k] = v }
+                    self.probePayload["webViewQuartzFrame"] = self.webViewQuartzFrame()
+                    self.probePayload["liveTick"] = tick
+                    self.writeProbeFile()
+                }
+                tick += 1
+                if tick < total {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { poll() }
+                } else {
+                    self.probePayload["liveDone"] = true
+                    self.writeProbeFile()
+                    // 实时采集结束时的最终截图（用于取证：拖放后的界面状态）
+                    if let snapPath = envValue("OC_STUDIO_PROBE_SNAPSHOT_FINAL") {
+                        let cfg = WKSnapshotConfiguration()
+                        cfg.rect = self.webView.bounds
+                        self.webView.takeSnapshot(with: cfg) { image, _ in
+                            if let image = image, let tiff = image.tiffRepresentation,
+                               let rep = NSBitmapImageRep(data: tiff),
+                               let png = rep.representation(using: .png, properties: [:]) {
+                                try? png.write(to: URL(fileURLWithPath: snapPath), options: .atomic)
+                            }
+                            self.probePayload["finalSnapshot"] = snapPath
+                            self.writeProbeFile()
+                        }
+                    }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { poll() }
+    }
 
     func collectProbe() {
         // 第一步：点开顶栏「显示设置」齿轮面板（0.1.3 功能在原生窗口内的可用性）
@@ -550,11 +691,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         } else {
             payload["pageEvalError"] = "evaluateJavaScript 未返回可解析结果"
         }
-        if let path = probeFile {
-            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
-                try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
-            }
-        }
+        for (k, v) in payload { probePayload[k] = v }
+        probePayload["webViewQuartzFrame"] = webViewQuartzFrame()
+        writeProbeFile()
         if let snapPath = probeSnapshot {
             let cfg = WKSnapshotConfiguration()
             cfg.rect = self.webView.bounds

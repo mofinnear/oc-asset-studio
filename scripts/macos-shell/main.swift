@@ -242,61 +242,108 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     // MARK: 探针（可证口径的取证手段）
 
     func collectProbe() {
-        let js = """
+        // 第一步：点开顶栏「显示设置」齿轮面板（0.1.3 功能在原生窗口内的可用性）
+        let clickJS = """
         (function () {
-          var root = document.querySelector('#root');
-          var btns = document.querySelectorAll('button').length;
-          var nav = document.querySelector('header') ? 1 : 0;
-          return JSON.stringify({
-            title: document.title,
-            readyState: document.readyState,
-            hasRoot: !!root && root.children.length > 0,
-            buttonCount: btns,
-            hasHeader: nav,
-            bodyText: (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 300),
-            url: location.href
+          var gear = Array.from(document.querySelectorAll('button')).find(function (b) {
+            return (b.getAttribute('title') || '').indexOf('顶栏显示设置') >= 0;
           });
+          if (gear) { gear.click(); return 'clicked'; }
+          return 'no-gear';
         })();
         """
-        webView.evaluateJavaScript(js) { [weak self] result, _ in
+        webView.evaluateJavaScript(clickJS) { [weak self] _, _ in
             guard let self = self else { return }
-            var payload: [String: Any] = [:]
-            payload["port"] = port
-            payload["backendStarted"] = self.backendStarted
-            payload["backendPID"] = Int(self.backendPID)
-            payload["usedExistingServer"] = self.usedExistingServer
-            payload["openedSystemBrowser"] = false
-            payload["probeTime"] = ISO8601DateFormatter().string(from: Date())
-            if let s = result as? String, let d = s.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-                for (k, v) in obj { payload[k] = v }
-            } else {
-                payload["pageEvalError"] = "evaluateJavaScript 未返回可解析结果"
-            }
-            if let path = probeFile {
-                if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
-                    try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
-                }
-            }
-            if let snapPath = probeSnapshot {
-                let cfg = WKSnapshotConfiguration()
-                cfg.rect = self.webView.bounds
-                self.webView.takeSnapshot(with: cfg) { image, _ in
-                    if let image = image, let tiff = image.tiffRepresentation,
-                       let rep = NSBitmapImageRep(data: tiff),
-                       let png = rep.representation(using: .png, properties: [:]) {
-                        try? png.write(to: URL(fileURLWithPath: snapPath), options: .atomic)
+            // 第二步：等 React 重绘后再读状态
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                let readJS = """
+                (function () {
+                  var root = document.querySelector('#root');
+                  var panel = Array.from(document.querySelectorAll('div')).find(function (d) {
+                    var st = getComputedStyle(d);
+                    return st.position === 'fixed' && d.querySelector('input[type=checkbox]');
+                  });
+                  var boxes = panel ? panel.querySelectorAll('input[type=checkbox]') : [];
+                  var labels = [];
+                  if (panel) {
+                    Array.from(boxes).forEach(function (b) {
+                      var row = b.closest('label') || b.parentElement;
+                      labels.push(((row && row.innerText) || '').trim().slice(0, 30));
+                    });
+                  }
+                  return JSON.stringify({
+                    title: document.title,
+                    readyState: document.readyState,
+                    hasRoot: !!root && root.children.length > 0,
+                    buttonCount: document.querySelectorAll('button').length,
+                    hasHeader: document.querySelector('header') ? 1 : 0,
+                    topbarPanelFound: !!panel,
+                    topbarCheckboxCount: boxes.length,
+                    topbarLabels: labels,
+                    topbarStored: localStorage.getItem('studio_topbar_items'),
+                    localStorageWritable: (function () { try { localStorage.setItem('__probe_probe', '1'); localStorage.removeItem('__probe_probe'); return true; } catch (e) { return false; } })(),
+                    bodyText: (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 300),
+                    url: location.href
+                  });
+                })();
+                """
+                self.webView.evaluateJavaScript(readJS) { [weak self] result, _ in
+                    guard let self = self else { return }
+                    // 第三步：把面板关回去，避免留下打开状态
+                    let closeJS = """
+                    (function () {
+                      var gear = Array.from(document.querySelectorAll('button')).find(function (b) {
+                        return (b.getAttribute('title') || '').indexOf('顶栏显示设置') >= 0;
+                      });
+                      if (gear) { gear.click(); }
+                      return 'closed';
+                    })();
+                    """
+                    self.webView.evaluateJavaScript(closeJS) { _, _ in
+                        self.finishProbe(result)
                     }
-                    if probeExit {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                            NSApp.terminate(nil)
-                        }
+                }
+            }
+        }
+    }
+
+    func finishProbe(_ result: Any?) {
+        var payload: [String: Any] = [:]
+        payload["port"] = port
+        payload["backendStarted"] = backendStarted
+        payload["backendPID"] = Int(backendPID)
+        payload["usedExistingServer"] = usedExistingServer
+        payload["openedSystemBrowser"] = false
+        payload["probeTime"] = ISO8601DateFormatter().string(from: Date())
+        if let s = result as? String, let d = s.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            for (k, v) in obj { payload[k] = v }
+        } else {
+            payload["pageEvalError"] = "evaluateJavaScript 未返回可解析结果"
+        }
+        if let path = probeFile {
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+            }
+        }
+        if let snapPath = probeSnapshot {
+            let cfg = WKSnapshotConfiguration()
+            cfg.rect = self.webView.bounds
+            self.webView.takeSnapshot(with: cfg) { image, _ in
+                if let image = image, let tiff = image.tiffRepresentation,
+                   let rep = NSBitmapImageRep(data: tiff),
+                   let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: snapPath), options: .atomic)
+                }
+                if probeExit {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        NSApp.terminate(nil)
                     }
                 }
-            } else if probeExit {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    NSApp.terminate(nil)
-                }
+            }
+        } else if probeExit {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                NSApp.terminate(nil)
             }
         }
     }

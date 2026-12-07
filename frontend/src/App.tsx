@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bot, FileCheck2, FolderTree, GitBranch, Globe, Images, Inbox, Layers, MapPin, Plus, Puzzle, RefreshCw } from 'lucide-react';
+import { Bot, FileCheck2, FolderTree, GitBranch, Globe, Images, Inbox, Layers, MapPin, Plus, Puzzle, RefreshCw, SlidersHorizontal } from 'lucide-react';
 import { api } from './api';
 import { AgentDrawer } from './components/AgentDrawer';
 import { BridgeExplorerView } from './components/BridgeExplorerView';
@@ -23,6 +23,41 @@ import type {
 
 type Tab = 'bridge' | 'library' | 'hub' | 'lineage' | 'provenance' | 'ingest';
 
+/** 顶栏可隐藏项的 key 集合（顺序即设置面板里的显示顺序） */
+const TOPBAR_KEYS = [
+  'nav_bridge',
+  'nav_library',
+  'nav_modules',
+  'nav_lineage',
+  'nav_provenance',
+  'nav_ingest',
+  'btn_modules',
+  'btn_agent',
+  'btn_lang',
+  'btn_refresh',
+] as const;
+
+/** 默认只显示「文件浏览 + 素材库」，其余先隐藏 */
+const TOPBAR_DEFAULT_KEYS: string[] = ['nav_bridge', 'nav_library'];
+
+const TOPBAR_STORE_KEY = 'studio_topbar_items';
+
+/** 读取本地保存的可见项；读不到或值非法时回落到默认。全勾掉时存的是 "[]"，也是合法值。 */
+const readTopbarVisible = (): string[] => {
+  try {
+    const raw = localStorage.getItem(TOPBAR_STORE_KEY);
+    if (raw !== null) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((k): k is string => typeof k === 'string' && (TOPBAR_KEYS as readonly string[]).includes(k));
+      }
+    }
+  } catch {
+    // 存储值损坏时静默回落到默认
+  }
+  return TOPBAR_DEFAULT_KEYS;
+};
+
 export default function App() {
   const [lang, setLang] = useState<Lang>(detectInitialLang);
   const [templates, setTemplates] = useState<WorkspaceTemplate[]>([]);
@@ -45,6 +80,8 @@ export default function App() {
   const [newModHub, setNewModHub] = useState('');
   const [newModEntity, setNewModEntity] = useState('');
   const [toast, setToast] = useState<string | null>(null);
+  const [topbarOpen, setTopbarOpen] = useState(false);
+  const [visibleTopbar, setVisibleTopbar] = useState<string[]>(readTopbarVisible);
 
   const enabledModules = templates.filter((x) => x.enabled);
   const activeTemplate = templates.find((x) => x.slug === activeSlug) || enabledModules[0] || templates[0] || null;
@@ -95,6 +132,30 @@ export default function App() {
   useEffect(() => {
     refreshEntities(activeSlug);
   }, [activeSlug]);
+
+  // 顶栏可见项写回本地；全部隐藏时存的是 "[]"，属合法值
+  useEffect(() => {
+    localStorage.setItem(TOPBAR_STORE_KEY, JSON.stringify(visibleTopbar));
+  }, [visibleTopbar]);
+
+  const showTop = (key: string) => visibleTopbar.includes(key);
+
+  const toggleTopbarItem = (key: string) => {
+    setVisibleTopbar((cur) => (cur.includes(key) ? cur.filter((x) => x !== key) : [...cur, key]));
+  };
+
+  const topbarItems: { key: string; label: string; desc: string; tab?: Tab }[] = [
+    { key: 'nav_bridge', label: t(lang, 'nav_bridge'), desc: '文件树浏览器', tab: 'bridge' },
+    { key: 'nav_library', label: t(lang, 'nav_library'), desc: '素材库主界面', tab: 'library' },
+    { key: 'nav_modules', label: '模块页签', desc: '角色图鉴 / 场景库 / 其他已插模块', tab: 'hub' },
+    { key: 'nav_lineage', label: t(lang, 'nav_lineage'), desc: '演进对比台', tab: 'lineage' },
+    { key: 'nav_provenance', label: '创作过程档案', desc: '创作过程档案页', tab: 'provenance' },
+    { key: 'nav_ingest', label: t(lang, 'nav_ingest'), desc: '扫描打包页', tab: 'ingest' },
+    { key: 'btn_modules', label: '模块按钮', desc: '右上角热插拔模块插槽' },
+    { key: 'btn_agent', label: t(lang, 'ai_assistant'), desc: '右上角 AI 管家' },
+    { key: 'btn_lang', label: '语言切换', desc: '右上角 中 / EN / 日 切换' },
+    { key: 'btn_refresh', label: '刷新', desc: '右上角增量扫描刷新' },
+  ];
 
   const changeLang = (next: Lang) => {
     setLang(next);
@@ -179,46 +240,62 @@ export default function App() {
         </div>
 
         <nav className="nav-tabs">
-          <button className={`nav-tab ${tab === 'bridge' ? 'active' : ''}`} onClick={() => setTab('bridge')}>
-            <FolderTree size={13} /> {t(lang, 'nav_bridge')}
-          </button>
-          <button className={`nav-tab ${tab === 'library' ? 'active' : ''}`} onClick={() => setTab('library')}>
-            <Images size={13} /> {t(lang, 'nav_library')}
-          </button>
-          {enabledModules.map((mod) => (
-            <button
-              key={mod.slug}
-              className={`nav-tab ${tab === 'hub' && activeSlug === mod.slug ? 'active' : ''}`}
-              onClick={() => {
-                setActiveSlug(mod.slug);
-                localStorage.setItem('studio_preset', mod.slug);
-                setTab('hub');
-              }}
-            >
-              {mod.slug === 'scenes' ? <MapPin size={13} /> : <Layers size={13} />} {mod.hub_title}
+          {showTop('nav_bridge') && (
+            <button className={`nav-tab ${tab === 'bridge' ? 'active' : ''}`} onClick={() => setTab('bridge')}>
+              <FolderTree size={13} /> {t(lang, 'nav_bridge')}
             </button>
-          ))}
-          <button className={`nav-tab ${tab === 'lineage' ? 'active' : ''}`} onClick={() => setTab('lineage')}>
-            <GitBranch size={13} /> {t(lang, 'nav_lineage')}
-          </button>
-          <button className={`nav-tab ${tab === 'provenance' ? 'active' : ''}`} onClick={() => setTab('provenance')}>
-            <FileCheck2 size={13} /> 创作过程档案
-          </button>
-          <button className={`nav-tab ${tab === 'ingest' ? 'active' : ''}`} onClick={() => setTab('ingest')}>
-            <Inbox size={13} /> {t(lang, 'nav_ingest')}
-          </button>
+          )}
+          {showTop('nav_library') && (
+            <button className={`nav-tab ${tab === 'library' ? 'active' : ''}`} onClick={() => setTab('library')}>
+              <Images size={13} /> {t(lang, 'nav_library')}
+            </button>
+          )}
+          {showTop('nav_modules') &&
+            enabledModules.map((mod) => (
+              <button
+                key={mod.slug}
+                className={`nav-tab ${tab === 'hub' && activeSlug === mod.slug ? 'active' : ''}`}
+                onClick={() => {
+                  setActiveSlug(mod.slug);
+                  localStorage.setItem('studio_preset', mod.slug);
+                  setTab('hub');
+                }}
+              >
+                {mod.slug === 'scenes' ? <MapPin size={13} /> : <Layers size={13} />} {mod.hub_title}
+              </button>
+            ))}
+          {showTop('nav_lineage') && (
+            <button className={`nav-tab ${tab === 'lineage' ? 'active' : ''}`} onClick={() => setTab('lineage')}>
+              <GitBranch size={13} /> {t(lang, 'nav_lineage')}
+            </button>
+          )}
+          {showTop('nav_provenance') && (
+            <button className={`nav-tab ${tab === 'provenance' ? 'active' : ''}`} onClick={() => setTab('provenance')}>
+              <FileCheck2 size={13} /> 创作过程档案
+            </button>
+          )}
+          {showTop('nav_ingest') && (
+            <button className={`nav-tab ${tab === 'ingest' ? 'active' : ''}`} onClick={() => setTab('ingest')}>
+              <Inbox size={13} /> {t(lang, 'nav_ingest')}
+            </button>
+          )}
         </nav>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, position: 'relative' }}>
-          <button
-            className={`btn btn-sm ${modulesOpen ? 'btn-primary' : ''}`}
-            onClick={() => setModulesOpen((v) => !v)}
-            title="热插拔模块插槽：按需开启或隐藏垂直资产库（类似插拔 U 盘，拔出不删数据）"
-          >
-            <Puzzle size={13} /> 模块 ({enabledModules.length})
-          </button>
+          {showTop('btn_modules') && (
+            <button
+              className={`btn btn-sm ${modulesOpen ? 'btn-primary' : ''}`}
+              onClick={() => {
+                setModulesOpen((v) => !v);
+                setTopbarOpen(false);
+              }}
+              title="热插拔模块插槽：按需开启或隐藏垂直资产库（类似插拔 U 盘，拔出不删数据）"
+            >
+              <Puzzle size={13} /> 模块 ({enabledModules.length})
+            </button>
+          )}
 
-          {modulesOpen && (
+          {showTop('btn_modules') && modulesOpen && (
             <div
               style={{
                 position: 'fixed',
@@ -302,29 +379,164 @@ export default function App() {
             </div>
           )}
 
+          {showTop('btn_agent') && (
+            <button
+              className={`btn btn-sm ${agentOpen ? 'btn-primary' : ''}`}
+              onClick={() => setAgentOpen((v) => !v)}
+            >
+              <Bot size={13} /> {t(lang, 'ai_assistant')}
+            </button>
+          )}
+          {showTop('btn_lang') && (
+            <button
+              className="icon-btn"
+              onClick={() => changeLang(lang === 'zh-CN' ? 'en' : lang === 'en' ? 'ja' : 'zh-CN')}
+              title="切换语言 (中文 / English / 日本語)"
+              style={{ width: 'auto', padding: '0 7px', gap: 4, fontSize: 11.5 }}
+            >
+              <Globe size={13} />
+              {lang === 'zh-CN' ? '中' : lang === 'en' ? 'EN' : '日'}
+            </button>
+          )}
+          {showTop('btn_refresh') && (
+            <button
+              className="icon-btn"
+              onClick={handleQuickScan}
+              disabled={scanning}
+              title="增量扫描本地目录"
+            >
+              <RefreshCw size={14} />
+            </button>
+          )}
+
           <button
-            className={`btn btn-sm ${agentOpen ? 'btn-primary' : ''}`}
-            onClick={() => setAgentOpen((v) => !v)}
+            className={`icon-btn ${topbarOpen ? 'active' : ''}`}
+            onClick={() => {
+              setTopbarOpen((v) => !v);
+              setModulesOpen(false);
+            }}
+            title="顶栏显示设置：勾选要保留的入口，不需要就先隐藏"
           >
-            <Bot size={13} /> {t(lang, 'ai_assistant')}
+            <SlidersHorizontal size={14} />
           </button>
-          <button
-            className="icon-btn"
-            onClick={() => changeLang(lang === 'zh-CN' ? 'en' : lang === 'en' ? 'ja' : 'zh-CN')}
-            title="切换语言 (中文 / English / 日本語)"
-            style={{ width: 'auto', padding: '0 7px', gap: 4, fontSize: 11.5 }}
-          >
-            <Globe size={13} />
-            {lang === 'zh-CN' ? '中' : lang === 'en' ? 'EN' : '日'}
-          </button>
-          <button
-            className="icon-btn"
-            onClick={handleQuickScan}
-            disabled={scanning}
-            title="增量扫描本地目录"
-          >
-            <RefreshCw size={14} />
-          </button>
+
+          {topbarOpen && (
+            <div
+              style={{
+                position: 'fixed',
+                top: 50,
+                right: 16,
+                width: 340,
+                maxHeight: '75vh',
+                overflow: 'hidden',
+                zIndex: 1100,
+                borderRadius: 12,
+                border: '1px solid rgba(255,255,255,0.14)',
+                background: 'rgba(18, 21, 31, 0.98)',
+                backdropFilter: 'blur(16px)',
+                boxShadow: '0 20px 52px rgba(0,0,0,0.72)',
+                padding: 14,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'flex-start',
+                  gap: 8,
+                  flexShrink: 0,
+                }}
+              >
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: '#fff' }}>⚙️ 顶栏显示设置</div>
+                  <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>
+                    勾选要保留的入口，不需要就先隐藏；选择会自动记住
+                  </div>
+                </div>
+                <button className="icon-btn" style={{ width: 22, height: 22 }} onClick={() => setTopbarOpen(false)}>✕</button>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  flex: '1 1 auto',
+                  minHeight: 0,
+                  overflowY: 'auto',
+                  paddingRight: 2,
+                }}
+              >
+                {topbarItems.map((item) => (
+                  <label
+                    key={item.key}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '7px 10px',
+                      borderRadius: 8,
+                      background: showTop(item.key) ? 'rgba(103,232,249,0.08)' : 'rgba(255,255,255,0.03)',
+                      border: `1px solid ${showTop(item.key) ? 'rgba(103,232,249,0.35)' : 'rgba(255,255,255,0.07)'}`,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={showTop(item.key)}
+                      onChange={() => toggleTopbarItem(item.key)}
+                      style={{ width: 13, height: 13, accentColor: '#67e8f9', flexShrink: 0 }}
+                    />
+                    <span style={{ minWidth: 0, flex: 1 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 600, color: '#fff' }}>
+                        {item.label}
+                        {item.tab && item.tab === tab && (
+                          <span style={{ marginLeft: 5, fontSize: 10, color: 'var(--accent)' }}>当前页面</span>
+                        )}
+                      </span>
+                      <span style={{ display: 'block', fontSize: 10.5, color: 'var(--text-dim)' }}>{item.desc}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  gap: 6,
+                  justifyContent: 'flex-end',
+                  paddingTop: 8,
+                  borderTop: '1px solid var(--border)',
+                  flexShrink: 0,
+                }}
+              >
+                <button
+                  className="btn btn-sm"
+                  onClick={() => setVisibleTopbar([...TOPBAR_DEFAULT_KEYS])}
+                  style={{ justifyContent: 'center' }}
+                >
+                  恢复默认
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => setVisibleTopbar([])}
+                  style={{ justifyContent: 'center' }}
+                >
+                  全部隐藏
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => setVisibleTopbar([...TOPBAR_KEYS])}
+                  style={{ justifyContent: 'center' }}
+                >
+                  全部显示
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </header>
 

@@ -689,6 +689,16 @@ fn unique_non_colliding_path(target_dir: &Path, file_name: &str) -> PathBuf {
     target_dir.join(format!("{}_{}", stem, Utc::now().timestamp()))
 }
 
+/// 取路径的父目录名（与扫描入库时 `folder_name` 的口径一致：直接父目录的名字）。
+fn parent_folder_name(path_str: &str) -> String {
+    Path::new(path_str)
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string()
+}
+
 fn sync_db_path_change(old_path: &Path, new_path: &Path, is_dir: bool) -> Result<usize> {
     let old_str = old_path.to_string_lossy().to_string();
     let new_str = new_path.to_string_lossy().to_string();
@@ -697,12 +707,7 @@ fn sync_db_path_change(old_path: &Path, new_path: &Path, is_dir: bool) -> Result
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_string();
-    let new_folder_name = new_path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_string();
+    let new_folder_name = parent_folder_name(&new_str);
     let conn = open_conn()?;
     let now = utc_now_iso();
     let mut updated = 0usize;
@@ -718,9 +723,10 @@ fn sync_db_path_change(old_path: &Path, new_path: &Path, is_dir: bool) -> Result
         )?;
         // Avoid UNIQUE conflict on asset_aliases.file_path
         let _ = conn.execute("DELETE FROM asset_aliases WHERE file_path = ?1", params![new_str]);
+        // v1.7 修复：副本行的 folder_name 也要跟着新路径更新，否则移动后仍显示旧目录名
         updated += conn.execute(
-            "UPDATE asset_aliases SET file_path = ?1 WHERE file_path = ?2",
-            params![new_str, old_str],
+            "UPDATE asset_aliases SET file_path = ?1, folder_name = ?2 WHERE file_path = ?3",
+            params![new_str, new_folder_name, old_str],
         )?;
     } else {
         let old_prefix = format!("{}/", old_str.trim_end_matches('/'));
@@ -743,9 +749,10 @@ fn sync_db_path_change(old_path: &Path, new_path: &Path, is_dir: bool) -> Result
             if let Some(rest) = p.strip_prefix(&old_prefix) {
                 let np = format!("{}{}", new_prefix, rest);
                 affected_ids.push(aid);
+                // v1.7 修复：目录被搬走后，直接父目录可能已变，folder_name 需按新路径重算
                 updated += conn.execute(
-                    "UPDATE assets SET primary_path = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![np, now, aid],
+                    "UPDATE assets SET primary_path = ?1, folder_name = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![np, parent_folder_name(&np), now, aid],
                 )?;
             }
         }
@@ -762,9 +769,10 @@ fn sync_db_path_change(old_path: &Path, new_path: &Path, is_dir: bool) -> Result
             if let Some(rest) = p.strip_prefix(&old_prefix) {
                 let np = format!("{}{}", new_prefix, rest);
                 let _ = conn.execute("DELETE FROM asset_aliases WHERE file_path = ?1 AND id != ?2", params![np, alid]);
+                // v1.7 修复：同 asset_aliases 文件分支，folder_name 一起更新
                 updated += conn.execute(
-                    "UPDATE asset_aliases SET file_path = ?1 WHERE id = ?2",
-                    params![np, alid],
+                    "UPDATE asset_aliases SET file_path = ?1, folder_name = ?2 WHERE id = ?3",
+                    params![np, parent_folder_name(&np), alid],
                 )?;
             }
         }
@@ -1059,6 +1067,16 @@ mod tests {
         assert!(!dst.join("link.txt").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parent_folder_name_matches_direct_parent() {
+        // 与 scanner 入库口径一致：folder_name = 文件/目录的直接父目录名
+        assert_eq!(parent_folder_name("/Volumes/JD_SSD/a/b.png"), "a");
+        assert_eq!(parent_folder_name("/Volumes/JD_SSD/a/b/"), "a");
+        assert_eq!(parent_folder_name("/Volumes/JD_SSD/a/"), "JD_SSD");
+        assert_eq!(parent_folder_name("/x.png"), "");
+        assert_eq!(parent_folder_name("/"), "");
     }
 
     #[test]

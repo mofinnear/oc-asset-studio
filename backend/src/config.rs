@@ -47,8 +47,14 @@ pub fn thumb_dir() -> PathBuf {
     PathBuf::from(CACHE_ROOT).join("thumbs")
 }
 
+/// 前端静态资源目录。默认固定为共享缓存里的 `dist`；
+/// 可用 `OC_STUDIO_DIST_DIR` 覆盖，便于测试实例使用独立的前端副本，
+/// 不覆盖业主正在运行的实例所服务的目录。
 pub fn dist_dir() -> PathBuf {
-    PathBuf::from(CACHE_ROOT).join("dist")
+    match env::var("OC_STUDIO_DIST_DIR") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+        _ => PathBuf::from(CACHE_ROOT).join("dist"),
+    }
 }
 
 pub fn roster_md() -> PathBuf {

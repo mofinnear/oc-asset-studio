@@ -4,6 +4,7 @@ import {
   ArrowRight,
   ArrowUp,
   Box,
+  Columns2,
   Copy,
   Database,
   ExternalLink,
@@ -35,6 +36,7 @@ import { t, type Lang } from '../i18n';
 import { ExportHandle } from '../dragdrop';
 import { BatchRenameModal, ContextMenu, ContextMenuItem, FolderTransferModal, RenameModal } from './ContextMenu';
 import { DocumentPreview, isDocumentTextExt } from './DocumentPreview';
+import { DualPaneView } from './DualPaneView';
 
 interface Props {
   lang: Lang;
@@ -76,6 +78,19 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
   const [tileSize, setTileSize] = useState(190);
   const [showLeft, setShowLeft] = useState(true);
   const [showRight, setShowRight] = useState(true);
+  /** v1.7：并列双栏文件管理 */
+  /** URL 参数 ?dualpane=/左栏目录|/右栏目录 可直接打开双栏并指定两栏的初始目录。 */
+  const dualParam = (() => {
+    try {
+      const raw = new URLSearchParams(window.location.search).get('dualpane');
+      if (!raw) return null;
+      const [a, b] = raw.split('|');
+      return { a: a || '', b: b || '' };
+    } catch {
+      return null;
+    }
+  })();
+  const [dualPane, setDualPane] = useState(!!dualParam);
 
   const [selected, setSelected] = useState<FsEntry | null>(null);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
@@ -409,6 +424,20 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
   const quickRoots = roots.filter((r) => r.kind === 'quick');
   const volRoots = roots.filter((r) => r.kind === 'volume');
 
+  // v1.7：双栏模式单独占满主区，单栏的全部交互保持原样
+  if (dualPane) {
+    return (
+      <div className="dam-layout">
+        <DualPaneView
+          onNotify={onNotify}
+          onRefreshLibrary={onRefreshLibrary}
+          initialPaths={dualParam || undefined}
+          onExit={() => setDualPane(false)}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="dam-layout">
       {showLeft && (
@@ -612,6 +641,13 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
               </button>
               <button className="icon-btn" onClick={() => navigateTo(currentPath, false)} title="刷新">
                 <RefreshCw size={13} />
+              </button>
+              <button
+                className="icon-btn"
+                onClick={() => setDualPane(true)}
+                title="并列双栏：左右各开一个目录，从一栏拖到另一栏即可搬运文件"
+              >
+                <Columns2 size={14} />
               </button>
 
               <div className="segmented">

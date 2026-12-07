@@ -852,7 +852,34 @@ pub fn duplicate_fs_entry(path_str: &str) -> Result<serde_json::Value> {
     }))
 }
 
-/// Copy one or more files into a destination directory (never overwrites existing files).
+/// Recursively copy a directory tree, skipping symlinks (never follows links out of the tree).
+/// Returns the list of copied regular files.
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let target = dst.join(&name);
+        if meta.is_dir() {
+            out.extend(copy_dir_recursive(&path, &target)?);
+        } else if meta.is_file() {
+            fs::copy(&path, &target)?;
+            out.push(target);
+        }
+    }
+    Ok(out)
+}
+
+/// Copy one or more files/folders into a destination directory (never overwrites existing files).
 pub fn copy_fs_entries(paths: &[String], dest_dir: &str) -> Result<serde_json::Value> {
     let dest = fs::canonicalize(PathBuf::from(dest_dir.trim()))?;
     if !dest.is_dir() {
@@ -868,11 +895,38 @@ pub fn copy_fs_entries(paths: &[String], dest_dir: &str) -> Result<serde_json::V
                 continue;
             }
         };
+        let fname = src.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        if src.is_dir() {
+            // 文件夹：整棵目录树复制（跳过符号链接），并把复制出的文件重新入库
+            if dest.starts_with(&src) {
+                errors.push(format!("不能把文件夹复制到自身子目录: {}", p));
+                continue;
+            }
+            let dst = unique_non_colliding_path(&dest, fname);
+            match copy_dir_recursive(&src, &dst) {
+                Ok(files) => {
+                    let mut ids = Vec::new();
+                    for f in &files {
+                        if let Ok(a) = ensure_single_file_indexed(f) {
+                            ids.push(a);
+                        }
+                    }
+                    copied.push(serde_json::json!({
+                        "from": src.to_string_lossy(),
+                        "to": dst.to_string_lossy(),
+                        "kind": "dir",
+                        "file_count": files.len(),
+                        "asset_ids": ids
+                    }));
+                }
+                Err(e) => errors.push(format!("{}: {}", fname, e)),
+            }
+            continue;
+        }
         if !src.is_file() {
             errors.push(format!("跳过非文件: {}", p));
             continue;
         }
-        let fname = src.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         let dst = unique_non_colliding_path(&dest, fname);
         match fs::copy(&src, &dst) {
             Ok(_) => {
@@ -880,6 +934,7 @@ pub fn copy_fs_entries(paths: &[String], dest_dir: &str) -> Result<serde_json::V
                 copied.push(serde_json::json!({
                     "from": src.to_string_lossy(),
                     "to": dst.to_string_lossy(),
+                    "kind": "file",
                     "asset_id": aid
                 }));
             }
@@ -986,6 +1041,25 @@ pub fn batch_rename_fs_entries(items: &[BatchRenameItem]) -> Result<serde_json::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_copy_dir_recursive_copies_tree_and_skips_symlink() {
+        let base = std::env::temp_dir().join(format!("ocstudio-copydir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src/sub")).unwrap();
+        fs::write(base.join("src/a.txt"), "a").unwrap();
+        fs::write(base.join("src/sub/b.txt"), "b").unwrap();
+        let _ = std::os::unix::fs::symlink(base.join("src/a.txt"), base.join("src/link.txt"));
+
+        let dst = base.join("dst");
+        let files = copy_dir_recursive(&base.join("src"), &dst).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(dst.join("a.txt").exists());
+        assert!(dst.join("sub/b.txt").exists());
+        assert!(!dst.join("link.txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn test_validate_safe_filename_security() {

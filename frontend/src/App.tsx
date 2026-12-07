@@ -70,7 +70,15 @@ export default function App() {
   const [activeSlug, setActiveSlug] = useState<string>(() => localStorage.getItem('studio_preset') || 'anime_oc');
   const [templateEntities, setTemplateEntities] = useState<TemplateEntityItem[]>([]);
 
-  const [tab, setTab] = useState<Tab>('library');
+  /** v1.7：带 ?dualpane= 参数打开时，直接进「文件浏览」并展开双栏。 */
+  const [tab, setTab] = useState<Tab>(() => {
+    try {
+      if (new URLSearchParams(window.location.search).has('dualpane')) return 'bridge';
+    } catch {
+      /* 忽略 URL 解析异常，按默认标签页 */
+    }
+    return 'library';
+  });
   const [summary, setSummary] = useState<SummaryStats | null>(null);
   const [characters, setCharacters] = useState<CharacterItem[]>([]);
   const [tags, setTags] = useState<TagItem[]>([]);

@@ -13,15 +13,21 @@ import WebKit
 
 // MARK: - 常量与工具
 
-let cacheRoot = "/Volumes/LQ1000/build-cache.noindex/oc-asset-studio"
-
 func envValue(_ key: String) -> String? {
     if let v = ProcessInfo.processInfo.environment[key], !v.isEmpty { return v }
     return nil
 }
 
+/// 共享缓存根目录。正常运行时固定为 LQ1000 上的共享缓存；
+/// 测试实例可用 OC_STUDIO_CACHE_ROOT 指到别处，避免覆盖业主正在使用的共享 dist / studio.pid。
+let cacheRoot = envValue("OC_STUDIO_CACHE_ROOT") ?? "/Volumes/LQ1000/build-cache.noindex/oc-asset-studio"
+
 let port = envValue("OC_STUDIO_PORT") ?? "8788"
-let pageURLString = "http://127.0.0.1:\(port)/"
+/// 附加到页面 URL 的查询串（测试用，可选），例如 dualpane=/路径A|/路径B
+/// 这里做一次百分号编码，避免路径里的特殊字符让 URL 解析失败。
+let urlQueryRaw = envValue("OC_STUDIO_URL_QUERY") ?? ""
+let urlQuery = urlQueryRaw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+let pageURLString = "http://127.0.0.1:\(port)/" + (urlQuery.isEmpty ? "" : "?\(urlQuery)")
 let probeFile = envValue("OC_STUDIO_PROBE_FILE")
 let probeSnapshot = envValue("OC_STUDIO_PROBE_SNAPSHOT")
 let probeExit = envValue("OC_STUDIO_PROBE_EXIT") == "1"
@@ -583,11 +589,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             return { x: r.x, y: r.y, w: r.width, h: r.height,
                      text: (s.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 24) };
           });
+          // v1.7 双栏：两栏容器、每一行、路径输入框的实时位置与内容
+          var dpPanes = Array.from(document.querySelectorAll('[data-dpane]')).map(function (p) {
+            var r = p.getBoundingClientRect();
+            return { pane: p.getAttribute('data-dpane'), x: r.x, y: r.y, w: r.width, h: r.height };
+          });
+          var dpRows = Array.from(document.querySelectorAll('[data-drow]')).map(function (row) {
+            var r = row.getBoundingClientRect();
+            var paneEl = row.closest('[data-dpane]');
+            var nameEl = row.querySelector('.dam-pane-name');
+            return {
+              pane: paneEl ? paneEl.getAttribute('data-dpane') : null,
+              kind: row.getAttribute('data-dkind'),
+              path: row.getAttribute('data-dpath'),
+              name: nameEl ? (nameEl.textContent || '') : '',
+              x: r.x, y: r.y, w: r.width, h: r.height,
+              cx: r.x + Math.min(80, r.width / 2), cy: r.y + r.height / 2
+            };
+          });
+          var dpInputs = Array.from(document.querySelectorAll('.dam-pane-head input')).map(function (i) {
+            var paneEl = i.closest('[data-dpane]');
+            var r = i.getBoundingClientRect();
+            return { pane: paneEl ? paneEl.getAttribute('data-dpane') : null,
+                     value: i.value || '', x: r.x, y: r.y, w: r.width, h: r.height };
+          });
           return JSON.stringify({
             exportHandleCount: document.querySelectorAll('.studio-export-handle').length,
             exportHandleRects: handles,
             tileRects: tiles,
             sidebarItems: side,
+            dualPanePanes: dpPanes,
+            dualPaneRows: dpRows,
+            dualPaneInputs: dpInputs,
             dragEvents: (window.__probeDragEvents || []).slice(-60),
             dropActive: document.body.classList.contains('studio-drop-active'),
             toast: toast ? toast.textContent : null,

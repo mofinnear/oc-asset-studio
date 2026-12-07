@@ -27,7 +27,6 @@ type Tab = 'bridge' | 'library' | 'hub' | 'lineage' | 'provenance' | 'ingest';
 const TOPBAR_KEYS = [
   'nav_bridge',
   'nav_library',
-  'nav_modules',
   'nav_lineage',
   'nav_provenance',
   'nav_ingest',
@@ -37,10 +36,16 @@ const TOPBAR_KEYS = [
   'btn_refresh',
 ] as const;
 
+/** 模块页签（角色图鉴 / 场景库 / 自定义模块）各自单独一个 key，slug 决定 */
+const modTopbarKey = (slug: string) => `nav_mod_${slug}`;
+
 /** 默认只显示「文件浏览 + 素材库」，其余先隐藏 */
 const TOPBAR_DEFAULT_KEYS: string[] = ['nav_bridge', 'nav_library'];
 
 const TOPBAR_STORE_KEY = 'studio_topbar_items';
+
+const isKnownTopbarKey = (k: string) =>
+  (TOPBAR_KEYS as readonly string[]).includes(k) || k.startsWith('nav_mod_');
 
 /** 读取本地保存的可见项；读不到或值非法时回落到默认。全勾掉时存的是 "[]"，也是合法值。 */
 const readTopbarVisible = (): string[] => {
@@ -49,7 +54,7 @@ const readTopbarVisible = (): string[] => {
     if (raw !== null) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        return parsed.filter((k): k is string => typeof k === 'string' && (TOPBAR_KEYS as readonly string[]).includes(k));
+        return parsed.filter((k): k is string => typeof k === 'string' && isKnownTopbarKey(k));
       }
     }
   } catch {
@@ -144,10 +149,18 @@ export default function App() {
     setVisibleTopbar((cur) => (cur.includes(key) ? cur.filter((x) => x !== key) : [...cur, key]));
   };
 
-  const topbarItems: { key: string; label: string; desc: string; tab?: Tab }[] = [
+  type TopbarItem = { key: string; label: string; desc: string; tab?: Tab; isCurrent?: boolean };
+
+  const topbarItems: TopbarItem[] = [
     { key: 'nav_bridge', label: t(lang, 'nav_bridge'), desc: '文件树浏览器', tab: 'bridge' },
     { key: 'nav_library', label: t(lang, 'nav_library'), desc: '素材库主界面', tab: 'library' },
-    { key: 'nav_modules', label: '模块页签', desc: '角色图鉴 / 场景库 / 其他已插模块', tab: 'hub' },
+    ...enabledModules.map((mod) => ({
+      key: modTopbarKey(mod.slug),
+      label: mod.hub_title,
+      desc: `模块页签 · ${mod.name}`,
+      tab: 'hub' as Tab,
+      isCurrent: tab === 'hub' && activeSlug === mod.slug,
+    })),
     { key: 'nav_lineage', label: t(lang, 'nav_lineage'), desc: '演进对比台', tab: 'lineage' },
     { key: 'nav_provenance', label: '创作过程档案', desc: '创作过程档案页', tab: 'provenance' },
     { key: 'nav_ingest', label: t(lang, 'nav_ingest'), desc: '扫描打包页', tab: 'ingest' },
@@ -195,8 +208,14 @@ export default function App() {
     try {
       await api.toggleTemplate(tpl.id, next);
       await refreshCore();
-      if (!next && tab === 'hub' && activeSlug === tpl.slug) {
-        setTab('library');
+      if (next) {
+        // 插上模块时同步把它的页签加入可见集合，避免「插上了却看不到入口」
+        setVisibleTopbar((cur) => (cur.includes(modTopbarKey(tpl.slug)) ? cur : [...cur, modTopbarKey(tpl.slug)]));
+      } else {
+        setVisibleTopbar((cur) => cur.filter((k) => k !== modTopbarKey(tpl.slug)));
+        if (tab === 'hub' && activeSlug === tpl.slug) {
+          setTab('library');
+        }
       }
       notify(next ? `已插上模块：${tpl.hub_title}` : `已拔出模块：${tpl.hub_title}（数据保留不丢失）`);
     } catch (e: any) {
@@ -223,6 +242,7 @@ export default function App() {
       setNewModEntity('');
       setCreatingMod(false);
       await refreshCore();
+      setVisibleTopbar((cur) => (cur.includes(modTopbarKey(res.slug)) ? cur : [...cur, modTopbarKey(res.slug)]));
       setActiveSlug(res.slug);
       setTab('hub');
       notify(`已创建并插上自定义模块「${newModHub.trim()}」`);
@@ -250,8 +270,9 @@ export default function App() {
               <Images size={13} /> {t(lang, 'nav_library')}
             </button>
           )}
-          {showTop('nav_modules') &&
-            enabledModules.map((mod) => (
+          {enabledModules
+            .filter((mod) => showTop(modTopbarKey(mod.slug)))
+            .map((mod) => (
               <button
                 key={mod.slug}
                 className={`nav-tab ${tab === 'hub' && activeSlug === mod.slug ? 'active' : ''}`}
@@ -493,7 +514,7 @@ export default function App() {
                     <span style={{ minWidth: 0, flex: 1 }}>
                       <span style={{ fontSize: 12.5, fontWeight: 600, color: '#fff' }}>
                         {item.label}
-                        {item.tab && item.tab === tab && (
+                        {(item.isCurrent ?? (!!item.tab && item.tab === tab)) && (
                           <span style={{ marginLeft: 5, fontSize: 10, color: 'var(--accent)' }}>当前页面</span>
                         )}
                       </span>
@@ -529,7 +550,7 @@ export default function App() {
                 </button>
                 <button
                   className="btn btn-sm"
-                  onClick={() => setVisibleTopbar([...TOPBAR_KEYS])}
+                  onClick={() => setVisibleTopbar([...TOPBAR_KEYS, ...enabledModules.map((m) => modTopbarKey(m.slug))])}
                   style={{ justifyContent: 'center' }}
                 >
                   全部显示

@@ -374,11 +374,22 @@ pub fn init_db_on_conn(conn: &Connection) -> Result<()> {
     if !has_world_wl {
         conn.execute("ALTER TABLE worlds ADD COLUMN world_line_code TEXT NOT NULL DEFAULT ''", [])?;
     }
+    // v1.8 逐张审阅：reviewed=1 表示业主已经对它做出过判定（保留或废弃）。
+    // 只由业主显式点击「保留 / 废弃」写入，翻看不会自动置位。
+    let has_reviewed: bool = conn
+        .prepare("PRAGMA table_info(assets)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|x| x.ok())
+        .any(|col| col == "reviewed");
+    if !has_reviewed {
+        conn.execute("ALTER TABLE assets ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0", [])?;
+    }
     // Create indexes on migrated columns AFTER migrations so fresh & legacy DBs both succeed cleanly
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_assets_media_kind ON assets(is_removed, media_kind);
          CREATE INDEX IF NOT EXISTS idx_assets_color_label ON assets(is_removed, color_label);
-         CREATE INDEX IF NOT EXISTS idx_world_locations_wl ON world_locations(world_line_code);",
+         CREATE INDEX IF NOT EXISTS idx_world_locations_wl ON world_locations(world_line_code);
+         CREATE INDEX IF NOT EXISTS idx_assets_reviewed ON assets(is_removed, reviewed);",
     )?;
     seed_starter_taxonomy(conn)?;
     // Ensure the built-in Scenes cartridge exists even on pre-existing DBs
@@ -756,6 +767,22 @@ pub fn get_summary(conn: &Connection) -> Result<SummaryStats> {
     let total_tags: i64 = conn.query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))?;
     let total_collections: i64 =
         conn.query_row("SELECT COUNT(*) FROM collections", [], |r| r.get(0))?;
+    // v1.8 审阅统计：已判定 / 未判定 / 已标废弃
+    let reviewed_assets: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND COALESCE(reviewed,0) = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let unreviewed_assets: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND COALESCE(reviewed,0) = 0",
+        [],
+        |r| r.get(0),
+    )?;
+    let rejected_assets: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND status = 'rejected'",
+        [],
+        |r| r.get(0),
+    )?;
 
     Ok(SummaryStats {
         total_assets,
@@ -771,6 +798,9 @@ pub fn get_summary(conn: &Connection) -> Result<SummaryStats> {
         total_packs,
         total_tags,
         total_collections,
+        reviewed_assets,
+        unreviewed_assets,
+        rejected_assets,
     })
 }
 
@@ -1276,7 +1306,8 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
             (SELECT COUNT(*) FROM asset_aliases aa WHERE aa.asset_id = a.id AND aa.exists_on_disk = 1) AS alias_count,
             (SELECT COUNT(*) FROM prompt_records p WHERE p.asset_id = a.id) AS prompt_count,
             COALESCE(a.media_kind, 'image') AS media_kind,
-            COALESCE(a.color_label, '') AS color_label
+            COALESCE(a.color_label, '') AS color_label,
+            COALESCE(a.reviewed, 0) AS reviewed
         FROM assets a
         WHERE a.is_removed = 0 AND a.id IN ({})
         ORDER BY (a.status = 'final') DESC, a.rating DESC, a.version_num DESC, a.created_at DESC
@@ -1307,6 +1338,7 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
                 status: r.get(12)?,
                 rating: r.get(13)?,
                 color_label: r.get(23)?,
+                reviewed: r.get(24)?,
                 stack_key: r.get(14)?,
                 version_num: r.get(15)?,
                 stack_count: 1,
@@ -1349,6 +1381,8 @@ pub struct AssetFilter {
     pub aspect_ratio: Option<String>,
     pub unclaimed_only: bool,
     pub collapse_stacks: bool,
+    /// v1.8：Some(0) 只看未判定（未审阅），Some(1) 只看已判定。
+    pub reviewed: Option<i64>,
     pub limit: i64,
     pub offset: i64,
 }
@@ -1416,6 +1450,10 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
                 "(SELECT COUNT(*) FROM asset_aliases aa WHERE aa.asset_id = a.id AND aa.exists_on_disk = 1) > 1".to_string(),
             ),
             "top_rated" => where_clauses.push("a.rating >= 4".to_string()),
+            // v1.8 审阅视图：未判定（业主还没做过取舍）/ 已标废弃
+            "unreviewed" => where_clauses.push("COALESCE(a.reviewed,0) = 0".to_string()),
+            "reviewed" => where_clauses.push("COALESCE(a.reviewed,0) = 1".to_string()),
+            "rejected" => where_clauses.push("a.status = 'rejected'".to_string()),
             _ => {}
         }
     }
@@ -1471,6 +1509,10 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
             where_clauses.push("COALESCE(a.color_label, '') = ?".to_string());
             bind_vals.push(rusqlite::types::Value::Text(v.clone()));
         }
+    }
+    if let Some(rv) = filter.reviewed {
+        where_clauses.push("COALESCE(a.reviewed,0) = ?".to_string());
+        bind_vals.push(rusqlite::types::Value::Integer(rv));
     }
 
     if let Some(ref color_hex) = filter.color {
@@ -1528,7 +1570,8 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
             (SELECT COUNT(*) FROM asset_aliases aa WHERE aa.asset_id = a.id AND aa.exists_on_disk = 1) AS alias_count,
             (SELECT COUNT(*) FROM prompt_records p WHERE p.asset_id = a.id) AS prompt_count,
             COALESCE(a.media_kind, 'image') AS media_kind,
-            COALESCE(a.color_label, '') AS color_label
+            COALESCE(a.color_label, '') AS color_label,
+            COALESCE(a.reviewed, 0) AS reviewed
         FROM assets a
         WHERE {}
         ORDER BY {}{}
@@ -1559,6 +1602,7 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
                 status: r.get(12)?,
                 rating: r.get(13)?,
                 color_label: r.get(23)?,
+                reviewed: r.get(24)?,
                 stack_key: r.get(14)?,
                 version_num: r.get(15)?,
                 stack_count: 1,

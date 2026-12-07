@@ -915,7 +915,7 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
                 "UPDATE asset_aliases SET exists_on_disk = 1 WHERE file_path = ?1",
                 [&file_str],
             )?;
-            if is_final_hint && locked == 0 && status != "final" {
+            if is_final_hint && locked == 0 && status != "final" && status != "rejected" {
                 tx.execute(
                     "UPDATE assets SET status = 'final', updated_at = ?1 WHERE id = ?2",
                     params![now, aid],
@@ -1003,7 +1003,8 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
                         params![me.rating, asset_id],
                     )?;
                 }
-                if !me.status.is_empty() && matches!(me.status.as_str(), "final" | "candidate" | "draft") {
+                // v1.8：清单导入接受 rejected（废弃）状态，便于把「废弃」标记随清单往返。
+                if !me.status.is_empty() && matches!(me.status.as_str(), "final" | "candidate" | "draft" | "rejected") {
                     tx.execute(
                         "UPDATE assets SET status = ?1 WHERE id = ?2 AND manual_locked = 0",
                         params![me.status, asset_id],

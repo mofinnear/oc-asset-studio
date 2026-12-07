@@ -494,6 +494,8 @@ pub struct FsAnnotateReq {
     pub path: String,
     pub rating: Option<i64>,
     pub status: Option<String>,
+    /// v1.8：显式判定「保留 / 废弃」时置 1；与素材制作状态互相独立。
+    pub reviewed: Option<i64>,
     pub add_tag: Option<String>,
     pub remove_tag: Option<String>,
     pub iteration_note: Option<String>,
@@ -524,6 +526,14 @@ pub fn annotate_fs_file(req: FsAnnotateReq) -> Result<serde_json::Value> {
                 params![st.trim(), now, asset_id],
             )?;
         }
+    }
+    // v1.8：显式「保留 / 废弃」判定只写 reviewed，不写 manual_locked，
+    // 避免把审阅标记和素材定稿锁定混为一谈。
+    if let Some(rv) = req.reviewed {
+        conn.execute(
+            "UPDATE assets SET reviewed = ?1, updated_at = ?2 WHERE id = ?3",
+            params![rv.clamp(0, 1), now, asset_id],
+        )?;
     }
     if let Some(ref note) = req.iteration_note {
         conn.execute(

@@ -200,8 +200,8 @@ pub fn tool_definitions_openai() -> Value {
                         "q": { "type": "string", "description": "关键词（文件名/角色/标签/Prompt）" },
                         "character_id": { "type": "integer" },
                         "asset_type": { "type": "string", "enum": ["sheet", "wallpaper", "pilot", "concept"] },
-                        "status": { "type": "string", "enum": ["final", "candidate", "draft"] },
-                        "smart_view": { "type": "string", "enum": ["all", "finals", "untagged", "unclaimed", "duplicates", "top_rated"] },
+                        "status": { "type": "string", "enum": ["final", "candidate", "draft", "rejected"] },
+                        "smart_view": { "type": "string", "enum": ["all", "finals", "untagged", "unclaimed", "duplicates", "top_rated", "unreviewed", "reviewed", "rejected"] },
                         "limit": { "type": "integer", "default": 30 }
                     }
                 }
@@ -244,13 +244,13 @@ pub fn tool_definitions_openai() -> Value {
             "type": "function",
             "function": {
                 "name": "update_assets_meta",
-                "description": "批量修改资产的状态(final/candidate/draft)、星级(0-5)、类型、关联角色ID或迭代备注",
+                "description": "批量修改资产的状态(final/candidate/draft/rejected)、星级(0-5)、类型、关联角色ID或迭代备注",
                 "parameters": {
                     "type": "object",
                     "required": ["asset_ids"],
                     "properties": {
                         "asset_ids": { "type": "array", "items": { "type": "integer" } },
-                        "status": { "type": "string", "enum": ["final", "candidate", "draft"] },
+                        "status": { "type": "string", "enum": ["final", "candidate", "draft", "rejected"] },
                         "rating": { "type": "integer", "minimum": 0, "maximum": 5 },
                         "asset_type": { "type": "string", "enum": ["sheet", "wallpaper", "pilot", "concept"] },
                         "add_character_ids": { "type": "array", "items": { "type": "integer" } },

@@ -236,6 +236,7 @@ struct AssetsQuery {
     aspect_ratio: Option<String>,
     unclaimed_only: Option<bool>,
     collapse_stacks: Option<bool>,
+    reviewed: Option<i64>,
     limit: Option<i64>,
     offset: Option<i64>,
 }
@@ -260,6 +261,7 @@ async fn api_assets(Query(q): Query<AssetsQuery>) -> Response {
         aspect_ratio: q.aspect_ratio,
         unclaimed_only: q.unclaimed_only.unwrap_or(false),
         collapse_stacks: q.collapse_stacks.unwrap_or(false),
+        reviewed: q.reviewed,
         limit: q.limit.unwrap_or(180),
         offset: q.offset.unwrap_or(0),
     };
@@ -319,6 +321,11 @@ async fn api_update_asset(AxumPath(id): AxumPath<i64>, Json(req): Json<UpdateAss
         }
         if let Some(v) = req.iteration_note {
             conn.execute("UPDATE assets SET iteration_note=?1, updated_at=?2 WHERE id=?3", params![v, now, id])?;
+        }
+        // v1.8 审阅标记：业主显式判定「保留 / 废弃」时置 1；撤销判定置 0。
+        // 这里刻意不写 manual_locked：审阅标记与素材定稿状态互相独立。
+        if let Some(v) = req.reviewed {
+            conn.execute("UPDATE assets SET reviewed=?1, updated_at=?2 WHERE id=?3", params![v.clamp(0, 1), now, id])?;
         }
         if let Some(cids) = req.character_ids {
             conn.execute("DELETE FROM asset_characters WHERE asset_id = ?1", [id])?;
@@ -1099,6 +1106,10 @@ async fn api_batch_update(Json(req): Json<BatchUpdateReq>) -> Response {
                 if !sk.is_empty() {
                     conn.execute("UPDATE assets SET stack_key=?1, manual_locked=1, updated_at=?2 WHERE id=?3", params![sk, now, aid])?;
                 }
+            }
+            // v1.8 批量审阅标记
+            if let Some(rv) = req.reviewed {
+                conn.execute("UPDATE assets SET reviewed=?1, updated_at=?2 WHERE id=?3", params![rv.clamp(0, 1), now, aid])?;
             }
         }
         sync_fts_for_assets(&conn, &synced_ids)?;

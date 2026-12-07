@@ -167,6 +167,9 @@ button {
   color: var(--text);
   font-weight: 500;
   transition: all 0.15s;
+  /* v1.8 修复：按钮文字必须保持一行。缺了这条，工具栏空间不够时
+     中文按钮会被压成「每行一个字」的竖排（实测「逐张审阅」「移入待删除区」中招）。 */
+  white-space: nowrap;
 }
 
 .btn:hover:not(:disabled) {
@@ -274,6 +277,12 @@ button {
   background: rgba(251, 191, 36, 0.14);
   color: var(--warn);
   border-color: rgba(251, 191, 36, 0.3);
+}
+
+.chip-danger {
+  background: rgba(251, 113, 133, 0.14);
+  color: var(--danger);
+  border-color: rgba(251, 113, 133, 0.32);
 }
 
 .swatch-row {
@@ -730,6 +739,11 @@ button {
   border-bottom: 1px solid var(--border);
 }
 
+/* v1.8 修复：工具栏里的按钮不许被压扁，空间不够时整块换行 */
+.dam-toolbar .btn {
+  flex-shrink: 0;
+}
+
 .dam-canvas {
   flex: 1;
   overflow-y: auto;
@@ -852,6 +866,9 @@ button {
   background: rgba(12, 13, 18, 0.78);
   color: #e2e8f0;
   backdrop-filter: blur(4px);
+  /* v1.8：徽标文字保持一行，避免被挤成竖排 */
+  white-space: nowrap;
+  flex: none;
 }
 
 /* ── v1.6 拖放 ─────────────────────────────────────────────
@@ -925,6 +942,11 @@ body.studio-drop-active::after {
 .dam-pill.stack {
   background: rgba(139, 92, 246, 0.85);
   color: #fff;
+}
+
+.dam-pill.rejected {
+  background: rgba(251, 113, 133, 0.85);
+  color: #2a0a10;
 }
 
 .dam-tile-footer {

@@ -12,6 +12,12 @@ export interface SummaryStats {
   total_packs: number;
   total_tags: number;
   total_collections: number;
+  /** v1.8：已被业主显式判定过的素材数（reviewed=1） */
+  reviewed_assets: number;
+  /** v1.8：尚未判定过的素材数（reviewed=0） */
+  unreviewed_assets: number;
+  /** v1.8：已标记为「废弃」的素材数（status='rejected'） */
+  rejected_assets: number;
 }
 
 export interface AgentProvider {
@@ -203,6 +209,8 @@ export interface AssetItem {
   ai_tags: AiTagItem[];
   collection_ids: number[];
   created_at: string;
+  /** v1.8：1=业主已显式判定过（保留/废弃）；0=尚未判定。翻看不自动置位。 */
+  reviewed: number;
 }
 
 export interface AssetAlias {

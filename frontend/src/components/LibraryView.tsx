@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
+  Ban,
   Box,
   Check,
   ChevronDown,
@@ -8,6 +9,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Eye,
   FileAudio,
   FileCode,
   FileText,
@@ -41,6 +43,7 @@ import {
 import { api } from '../api';
 import { DocumentPreview, isDocumentTextExt } from './DocumentPreview';
 import { ExportHandle } from '../dragdrop';
+import { ASSET_STATUS_ORDER, statusColor, statusLabel } from '../statusMeta';
 import type {
   AiTagSummary,
   AssetDetail,
@@ -63,6 +66,7 @@ import {
   FolderTransferModal,
   RenameModal,
 } from './ContextMenu';
+import { ReviewSession } from './ReviewSession';
 
 interface Props {
   summary: SummaryStats | null;
@@ -160,6 +164,9 @@ export const LibraryView: React.FC<Props> = ({
 
   // Pending deletes review state
   const [pendingDeletes, setPendingDeletes] = useState<PendingDeleteItem[]>([]);
+
+  // v1.8 逐张审阅面板（业主自己一张张看、一张张标记，程序不替它做取舍）
+  const [reviewOpen, setReviewOpen] = useState(false);
 
   // Toolbar & Filter Popover state
   const [q, setQ] = useState('');
@@ -278,7 +285,8 @@ export const LibraryView: React.FC<Props> = ({
     setActiveEntityId(null);
     setActiveTagId(null);
     setActiveAiTag('');
-    if (sv === 'pending_deletes') {
+    if (sv === 'pending_deletes' || sv === 'rejected') {
+      // 「已标废弃」视图需要待删除清单来去重、并标出哪些已经移入待删除区
       loadPendingDeletes();
     }
   };
@@ -525,6 +533,10 @@ export const LibraryView: React.FC<Props> = ({
       loadPendingDeletes();
       return;
     }
+    if (smartView === 'rejected') {
+      // 「已标废弃」视图仍要正常出图，但额外需要待删除清单做去重与状态标记
+      loadPendingDeletes();
+    }
     // 过滤/排序条件变化后，旧的列分配不再适用，清空后按新结果重新分配
     masonryAssignRef.current.clear();
     pendingRemovalRef.current = null;
@@ -563,6 +575,8 @@ export const LibraryView: React.FC<Props> = ({
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // v1.8：逐张审阅面板打开时，素材库的全局快捷键整体让位给面板自己处理
+      if (reviewOpen) return;
       const tag = (e.target as HTMLElement)?.tagName;
       const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 
@@ -640,6 +654,19 @@ export const LibraryView: React.FC<Props> = ({
         return;
       }
 
+      if (lightboxId !== null && e.key.toLowerCase() === 'x') {
+        const target = items.find((i) => i.id === lightboxId) || detail?.asset;
+        if (!target) return;
+        e.preventDefault();
+        api.updateAsset(target.id, { status: 'rejected', reviewed: 1 }).then((d) => {
+          setDetail(d);
+          loadAssets();
+          onRefreshAll();
+          onNotify('已标为废弃（文件未删除）');
+        });
+        return;
+      }
+
       if (activeId && e.key === 'F2') {
         e.preventDefault();
         const target = items.find((i) => i.id === activeId) || detail?.asset;
@@ -663,7 +690,7 @@ export const LibraryView: React.FC<Props> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeId, lightboxId, items, checkedIds, detail, showFilterPopover]);
+  }, [activeId, lightboxId, items, checkedIds, detail, showFilterPopover, reviewOpen]);
 
   const handleAssetContextMenu = (a: AssetItem, e: React.MouseEvent) => {
     e.preventDefault();
@@ -1093,6 +1120,68 @@ export const LibraryView: React.FC<Props> = ({
     }
   };
 
+  // v1.8：把「已标废弃」的素材批量移入 99_待删除区。
+  // 复用既有 POST /api/pending-deletes/stage 链路（safe-rm → 99_待删除，可一键还原），不新造删除通道。
+  const handleStageRejected = async () => {
+    try {
+      // 逐张审阅是按版本逐条标记的，所以这里 collapse_stacks=false，把每个版本都取出来；
+      // stage 只搬动 primary_path，多副本素材的其余副本仍留在素材库里，需要业主单独处理。
+      const ids: number[] = [];
+      const PAGE_SIZE = 500;
+      let offset = 0;
+      for (let guard = 0; guard < 40; guard++) {
+        const res = await api.getAssets({
+          smart_view: 'rejected',
+          collapse_stacks: false,
+          limit: PAGE_SIZE,
+          offset,
+        });
+        ids.push(...res.items.map((i) => i.id));
+        offset += res.items.length;
+        if (res.items.length === 0 || ids.length >= res.total) break;
+      }
+      // 已经在待删除区（restored=0）的不再重复搬动
+      const pendingIds = new Set(pendingDeletes.map((p) => p.asset_id));
+      const todo = ids.filter((id) => !pendingIds.has(id));
+      const already = ids.length - todo.length;
+      if (todo.length === 0) {
+        onNotify(
+          already > 0
+            ? `已标废弃的 ${already} 项都已在待删除区，无需重复操作`
+            : '当前没有已标废弃、且尚未移入待删除区的素材'
+        );
+        return;
+      }
+      const ok = window.confirm(
+        `将把 ${todo.length} 个「已标废弃」的素材通过 safe-rm 安全移入 99_待删除/（绝不真删，可在「待删除审阅」一键还原）。\n` +
+          (already > 0 ? `另有 ${already} 项已在待删除区，将自动跳过。\n` : '') +
+          '确认继续？'
+      );
+      if (!ok) return;
+      let staged = 0;
+      const errors: string[] = [];
+      for (let i = 0; i < todo.length; i += 50) {
+        const batch = todo.slice(i, i + 50);
+        try {
+          const res = await api.stagePendingDelete(batch, '素材库批量移入待删除区（已标废弃）', '用户手动');
+          staged += res.staged_count || 0;
+          if (res.errors?.length) errors.push(...res.errors);
+        } catch (e: any) {
+          errors.push(e.message);
+        }
+      }
+      await loadPendingDeletes();
+      loadAssets();
+      onRefreshAll();
+      onNotify(
+        `已移入待删除区 ${staged} 项${already > 0 ? `（跳过已在待删区的 ${already} 项）` : ''}` +
+          (errors.length > 0 ? `；${errors.length} 项失败，首条原因：${errors[0]}` : '')
+      );
+    } catch (e: any) {
+      onNotify(`批量移入待删失败: ${e.message}`);
+    }
+  };
+
   const handleRestorePending = async (item: PendingDeleteItem) => {
     try {
       await api.restorePendingDelete(item.id);
@@ -1247,9 +1336,10 @@ export const LibraryView: React.FC<Props> = ({
           <div className="dam-tile-check" onClick={(e) => toggleCheck(a.id, e)}>
             {isChecked && <Check size={13} strokeWidth={3} />}
           </div>
-          {(a.status === 'final' || a.stack_count > 1) && (
+          {(a.status === 'final' || a.status === 'rejected' || a.stack_count > 1) && (
             <div className="dam-tile-top-right">
               {a.status === 'final' && <span className="dam-pill final">定稿</span>}
+              {a.status === 'rejected' && <span className="dam-pill rejected">废弃</span>}
               {a.stack_count > 1 && <span className="dam-pill stack">{a.stack_count}版</span>}
             </div>
           )}
@@ -1283,6 +1373,12 @@ export const LibraryView: React.FC<Props> = ({
 
   const activeCollection = collections.find((c) => c.id === activeCollectionId) || null;
   const lightboxAsset = lightboxId ? items.find((i) => i.id === lightboxId) || detail?.asset || null : null;
+
+  // v1.8：已经在待删除区里的素材 id（restored=0），用来在「已标废弃」视图里标出「已移入待删除」
+  const pendingAssetIds = useMemo(
+    () => new Set(pendingDeletes.map((p) => p.asset_id)),
+    [pendingDeletes]
+  );
 
   return (
     <div className="dam-layout">
@@ -1333,6 +1429,32 @@ export const LibraryView: React.FC<Props> = ({
                 >
                   <span className="sidebar-item-left"><Layers size={13} color="#a78bfa" /><span className="sidebar-item-label">重复副本</span></span>
                   <span className="sidebar-count">{summary?.duplicate_assets ?? 0}</span>
+                </button>
+                <button
+                  className={`sidebar-item ${smartView === 'unreviewed' ? 'active' : ''}`}
+                  onClick={() => selectSmartView('unreviewed')}
+                  title="尚未做过取舍的素材（业主逐张审阅的对象）"
+                >
+                  <span className="sidebar-item-left"><Eye size={13} color="#38bdf8" /><span className="sidebar-item-label">未审阅</span></span>
+                  <span className="sidebar-count">{summary?.unreviewed_assets ?? 0}</span>
+                </button>
+                <button
+                  className={`sidebar-item ${smartView === 'reviewed' ? 'active' : ''}`}
+                  onClick={() => selectSmartView('reviewed')}
+                  title="业主已经判定过取舍的素材"
+                >
+                  <span className="sidebar-item-left"><Check size={13} color="#34d399" /><span className="sidebar-item-label">已审阅</span></span>
+                  <span className="sidebar-count">{summary?.reviewed_assets ?? 0}</span>
+                </button>
+                <button
+                  className={`sidebar-item ${smartView === 'rejected' ? 'active' : ''}`}
+                  onClick={() => selectSmartView('rejected')}
+                  title="已标记为废弃、等待移入待删除区的素材"
+                >
+                  <span className="sidebar-item-left"><Ban size={13} color="#fb7185" /><span className="sidebar-item-label">已标废弃</span></span>
+                  <span className="sidebar-count" style={{ color: (summary?.rejected_assets ?? 0) > 0 ? 'var(--danger)' : undefined }}>
+                    {summary?.rejected_assets ?? 0}
+                  </span>
                 </button>
                 <button
                   className={`sidebar-item ${smartView === 'pending_deletes' ? 'active' : ''}`}
@@ -1702,7 +1824,7 @@ export const LibraryView: React.FC<Props> = ({
       <section className="dam-center">
         {/* Clean Minimal Toolbar */}
         <div className="dam-toolbar" style={{ padding: '7px 14px', justifyContent: 'space-between' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, rowGap: 6, flexWrap: 'wrap', flex: '1 1 auto', minWidth: 0 }}>
             <button
               className="icon-btn"
               onClick={() => setShowLeftSidebar((v) => !v)}
@@ -1841,9 +1963,28 @@ export const LibraryView: React.FC<Props> = ({
                 <Download size={12} /> 规整导出
               </button>
             )}
+
+            {/* v1.8：逐张审阅入口 —— 业主自己一张一张看、一张一张标记，程序不替它做取舍 */}
+            <button
+              className="btn btn-sm"
+              onClick={() => setReviewOpen(true)}
+              title="逐张审阅：一张一张看，自己决定「保留」还是「标为废弃」"
+            >
+              <Eye size={12} /> 逐张审阅
+            </button>
+
+            {smartView === 'rejected' && (
+              <button
+                className="btn btn-sm"
+                onClick={() => void handleStageRejected()}
+                title="把「已标废弃」的素材通过 safe-rm 移入 99_待删除区（可一键还原，绝不真删）"
+              >
+                <Trash2 size={12} /> 移入待删除区
+              </button>
+            )}
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexShrink: 1 }}>
             <span style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
               {smartView === 'pending_deletes'
                 ? `${pendingDeletes.length} 项待审`
@@ -1851,6 +1992,22 @@ export const LibraryView: React.FC<Props> = ({
                   ? '加载中...'
                   : `${total} 项`}
             </span>
+
+            {smartView === 'rejected' && (
+              <span
+                style={{
+                  fontSize: 11,
+                  color: 'var(--text-dim)',
+                  minWidth: 0,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  maxWidth: 280,
+                }}
+              >
+                标「废弃」只打标记、不删文件；要清掉请点上方「移入待删除区」
+              </span>
+            )}
 
             {smartView !== 'pending_deletes' && (
               <>
@@ -2124,8 +2281,14 @@ export const LibraryView: React.FC<Props> = ({
                     <td style={{ padding: '6px 10px', color: 'var(--text-dim)' }}>
                       {({ image: '图片', video: '视频', audio: '音频', document: '文档', vector: '矢量', model3d: '3D', cad: 'CAD' } as Record<string, string>)[a.media_kind] || a.media_kind}
                     </td>
-                    <td style={{ padding: '6px 10px', color: a.status === 'final' ? 'var(--final)' : 'var(--text-dim)' }}>
-                      {a.status === 'final' ? '定稿' : a.status === 'candidate' ? '候选' : '草稿'}
+                    <td style={{ padding: '6px 10px', color: statusColor(a.status) }}>
+                      {statusLabel(a.status)}
+                      {a.reviewed ? (
+                        <span style={{ marginLeft: 6, color: 'var(--text-dim)' }}>·已判定</span>
+                      ) : null}
+                      {pendingAssetIds.has(a.id) ? (
+                        <span style={{ marginLeft: 6, color: 'var(--warn)' }}>·已移入待删除</span>
+                      ) : null}
                     </td>
                     <td style={{ padding: '6px 10px', color: 'var(--warn)' }}>{a.rating > 0 ? '★'.repeat(a.rating) : '-'}</td>
                     <td style={{ padding: '6px 10px', color: 'var(--accent)' }}>{a.tags.map((t) => `#${t.name}`).join(' ') || '-'}</td>
@@ -2377,18 +2540,24 @@ export const LibraryView: React.FC<Props> = ({
               <div className="flat-section">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                   <div className="segmented">
-                    {(['draft', 'candidate', 'final'] as const).map((st) => (
+                    {ASSET_STATUS_ORDER.map((st) => (
                       <button
                         key={st}
                         className={detail.asset.status === st ? 'active' : ''}
+                        style={detail.asset.status === st ? { color: statusColor(st) } : undefined}
+                        title={st === 'rejected' ? '标为废弃（只打标记，不删文件）' : undefined}
                         onClick={async () => {
-                          const d = await api.updateAsset(detail.asset.id, { status: st });
+                          const d = await api.updateAsset(detail.asset.id, {
+                            status: st,
+                            // 标为废弃＝已经做过取舍，顺手把「已判定」置上
+                            ...(st === 'rejected' ? { reviewed: 1 } : {}),
+                          });
                           setDetail(d);
                           loadAssets();
                           onRefreshAll();
                         }}
                       >
-                        {st === 'final' ? '定稿' : st === 'candidate' ? '候选' : '草稿'}
+                        {statusLabel(st)}
                       </button>
                     ))}
                   </div>
@@ -2409,9 +2578,36 @@ export const LibraryView: React.FC<Props> = ({
                     ))}
                   </div>
                 </div>
-              </div>
 
-              {/* Tags (Clean Pills + Single Input) */}
+                {/* v1.8 审阅判定标记：与「定稿/候选/草稿/废弃」互不影响，只是记录「这张你已经做过取舍」 */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 9, flexWrap: 'wrap' }}>
+                  <span
+                    className="chip"
+                    style={{ color: detail.asset.reviewed ? 'var(--accent)' : 'var(--text-dim)' }}
+                  >
+                    {detail.asset.reviewed ? '已判定' : '未判定'}
+                  </span>
+                  <button
+                    className="btn btn-sm"
+                    onClick={async () => {
+                      const d = await api.updateAsset(detail.asset.id, {
+                        reviewed: detail.asset.reviewed ? 0 : 1,
+                      });
+                      setDetail(d);
+                      loadAssets();
+                      onRefreshAll();
+                    }}
+                    title="「已判定」只记录你看这张图时做过取舍，不改变定稿/废弃状态"
+                  >
+                    {detail.asset.reviewed ? '取消「已判定」' : '标记为「已判定」'}
+                  </button>
+                  {detail.asset.status === 'rejected' && (
+                    <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>
+                      废弃只是打标记；要清掉请到「已标废弃」里点「移入待删除区」
+                    </span>
+                  )}
+                </div>
+              </div>
               <div className="flat-section">
                 <div className="flat-label">标签</div>
                 {detail.asset.tags.length > 0 && (
@@ -2844,9 +3040,30 @@ export const LibraryView: React.FC<Props> = ({
               >
                 {lightboxAsset.status === 'final' ? '★ 定稿' : '设为定稿'}
               </button>
+              <span className="chip" style={{ color: statusColor(lightboxAsset.status) }}>
+                {statusLabel(lightboxAsset.status)}
+              </span>
+              <button
+                className="btn btn-sm"
+                style={{
+                  padding: '2px 8px',
+                  fontSize: 11,
+                  color: lightboxAsset.status === 'rejected' ? 'var(--danger)' : undefined,
+                }}
+                title="标为废弃：只是打标记，文件不会被删除；之后可在「已标废弃」里统一移入待删除区"
+                onClick={async () => {
+                  const d = await api.updateAsset(lightboxAsset.id, { status: 'rejected', reviewed: 1 });
+                  setDetail(d);
+                  loadAssets();
+                  onRefreshAll();
+                  onNotify('已标为废弃（文件未删除）');
+                }}
+              >
+                {lightboxAsset.status === 'rejected' ? '已标废弃' : '标为废弃'}
+              </button>
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>←/→ 切图 · 1-5 打星 · 6-9 标色 · F 定稿 · Esc 退出</span>
+              <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>←/→ 切图 · 1-5 打星 · 6-9 标色 · F 定稿 · X 标废弃 · Esc 退出</span>
               <button
                 className="btn btn-primary btn-sm"
                 onClick={() => {
@@ -2955,6 +3172,21 @@ export const LibraryView: React.FC<Props> = ({
           />
         );
       })()}
+
+      {/* v1.8 逐张审阅面板（业主自己一张张看、一张张标记） */}
+      {reviewOpen && (
+        <ReviewSession
+          onClose={() => setReviewOpen(false)}
+          onNotify={onNotify}
+          onRefreshAll={onRefreshAll}
+          onReviewed={() => {
+            loadAssets();
+            void loadPendingDeletes();
+            // v1.8 修复：必须同时刷新 summary，否则侧栏「未审阅/已审阅/已标废弃」计数停在旧值
+            onRefreshAll();
+          }}
+        />
+      )}
 
       {batchRenameAssets && (
         <BatchRenameModal

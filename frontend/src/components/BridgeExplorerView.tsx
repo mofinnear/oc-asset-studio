@@ -37,6 +37,7 @@ import { ExportHandle } from '../dragdrop';
 import { BatchRenameModal, ContextMenu, ContextMenuItem, FolderTransferModal, RenameModal } from './ContextMenu';
 import { DocumentPreview, isDocumentTextExt } from './DocumentPreview';
 import { DualPaneView } from './DualPaneView';
+import { ASSET_STATUS_ORDER, statusColor, statusLabel } from '../statusMeta';
 
 interface Props {
   lang: Lang;
@@ -218,6 +219,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
   const handleAnnotate = async (patch: {
     rating?: number;
     status?: string;
+    reviewed?: number;
     add_tag?: string;
     remove_tag?: string;
   }) => {
@@ -922,13 +924,17 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
               <div className="flat-section">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                   <div className="segmented">
-                    {(['draft', 'candidate', 'final'] as const).map((st) => (
+                    {ASSET_STATUS_ORDER.map((st) => (
                       <button
                         key={st}
                         className={(selected.status || 'draft') === st ? 'active' : ''}
-                        onClick={() => handleAnnotate({ status: st })}
+                        style={(selected.status || 'draft') === st ? { color: statusColor(st) } : undefined}
+                        title={st === 'rejected' ? '标为废弃（只打标记，不删文件）' : undefined}
+                        onClick={() =>
+                          handleAnnotate(st === 'rejected' ? { status: st, reviewed: 1 } : { status: st })
+                        }
                       >
-                        {st === 'final' ? '定稿' : st === 'candidate' ? '候选' : '草稿'}
+                        {statusLabel(st)}
                       </button>
                     ))}
                   </div>

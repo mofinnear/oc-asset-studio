@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { GitBranch, Layers, Search, Star, Trash2, Copy, Plus } from 'lucide-react';
 import { api } from '../api';
 import type { AssetDetail, AssetItem, CharacterItem } from '../types';
+import { ASSET_STATUS_ORDER, statusLabel } from '../statusMeta';
 
 interface Props {
   characters: CharacterItem[];
@@ -166,6 +167,7 @@ export const GalleryView: React.FC<Props> = ({
           <option value="final">精选定稿</option>
           <option value="candidate">候选</option>
           <option value="draft">过程稿</option>
+          <option value="rejected">废弃</option>
         </select>
 
         <select className="select" value={aspectRatio} onChange={(e) => setAspectRatio(e.target.value)}>
@@ -204,6 +206,7 @@ export const GalleryView: React.FC<Props> = ({
                     <div className="thumb-badges-group">
                       {a.status === 'final' && <span className="chip chip-final">定稿</span>}
                       {a.status === 'candidate' && <span className="chip chip-warn">候选</span>}
+                      {a.status === 'rejected' && <span className="chip chip-danger">废弃</span>}
                       <span className="chip chip-accent">V{a.version_num}</span>
                       {a.stack_count > 1 && (
                         <span className="chip chip-violet">{a.stack_count}版堆叠</span>
@@ -264,13 +267,16 @@ export const GalleryView: React.FC<Props> = ({
             <div className="section-box">
               <div className="section-label">状态与评分</div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {(['final', 'candidate', 'draft'] as const).map((st) => (
+                {ASSET_STATUS_ORDER.map((st) => (
                   <button
                     key={st}
                     className={`btn btn-sm ${detail.asset.status === st ? 'btn-primary' : ''}`}
-                    onClick={() => patchSelected({ status: st })}
+                    title={st === 'rejected' ? '标为废弃（只打标记，不删文件）' : undefined}
+                    onClick={() =>
+                      patchSelected(st === 'rejected' ? { status: st, reviewed: 1 } : { status: st })
+                    }
                   >
-                    {st === 'final' ? '定稿' : st === 'candidate' ? '候选' : '草稿'}
+                    {statusLabel(st)}
                   </button>
                 ))}
                 <div style={{ display: 'flex', alignItems: 'center', gap: 2, marginLeft: 'auto' }}>

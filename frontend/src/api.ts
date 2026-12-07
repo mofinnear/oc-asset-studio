@@ -198,7 +198,7 @@ export const api = {
     }),
   getPendingDeletes: () => request<PendingDeleteItem[]>('/api/pending-deletes'),
   stagePendingDelete: (asset_ids: number[], reason: string, requested_by = 'user') =>
-    request<{ ok: boolean; staged_count: number }>('/api/pending-deletes/stage', {
+    request<{ ok: boolean; staged_count: number; errors?: string[]; notice?: string }>('/api/pending-deletes/stage', {
       method: 'POST',
       body: JSON.stringify({ asset_ids, reason, requested_by }),
     }),
@@ -293,6 +293,7 @@ export const api = {
     path: string;
     rating?: number;
     status?: string;
+    reviewed?: number;
     add_tag?: string;
     remove_tag?: string;
     iteration_note?: string;

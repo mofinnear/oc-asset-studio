@@ -504,7 +504,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             "x": s0.x,
             "y": sh - s1.y,
             "w": s1.x - s0.x,
-            "h": s1.y - s0.y,
+            "h": s0.y - s1.y,
         ]
     }
 
@@ -602,6 +602,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                    let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
                     for (k, v) in obj { self.probePayload[k] = v }
                     self.probePayload["webViewQuartzFrame"] = self.webViewQuartzFrame()
+                    self.probePayload["screenInfo"] = self.screenInfo()
                     self.probePayload["liveTick"] = tick
                     self.writeProbeFile()
                 }
@@ -713,6 +714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         }
         for (k, v) in payload { probePayload[k] = v }
         probePayload["webViewQuartzFrame"] = webViewQuartzFrame()
+        probePayload["screenInfo"] = screenInfo()
         writeProbeFile()
         if let snapPath = probeSnapshot {
             let cfg = WKSnapshotConfiguration()

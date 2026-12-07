@@ -35,6 +35,7 @@ import {
   Star,
   Tag,
   Trash2,
+  Type,
   X,
 } from 'lucide-react';
 import { api } from '../api';
@@ -147,6 +148,13 @@ export const LibraryView: React.FC<Props> = ({
   const [collapseStacks, setCollapseStacks] = useState(true);
   const [layoutMode, setLayoutMode] = useState<'masonry' | 'grid' | 'filmstrip' | 'list'>('masonry');
   const [tileSize, setTileSize] = useState(230);
+  // 瀑布流 / 网格的卡片文字（文件名 + 比例 + 尺寸）：默认隐藏，工具栏可一键切换，选择记在本机
+  const [showTileCaption, setShowTileCaption] = useState<boolean>(
+    () => localStorage.getItem('studio_tile_caption') === '1'
+  );
+  useEffect(() => {
+    localStorage.setItem('studio_tile_caption', showTileCaption ? '1' : '0');
+  }, [showTileCaption]);
   const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
 
   // Create tag / collection inline state
@@ -1153,6 +1161,7 @@ export const LibraryView: React.FC<Props> = ({
           e.dataTransfer.setData('text/asset-ids', JSON.stringify(ids));
         }}
         className={`dam-tile ${isActive ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
+        title={showTileCaption ? undefined : a.filename}
         onClick={(e) => handleTileClick(a, e)}
         onContextMenu={(e) => handleAssetContextMenu(a, e)}
         onDoubleClick={() => {
@@ -1191,26 +1200,28 @@ export const LibraryView: React.FC<Props> = ({
             </div>
           )}
         </div>
-        <div className="dam-tile-footer">
-          <div className="dam-tile-name" title={a.filename} style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-            {colorLabelHex(a.color_label) && (
-              <span
-                style={{
-                  width: 7,
-                  height: 7,
-                  borderRadius: '50%',
-                  background: colorLabelHex(a.color_label)!,
-                  flexShrink: 0,
-                }}
-              />
-            )}
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{a.filename}</span>
+        {showTileCaption && (
+          <div className="dam-tile-footer">
+            <div className="dam-tile-name" title={a.filename} style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+              {colorLabelHex(a.color_label) && (
+                <span
+                  style={{
+                    width: 7,
+                    height: 7,
+                    borderRadius: '50%',
+                    background: colorLabelHex(a.color_label)!,
+                    flexShrink: 0,
+                  }}
+                />
+              )}
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{a.filename}</span>
+            </div>
+            <div className="dam-tile-sub">
+              <span>{a.characters[0]?.name_zh || a.aspect_ratio}</span>
+              <span>{a.rating > 0 ? '★'.repeat(a.rating) : `${a.width}×${a.height}`}</span>
+            </div>
           </div>
-          <div className="dam-tile-sub">
-            <span>{a.characters[0]?.name_zh || a.aspect_ratio}</span>
-            <span>{a.rating > 0 ? '★'.repeat(a.rating) : `${a.width}×${a.height}`}</span>
-          </div>
-        </div>
+        )}
       </div>
     );
   };
@@ -1817,6 +1828,17 @@ export const LibraryView: React.FC<Props> = ({
                     <List size={13} />
                   </button>
                 </div>
+
+                {layoutMode !== 'list' && (
+                  <button
+                    className={`icon-btn ${showTileCaption ? 'active' : ''}`}
+                    onClick={() => setShowTileCaption((v) => !v)}
+                    title={showTileCaption ? '隐藏卡片文字（文件名 / 比例 / 尺寸）' : '显示卡片文字（文件名 / 比例 / 尺寸）'}
+                    aria-label={showTileCaption ? '隐藏卡片文字' : '显示卡片文字'}
+                  >
+                    <Type size={15} />
+                  </button>
+                )}
 
                 {(layoutMode === 'masonry' || layoutMode === 'grid') && (
                   <input

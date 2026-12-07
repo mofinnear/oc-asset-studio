@@ -43,8 +43,18 @@ pub fn db_path() -> PathBuf {
     db_dir().join("library.db")
 }
 
+/// 运行期缓存根目录。默认固定为共享缓存 `CACHE_ROOT`；
+/// 可用 `OC_STUDIO_CACHE_ROOT` 覆盖（与原生壳的同名变量一致），
+/// 便于测试实例把缩略图等派生物写到自己名下，不污染业主在用的共享缓存。
+pub fn cache_root() -> PathBuf {
+    match env::var("OC_STUDIO_CACHE_ROOT") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+        _ => PathBuf::from(CACHE_ROOT),
+    }
+}
+
 pub fn thumb_dir() -> PathBuf {
-    PathBuf::from(CACHE_ROOT).join("thumbs")
+    cache_root().join("thumbs")
 }
 
 /// 前端静态资源目录。默认固定为共享缓存里的 `dist`；
@@ -53,7 +63,7 @@ pub fn thumb_dir() -> PathBuf {
 pub fn dist_dir() -> PathBuf {
     match env::var("OC_STUDIO_DIST_DIR") {
         Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
-        _ => PathBuf::from(CACHE_ROOT).join("dist"),
+        _ => cache_root().join("dist"),
     }
 }
 

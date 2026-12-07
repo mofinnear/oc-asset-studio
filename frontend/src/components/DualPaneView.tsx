@@ -465,7 +465,7 @@ export function DualPaneView({
           <FolderOpen size={14} />
         </button>
         {onExit && (
-          <button className="icon-btn" title="退出双栏，回到单栏浏览" onClick={onExit}>
+          <button className="dam-dual-exit" title="退出双栏，回到单栏浏览" onClick={onExit}>
             退出双栏
           </button>
         )}

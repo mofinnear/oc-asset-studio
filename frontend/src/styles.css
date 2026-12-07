@@ -1445,6 +1445,26 @@ body.studio-drop-active::after {
   text-align: right;
   flex-shrink: 0;
 }
+/* 双栏工具栏右侧的文字按钮：宽度自适应，文字不折行（v1.7 修复） */
+.dam-dual-exit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.12s, color 0.12s;
+}
+.dam-dual-exit:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+}
 .dam-drag-ghost {
   position: fixed;
   z-index: 9999;

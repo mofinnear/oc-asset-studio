@@ -2538,8 +2538,8 @@ export const LibraryView: React.FC<Props> = ({
 
               {/* Status & Stars */}
               <div className="flat-section">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <div className="segmented">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                  <div className="segmented segmented-status">
                     {ASSET_STATUS_ORDER.map((st) => (
                       <button
                         key={st}

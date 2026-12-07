@@ -1195,6 +1195,17 @@ body.studio-drop-active::after {
   font-weight: 600;
 }
 
+/* 四态状态按钮（草稿/候选/定稿/废弃）：
+   整块不参与压缩，且按钮文字不换行 —— 否则在窄侧栏里中文会被压成竖排单字。 */
+.segmented-status {
+  flex: none;
+}
+
+.segmented-status button {
+  white-space: nowrap;
+  padding: 3px 7px;
+}
+
 .sidebar-heading-btn {
   display: flex;
   align-items: center;

@@ -1225,3 +1225,10 @@ button {
 }
 
 
+@keyframes mcode-spin {
+  to { transform: rotate(360deg); }
+}
+
+.spin {
+  animation: mcode-spin 0.9s linear infinite;
+}

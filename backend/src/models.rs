@@ -8,6 +8,8 @@ pub struct ScanStats {
     pub prompts_imported: usize,
     pub lineage_edges_created: usize,
     pub characters_synced: usize,
+    /// 被识别为媒体附属说明文件（sidecar）而未入库的文档数量
+    pub excluded_sidecar_documents: usize,
     pub elapsed_ms: u128,
 }
 

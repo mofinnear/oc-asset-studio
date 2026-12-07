@@ -26,8 +26,17 @@ pub fn port() -> u16 {
         .unwrap_or(DEFAULT_PORT)
 }
 
+/// Studio 工作目录。默认固定为 `STUDIO_DIR`；可用环境变量 `OC_STUDIO_DIR` 覆盖，
+/// 便于在库副本上做扫描验证而不污染正式素材库。
+pub fn studio_dir() -> PathBuf {
+    match env::var("OC_STUDIO_DIR") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+        _ => PathBuf::from(STUDIO_DIR),
+    }
+}
+
 pub fn db_dir() -> PathBuf {
-    PathBuf::from(STUDIO_DIR).join(".studio-db")
+    studio_dir().join(".studio-db")
 }
 
 pub fn db_path() -> PathBuf {
@@ -43,15 +52,15 @@ pub fn dist_dir() -> PathBuf {
 }
 
 pub fn roster_md() -> PathBuf {
-    PathBuf::from(STUDIO_DIR).join("prompts/anime-protagonist-roster.md")
+    studio_dir().join("prompts/anime-protagonist-roster.md")
 }
 
 pub fn final_prompts_md() -> PathBuf {
-    PathBuf::from(STUDIO_DIR).join("prompts/final-protagonist-prompts.md")
+    studio_dir().join("prompts/final-protagonist-prompts.md")
 }
 
 pub fn build_pack_script() -> PathBuf {
-    PathBuf::from(STUDIO_DIR).join("scripts/build_pack.py")
+    studio_dir().join("scripts/build_pack.py")
 }
 
 pub fn ensure_runtime_dirs() -> anyhow::Result<()> {
@@ -67,21 +76,56 @@ pub fn is_image_ext(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn is_supported_media_ext(path: &Path) -> bool {
+/// 文件扩展名（小写，无点）。无法解析时返回空串。
+pub fn ext_lower(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|e| {
-            matches!(
-                e.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
-                    | "mp4" | "mov" | "webm" | "mkv" | "m4v"
-                    | "mp3" | "wav" | "flac" | "m4a" | "ogg"
-                    | "pdf" | "svg" | "psd" | "ai" | "eps"
-                    | "glb" | "gltf" | "obj" | "fbx" | "stl"
-                    | "dwg" | "dxf"
-            )
-        })
-        .unwrap_or(false)
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// 可在文件浏览中做正文预览的文档扩展名。
+/// `pdf` 走浏览器内嵌渲染，其余走正文抽取。
+pub const DOCUMENT_PREVIEW_EXTS: &[&str] = &[
+    "pdf", "md", "txt", "json", "yaml", "yml", "csv", "doc", "docx", "rtf", "odt",
+];
+
+/// 允许进入素材库的文档扩展名。
+/// 与预览集的差别是 `json` / `yaml` / `yml`：它们在扫描根里是模型元数据、训练配置等
+/// 机器数据产物（实测单文件最大约 9MB），入库是噪声，故只在文件浏览里展示、不进素材库。
+pub const DOCUMENT_INDEXABLE_EXTS: &[&str] = &[
+    "pdf", "md", "txt", "csv", "doc", "docx", "rtf", "odt",
+];
+
+/// 扩展名（字符串）是否属于可预览文档。
+pub fn is_document_ext_str(ext: &str) -> bool {
+    DOCUMENT_PREVIEW_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+}
+
+/// 文件是否属于可预览文档。
+pub fn is_document_ext(path: &Path) -> bool {
+    is_document_ext_str(&ext_lower(path))
+}
+
+/// 文件是否属于可入库文档。
+pub fn is_indexable_document_ext(path: &Path) -> bool {
+    DOCUMENT_INDEXABLE_EXTS.contains(&ext_lower(path).as_str())
+}
+
+pub fn is_supported_media_ext(path: &Path) -> bool {
+    let e = ext_lower(path);
+    if matches!(
+        e.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+            | "mp4" | "mov" | "webm" | "mkv" | "m4v"
+            | "mp3" | "wav" | "flac" | "m4a" | "ogg"
+            | "svg" | "psd" | "ai" | "eps"
+            | "glb" | "gltf" | "obj" | "fbx" | "stl"
+            | "dwg" | "dxf"
+    ) {
+        return true;
+    }
+    DOCUMENT_INDEXABLE_EXTS.contains(&e.as_str())
 }
 
 pub fn discover_default_scan_roots() -> Vec<(String, String)> {

@@ -33,6 +33,7 @@ import {
 import { api, type FsEntry } from '../api';
 import { t, type Lang } from '../i18n';
 import { BatchRenameModal, ContextMenu, ContextMenuItem, FolderTransferModal, RenameModal } from './ContextMenu';
+import { DocumentPreview, isDocumentTextExt } from './DocumentPreview';
 
 interface Props {
   lang: Lang;
@@ -79,7 +80,6 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [filterText, setFilterText] = useState('');
   const [sortBy, setSortBy] = useState<'name' | 'mtime' | 'size' | 'ext' | 'rating'>('name');
-  const [textPreview, setTextPreview] = useState<string>('');
   const [tagDraft, setTagDraft] = useState<string>('');
 
   // Adobe Bridge-style Context Menu & Modals
@@ -276,20 +276,6 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
     });
   }, []);
 
-  useEffect(() => {
-    setTextPreview('');
-    if (
-      selected &&
-      selected.media_kind === 'document' &&
-      ['md', 'txt', 'json', 'yaml', 'yml', 'csv'].includes(selected.ext)
-    ) {
-      fetch(selected.raw_url)
-        .then((r) => r.text())
-        .then((txt) => setTextPreview(txt.slice(0, 8000)))
-        .catch(() => {});
-    }
-  }, [selected?.path]);
-
   const handleBack = () => {
     if (histIdx > 0) {
       const ni = histIdx - 1;
@@ -396,24 +382,16 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
         />
       );
     }
-    if (textPreview) {
+    if (entry.media_kind === 'document' && isDocumentTextExt(entry.ext)) {
       return (
-        <pre
-          className="mono"
-          style={{
-            width: '100%',
-            height: '100%',
-            overflow: 'auto',
-            margin: 0,
-            padding: 14,
-            background: 'var(--surface)',
-            borderRadius: 8,
-            whiteSpace: 'pre-wrap',
-            lineHeight: 1.55,
-          }}
-        >
-          {textPreview}
-        </pre>
+        <div style={{ width: '100%', height: '100%', display: 'flex' }}>
+          <DocumentPreview
+            key={entry.path}
+            path={entry.path}
+            filename={entry.name}
+            onOpenWithSystem={() => api.openFsFile(entry.path)}
+          />
+        </div>
       );
     }
     return (

@@ -11,7 +11,7 @@ use oc_asset_studio::agent::{
     tool_definitions_openai, vision_tag_asset,
 };
 use oc_asset_studio::config::{
-    build_pack_script, dist_dir, host, port, thumb_dir, OUTPUT_ROOT, SAFE_RM_BIN,
+    build_pack_script, dist_dir, host, is_document_ext, port, thumb_dir, OUTPUT_ROOT, SAFE_RM_BIN,
 };
 use oc_asset_studio::db::{
     get_asset_detail, get_lineage_graph, get_summary, init_db, list_agent_providers,
@@ -20,6 +20,7 @@ use oc_asset_studio::db::{
     query_assets, sync_fts_for_asset, sync_fts_for_assets, toggle_workspace_template, utc_now_iso,
     AssetFilter,
 };
+use oc_asset_studio::document_text::extract_document_text;
 use oc_asset_studio::fs_browser::{
     add_folder_to_library, annotate_fs_file, batch_rename_fs_entries, browse_directory,
     copy_fs_entries, duplicate_fs_entry, export_directory_manifest, get_or_create_fs_thumb,
@@ -1178,6 +1179,35 @@ async fn api_fs_raw(Query(q): Query<FsPathQuery>, req: Request) -> Response {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct FsDocumentTextQuery {
+    path: String,
+}
+
+/// 文档正文抽取接口：纯文本直读，`doc`/`docx`/`rtf`/`odt` 走 macOS `textutil` 转换。
+/// 只接受文档类扩展名；返回正文、是否截断、字节数与转换方式。
+async fn api_fs_document_text(Query(q): Query<FsDocumentTextQuery>) -> Response {
+    let path = PathBuf::from(&q.path);
+    if !path.is_file() {
+        return err_resp(StatusCode::NOT_FOUND, "文件不存在");
+    }
+    if !is_document_ext(&path) {
+        return err_resp(StatusCode::BAD_REQUEST, "该文件类型不支持正文预览");
+    }
+    match extract_document_text(&path).await {
+        Ok(t) => Json(json!({
+            "ok": true,
+            "path": q.path,
+            "text": t.text,
+            "truncated": t.truncated,
+            "bytes": t.bytes,
+            "converter": t.converter,
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 async fn api_fs_open(Json(body): Json<FsPathBody>) -> Response {
     open_path_with_os(&body.path);
     Json(json!({ "ok": true })).into_response()
@@ -2193,6 +2223,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/fs/browse", get(api_fs_browse))
         .route("/api/fs/thumb", get(api_fs_thumb))
         .route("/api/fs/raw", get(api_fs_raw))
+        .route("/api/fs/document-text", get(api_fs_document_text))
         .route("/api/fs/open", post(api_fs_open))
         .route("/api/fs/reveal", post(api_fs_reveal))
         .route("/api/fs/mkdir", post(api_fs_mkdir))

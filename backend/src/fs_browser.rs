@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::agent::stage_assets_for_deletion;
-use crate::config::{thumb_dir, SAFE_RM_BIN};
+use crate::config::{is_document_ext_str, thumb_dir, SAFE_RM_BIN};
 use crate::db::{open_conn, sync_fts_for_asset, sync_fts_for_assets, utc_now_iso};
 use crate::scanner::ensure_single_file_indexed;
 
@@ -52,11 +52,17 @@ pub fn classify_media_kind(ext: &str) -> &'static str {
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif" | "tif" | "tiff" => "image",
         "mp4" | "mov" | "webm" | "mkv" | "m4v" | "avi" => "video",
         "mp3" | "wav" | "flac" | "m4a" | "ogg" | "aac" => "audio",
-        "pdf" | "md" | "txt" | "json" | "yaml" | "yml" | "csv" | "docx" => "document",
         "svg" | "ai" | "eps" | "psd" => "vector",
         "glb" | "gltf" | "obj" | "fbx" | "stl" | "blend" => "model3d",
         "dwg" | "dxf" => "cad",
-        _ => "other",
+        _ => {
+            // 文档类型单一来源：config::DOCUMENT_PREVIEW_EXTS
+            if is_document_ext_str(ext) {
+                "document"
+            } else {
+                "other"
+            }
+        }
     }
 }
 

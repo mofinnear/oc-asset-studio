@@ -218,6 +218,15 @@ export const api = {
       files: FsEntry[];
     }>(`/api/fs/browse?path=${encodeURIComponent(path)}&show_hidden=${showHidden}`),
   openFsFile: (path: string) => request<{ ok: boolean }>('/api/fs/open', { method: 'POST', body: JSON.stringify({ path }) }),
+  getDocumentText: (path: string) =>
+    request<{
+      ok: boolean;
+      path: string;
+      text: string;
+      truncated: boolean;
+      bytes: number;
+      converter: string;
+    }>(`/api/fs/document-text?path=${encodeURIComponent(path)}`),
   revealFsPath: (path: string) => request<{ ok: boolean }>('/api/fs/reveal', { method: 'POST', body: JSON.stringify({ path }) }),
   mkdirFs: (path: string, name: string) =>
     request<{ ok: boolean; path: string }>('/api/fs/mkdir', { method: 'POST', body: JSON.stringify({ path, name }) }),

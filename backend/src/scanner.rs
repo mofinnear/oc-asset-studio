@@ -15,8 +15,8 @@ use std::time::Instant;
 use walkdir::WalkDir;
 
 use crate::config::{
-    discover_default_scan_roots, final_prompts_md, is_supported_media_ext, roster_md, thumb_dir,
-    ARCHIVE_DIR_NAME, COLLECTION_DIR_NAME,
+    discover_default_scan_roots, final_prompts_md, is_indexable_document_ext, is_supported_media_ext,
+    roster_md, thumb_dir, ARCHIVE_DIR_NAME, COLLECTION_DIR_NAME,
 };
 use crate::db::{index_asset_color_buckets, init_db, open_conn, rebuild_fts, utc_now_iso};
 use crate::fs_browser::{classify_media_kind, parse_directory_manifest, ManifestEntry};
@@ -241,7 +241,46 @@ fn infer_engine(path: &Path) -> String {
     }
 }
 
+/// 文档 sidecar 判定用的 stem 归一：小写 + 去掉语言后缀（`.zh` / `.en` / `.cn` / `.jp`）。
+/// 例如 `3926.zh.txt` 与 `3926.png` 归一后同 stem，视为同一个媒体的附属说明文件。
+fn normalize_doc_stem(stem: &str) -> String {
+    let lower = stem.to_ascii_lowercase();
+    for suffix in [".zh", ".en", ".cn", ".jp"] {
+        if let Some(base) = lower.strip_suffix(suffix) {
+            if !base.is_empty() {
+                return base.to_string();
+            }
+        }
+    }
+    lower
+}
+
+/// 文档是否为媒体的附属说明文件（sidecar）：
+/// - v1：同目录下存在同 stem 的媒体兄弟文件；
+/// - v2：同一扫描根内存在同 stem 的媒体文件（跨目录）。
+/// 这类文件是媒体的提示词/备注附件，不作为独立素材进入素材库。
+fn is_media_sidecar_document(
+    doc_path: &Path,
+    doc_stem: &str,
+    root_media_stems: &HashSet<String>,
+    dir_media_stems: &HashMap<PathBuf, HashSet<String>>,
+) -> bool {
+    let same_dir = doc_path
+        .parent()
+        .and_then(|d| dir_media_stems.get(d))
+        .map(|s| s.contains(doc_stem))
+        .unwrap_or(false);
+    if same_dir {
+        return true;
+    }
+    root_media_stems.contains(doc_stem)
+}
+
 fn infer_asset_type(path: &Path) -> String {
+    // 文档类一律标记为 document，避免落入 wallpaper/sheet/pilot 的角色关联与版本栈逻辑
+    if is_indexable_document_ext(path) {
+        return "document".to_string();
+    }
     let full = path.to_string_lossy();
     let lower = full.to_ascii_lowercase();
     let fname = path
@@ -664,13 +703,22 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
         x
     };
 
-    // Collect all candidate image files
+    // Collect all candidate files (media + indexable documents).
+    // Documents additionally pass the sidecar filter: a document whose stem matches a media file
+    // (same directory = v1 sibling sidecar, same scan root = v2 cross-directory sidecar) is that
+    // media's prompt/notes attachment and is not indexed as an independent asset.
     let mut candidate_files: Vec<PathBuf> = Vec::new();
+    let mut excluded_sidecar_documents: usize = 0;
     for (_, root_str) in &roots {
         let root_path = Path::new(root_str);
         if !root_path.exists() {
             continue;
         }
+        let mut root_media_stems: HashSet<String> = HashSet::new();
+        let mut dir_media_stems: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+        let mut root_documents: Vec<(PathBuf, String)> = Vec::new();
+        let mut root_media_files: Vec<PathBuf> = Vec::new();
+
         for entry in WalkDir::new(root_path).into_iter().filter_map(|e| e.ok()) {
             if !entry.file_type().is_file() {
                 continue;
@@ -683,10 +731,38 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
             if !is_supported_media_ext(p) {
                 continue;
             }
-            candidate_files.push(p.to_path_buf());
+            let stem = p
+                .file_stem()
+                .map(|s| normalize_doc_stem(&s.to_string_lossy()))
+                .unwrap_or_default();
+            if is_indexable_document_ext(p) {
+                root_documents.push((p.to_path_buf(), stem));
+            } else {
+                root_media_stems.insert(stem.clone());
+                dir_media_stems
+                    .entry(p.parent().map(|d| d.to_path_buf()).unwrap_or_default())
+                    .or_default()
+                    .insert(stem);
+                root_media_files.push(p.to_path_buf());
+            }
+        }
+
+        candidate_files.extend(root_media_files);
+        for (doc_path, doc_stem) in root_documents {
+            if is_media_sidecar_document(
+                &doc_path,
+                &doc_stem,
+                &root_media_stems,
+                &dir_media_stems,
+            ) {
+                excluded_sidecar_documents += 1;
+                continue;
+            }
+            candidate_files.push(doc_path);
         }
     }
     candidate_files.sort();
+    candidate_files.dedup();
     let scanned_files = candidate_files.len();
 
     // Parallel Rayon pass: fast-skip unchanged (mtime+size), else SHA-256 + thumb + palette + sidecar
@@ -730,7 +806,13 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
                     dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
                 })
                 .unwrap_or_else(utc_now_iso);
-            let sidecar = read_sidecar(p);
+            // 文档不读 sidecar：`<stem>.txt` 对 `foo.txt` 会指回自身，
+            // 会把文档正文误当成媒体的提示词导入。
+            let sidecar = if media_kind == "document" {
+                None
+            } else {
+                read_sidecar(p)
+            };
             Some(ScannedFileWork {
                 path: p.clone(),
                 digest,
@@ -805,7 +887,12 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
             || file_str.contains(COLLECTION_DIR_NAME)
             || filename.to_ascii_lowercase().contains("final");
 
-        let matched_cids = detect_characters(&item.path, &char_lookup);
+        // 文档不做角色识别，避免把说明性文件误挂到角色/定妆关系上
+        let matched_cids = if item.media_kind == "document" {
+            Vec::new()
+        } else {
+            detect_characters(&item.path, &char_lookup)
+        };
         let matched_slugs: Vec<String> = matched_cids
             .iter()
             .filter_map(|cid| id_to_slug.get(cid).cloned())
@@ -846,8 +933,12 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
             let asset_type = infer_asset_type(&item.path);
             let style_line = infer_style_line(&item.path);
             let engine = infer_engine(&item.path);
-            let (stack_key, version_num) =
-                infer_version_and_stack(&item.path, &asset_type, &matched_slugs);
+            // 文档不进版本栈：stack_key 留空，避免与同名媒体串成版本链
+            let (stack_key, version_num) = if item.media_kind == "document" {
+                (String::new(), 1)
+            } else {
+                infer_version_and_stack(&item.path, &asset_type, &matched_slugs)
+            };
             let status = if is_final_hint { "final" } else { "draft" };
             let colors_json = serde_json::to_string(&item.colors)?;
 
@@ -1152,6 +1243,7 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
         prompts_imported,
         lineage_edges_created,
         characters_synced,
+        excluded_sidecar_documents,
         elapsed_ms: t0.elapsed().as_millis(),
     })
 }

@@ -39,6 +39,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { DocumentPreview, isDocumentTextExt } from './DocumentPreview';
 import type {
   AiTagSummary,
   AssetDetail,
@@ -75,6 +76,28 @@ interface Props {
   onOpenLineage: (assetId: number, compareId?: number) => void;
   onRefreshAll: () => void;
   onNotify: (msg: string) => void;
+}
+
+/** 文档等非图片资产没有像素尺寸，改用文件体积展示。 */
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '-';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+/** 非图片资产（文档等）的尺寸列改显示体积。 */
+function assetSizeLabel(a: { media_kind: string; width: number; height: number; file_size: number }): string {
+  if (a.media_kind === 'image') return `${a.width}×${a.height}`;
+  return formatBytes(a.file_size);
+}
+
+/** 资产是否能在界面里直接预览正文（docx / rtf / md 等）。 */
+function isPreviewableDocument(a: { media_kind: string; filename: string }): boolean {
+  if (a.media_kind !== 'document') return false;
+  const ext = (a.filename.split('.').pop() || '').toLowerCase();
+  return isDocumentTextExt(ext);
 }
 
 const PRESET_COLORS = [
@@ -1177,7 +1200,7 @@ export const LibraryView: React.FC<Props> = ({
               : undefined
           }
         >
-          {a.media_kind === 'image' || (a.thumb_url && !a.thumb_url.endsWith('/')) ? (
+          {a.media_kind === 'image' || (a.media_kind !== 'document' && a.thumb_url && !a.thumb_url.endsWith('/')) ? (
             <img src={a.thumb_url} alt={a.filename} loading="lazy" />
           ) : a.media_kind === 'video' ? (
             <FileVideo size={36} color="#a78bfa" />
@@ -1704,7 +1727,7 @@ export const LibraryView: React.FC<Props> = ({
                       <option value="image">图片 (PNG/JPG/WebP)</option>
                       <option value="video">视频 (MP4/MOV/WebM)</option>
                       <option value="audio">音频 (MP3/WAV/FLAC)</option>
-                      <option value="document">文档 (PDF)</option>
+                      <option value="document">文档 (PDF/MD/TXT/DOC/DOCX/RTF/ODT)</option>
                       <option value="vector">矢量 / PSD</option>
                       <option value="model3d">3D 模型 (GLB/OBJ)</option>
                       <option value="cad">CAD 图纸 (DWG/DXF)</option>
@@ -1718,6 +1741,7 @@ export const LibraryView: React.FC<Props> = ({
                       <option value="wallpaper">场景壁纸</option>
                       <option value="pilot">画风实验</option>
                       <option value="concept">早期概念/OC</option>
+                      <option value="document">文档</option>
                     </select>
                   </div>
                   <div className="popover-row">
@@ -1952,9 +1976,21 @@ export const LibraryView: React.FC<Props> = ({
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
             <div style={{ flex: 1, background: '#07080b', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 18, overflow: 'hidden' }}>
               {detail ? (
-                <img src={detail.asset.raw_url} alt={detail.asset.filename} style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 6 }} />
+                isPreviewableDocument(detail.asset) ? (
+                  <div style={{ width: '100%', height: '100%', display: 'flex' }}>
+                    <DocumentPreview path={detail.asset.primary_path} filename={detail.asset.filename} />
+                  </div>
+                ) : (
+                  <img src={detail.asset.raw_url} alt={detail.asset.filename} style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 6 }} />
+                )
               ) : items[0] ? (
-                <img src={items[0].raw_url} alt={items[0].filename} style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 6 }} />
+                isPreviewableDocument(items[0]) ? (
+                  <div style={{ width: '100%', height: '100%', display: 'flex' }}>
+                    <DocumentPreview path={items[0].primary_path} filename={items[0].filename} />
+                  </div>
+                ) : (
+                  <img src={items[0].raw_url} alt={items[0].filename} style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 6 }} />
+                )
               ) : (
                 <div style={{ color: 'var(--text-dim)' }}>没有匹配的素材</div>
               )}
@@ -2024,10 +2060,28 @@ export const LibraryView: React.FC<Props> = ({
                     }}
                   >
                     <td style={{ padding: '6px 14px', display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <img src={a.thumb_url} style={{ width: 32, height: 20, objectFit: 'cover', borderRadius: 3 }} loading="lazy" />
+                      {a.media_kind === 'image' || (a.thumb_url && !a.thumb_url.endsWith('/')) ? (
+                        <img src={a.thumb_url} style={{ width: 32, height: 20, objectFit: 'cover', borderRadius: 3 }} loading="lazy" />
+                      ) : (
+                        <span
+                          style={{
+                            width: 32,
+                            height: 20,
+                            borderRadius: 3,
+                            background: 'var(--surface-2)',
+                            border: '1px solid var(--border)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            flexShrink: 0,
+                          }}
+                        >
+                          <FileText size={12} color="var(--warn)" />
+                        </span>
+                      )}
                       <span>{a.filename}</span>
                     </td>
-                    <td className="mono" style={{ padding: '6px 10px', color: 'var(--text-muted)' }}>{a.width}×{a.height}</td>
+                    <td className="mono" style={{ padding: '6px 10px', color: 'var(--text-muted)' }}>{assetSizeLabel(a)}</td>
                     <td style={{ padding: '6px 10px', color: 'var(--text-dim)' }}>
                       {({ image: '图片', video: '视频', audio: '音频', document: '文档', vector: '矢量', model3d: '3D', cad: 'CAD' } as Record<string, string>)[a.media_kind] || a.media_kind}
                     </td>
@@ -2201,7 +2255,20 @@ export const LibraryView: React.FC<Props> = ({
                 ) : detail.asset.media_kind === 'audio' ? (
                   <audio src={detail.asset.raw_url} controls style={{ width: '92%' }} onClick={(e) => e.stopPropagation()} />
                 ) : detail.asset.media_kind === 'document' ? (
-                  <iframe src={detail.asset.raw_url} title={detail.asset.filename} style={{ width: '100%', height: '100%', border: 'none', background: '#fff' }} />
+                  isPreviewableDocument(detail.asset) ? (
+                    <div
+                      style={{ width: '100%', height: '100%', display: 'flex' }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <DocumentPreview
+                        path={detail.asset.primary_path}
+                        filename={detail.asset.filename}
+                        compact
+                      />
+                    </div>
+                  ) : (
+                    <iframe src={detail.asset.raw_url} title={detail.asset.filename} style={{ width: '100%', height: '100%', border: 'none', background: '#fff' }} />
+                  )
                 ) : (
                   <img src={detail.asset.raw_url} alt={detail.asset.filename} />
                 )}
@@ -2675,7 +2742,7 @@ export const LibraryView: React.FC<Props> = ({
           <div className="lightbox-header" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <b>{lightboxAsset.filename}</b>
-              <span className="chip">{lightboxAsset.width}×{lightboxAsset.height}</span>
+              <span className="chip">{assetSizeLabel(lightboxAsset)}</span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 2 }} title="快捷评分 (1-5)">
                 {[1, 2, 3, 4, 5].map((s) => (
                   <button
@@ -2772,38 +2839,50 @@ export const LibraryView: React.FC<Props> = ({
             <div
               style={{ flex: 1, overflow: 'auto', display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative' }}
               onWheel={(e) => {
+                if (isPreviewableDocument(lightboxAsset)) return;
                 e.preventDefault();
                 setLightboxZoom((z) => Math.min(4, Math.max(0.5, Number((z + (e.deltaY < 0 ? 0.2 : -0.2)).toFixed(2)))));
               }}
             >
-              <img
-                src={lightboxAsset.raw_url}
-                alt={lightboxAsset.filename}
-                style={{ transform: `scale(${lightboxZoom})`, transition: 'transform 100ms ease', cursor: lightboxZoom > 1 ? 'zoom-out' : 'zoom-in' }}
-                onClick={() => setLightboxZoom((z) => (z > 1 ? 1 : 2))}
-              />
-              <div
-                style={{
-                  position: 'fixed',
-                  bottom: 22,
-                  left: '50%',
-                  transform: 'translateX(-50%)',
-                  display: 'flex',
-                  gap: 6,
-                  padding: '5px 10px',
-                  borderRadius: 999,
-                  background: 'rgba(15,18,26,0.88)',
-                  border: '1px solid rgba(255,255,255,0.14)',
-                  fontSize: 12,
-                  zIndex: 110,
-                }}
-                onClick={(e) => e.stopPropagation()}
-              >
-                <button className="btn btn-sm" onClick={() => setLightboxZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}>−</button>
-                <span className="mono" style={{ padding: '0 6px', lineHeight: '24px' }}>{Math.round(lightboxZoom * 100)}%</span>
-                <button className="btn btn-sm" onClick={() => setLightboxZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}>+</button>
-                <button className="btn btn-sm" onClick={() => setLightboxZoom(1)}>适配</button>
-              </div>
+              {isPreviewableDocument(lightboxAsset) ? (
+                <div style={{ width: '100%', height: '100%', display: 'flex', padding: 14, boxSizing: 'border-box' }}>
+                  <DocumentPreview
+                    path={lightboxAsset.primary_path}
+                    filename={lightboxAsset.filename}
+                  />
+                </div>
+              ) : (
+                <img
+                  src={lightboxAsset.raw_url}
+                  alt={lightboxAsset.filename}
+                  style={{ transform: `scale(${lightboxZoom})`, transition: 'transform 100ms ease', cursor: lightboxZoom > 1 ? 'zoom-out' : 'zoom-in' }}
+                  onClick={() => setLightboxZoom((z) => (z > 1 ? 1 : 2))}
+                />
+              )}
+              {!isPreviewableDocument(lightboxAsset) && (
+                <div
+                  style={{
+                    position: 'fixed',
+                    bottom: 22,
+                    left: '50%',
+                    transform: 'translateX(-50%)',
+                    display: 'flex',
+                    gap: 6,
+                    padding: '5px 10px',
+                    borderRadius: 999,
+                    background: 'rgba(15,18,26,0.88)',
+                    border: '1px solid rgba(255,255,255,0.14)',
+                    fontSize: 12,
+                    zIndex: 110,
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <button className="btn btn-sm" onClick={() => setLightboxZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}>−</button>
+                  <span className="mono" style={{ padding: '0 6px', lineHeight: '24px' }}>{Math.round(lightboxZoom * 100)}%</span>
+                  <button className="btn btn-sm" onClick={() => setLightboxZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}>+</button>
+                  <button className="btn btn-sm" onClick={() => setLightboxZoom(1)}>适配</button>
+                </div>
+              )}
             </div>
             <button
               className="lightbox-nav"

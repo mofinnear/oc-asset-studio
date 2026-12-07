@@ -574,7 +574,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         (function () {
           var handles = Array.from(document.querySelectorAll('.studio-export-handle')).slice(0, 6).map(function (h) {
             var r = h.getBoundingClientRect();
-            return { x: r.x, y: r.y, w: r.width, h: r.height, cx: r.x + r.width / 2, cy: r.y + r.height / 2 };
+            var rowEl = h.closest('[data-drow]');
+            return { x: r.x, y: r.y, w: r.width, h: r.height, cx: r.x + r.width / 2, cy: r.y + r.height / 2,
+                     rowPath: rowEl ? rowEl.getAttribute('data-dpath') : null };
           });
           var toast = document.querySelector('.toast');
           var tiles = Array.from(document.querySelectorAll('.dam-tile')).slice(0, 3).map(function (t) {
@@ -607,6 +609,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
               cx: r.x + Math.min(80, r.width / 2), cy: r.y + r.height / 2
             };
           });
+          var dpEmpties = Array.from(document.querySelectorAll('.dam-pane-empty')).map(function (e) {
+            var r = e.getBoundingClientRect();
+            var paneEl = e.closest('[data-dpane]');
+            return { pane: paneEl ? paneEl.getAttribute('data-dpane') : null,
+                     x: r.x, y: r.y, w: r.width, h: r.height,
+                     cx: r.x + Math.min(40, r.width / 2), cy: r.y + r.height / 2 };
+          });
           var dpInputs = Array.from(document.querySelectorAll('.dam-pane-head input')).map(function (i) {
             var paneEl = i.closest('[data-dpane]');
             var r = i.getBoundingClientRect();
@@ -620,6 +629,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             sidebarItems: side,
             dualPanePanes: dpPanes,
             dualPaneRows: dpRows,
+            dualPaneEmpties: dpEmpties,
             dualPaneInputs: dpInputs,
             dragEvents: (window.__probeDragEvents || []).slice(-60),
             dropActive: document.body.classList.contains('studio-drop-active'),

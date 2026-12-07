@@ -494,17 +494,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     func webViewQuartzFrame() -> [String: Double] {
         guard let w = webView.window else { return [:] }
         let b = webView.bounds
-        // NSView 默认不翻转：bounds 原点在左下角
+        // NSView 可能翻转：取两个对角点后用 min/max 归一，避免依赖 isFlipped
         let p0 = webView.convert(CGPoint(x: 0, y: 0), to: nil)
         let p1 = webView.convert(CGPoint(x: b.width, y: b.height), to: nil)
         let s0 = w.convertPoint(toScreen: p0)
         let s1 = w.convertPoint(toScreen: p1)
+        let minX = min(s0.x, s1.x)
+        let maxX = max(s0.x, s1.x)
+        let minC = min(s0.y, s1.y)
+        let maxC = max(s0.y, s1.y)
         let sh = (w.screen ?? NSScreen.screens.first)?.frame.height ?? 0
         return [
-            "x": s0.x,
-            "y": sh - s1.y,
-            "w": s1.x - s0.x,
-            "h": s0.y - s1.y,
+            "x": minX,
+            "y": sh - maxC,   // Quartz 左上角原点：top = 屏幕高 - Cocoa 上边
+            "w": maxX - minX,
+            "h": maxC - minC,
         ]
     }
 
@@ -514,15 +518,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         let scr = w.screen ?? NSScreen.screens.first
         let sh = scr?.frame.height ?? 0
         let wf = w.frame
-        let ws = w.convertPoint(toScreen: CGPoint(x: wf.origin.x, y: wf.origin.y))
+        let vf = scr?.visibleFrame ?? .zero
         return [
             "screenFrame": ["x": scr?.frame.origin.x ?? 0, "y": 0,
                             "w": scr?.frame.width ?? 0, "h": sh],
-            "visibleFrame": ["x": scr?.visibleFrame.origin.x ?? 0,
-                             "y": sh - (scr?.visibleFrame.maxY ?? 0),
-                             "w": scr?.visibleFrame.width ?? 0,
-                             "h": scr?.visibleFrame.height ?? 0],
-            "windowQuartzFrame": ["x": ws.x, "y": sh - (ws.y + wf.height),
+            "visibleFrame": ["x": vf.origin.x,
+                             "y": sh - vf.maxY,
+                             "w": vf.width, "h": vf.height],
+            "windowQuartzFrame": ["x": wf.origin.x,
+                                  "y": sh - (wf.origin.y + wf.height),
                                   "w": wf.width, "h": wf.height],
         ]
     }

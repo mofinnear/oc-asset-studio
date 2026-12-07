@@ -494,16 +494,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     func webViewQuartzFrame() -> [String: Double] {
         guard let w = webView.window else { return [:] }
         let b = webView.bounds
+        // NSView 默认不翻转：bounds 原点在左下角
         let p0 = webView.convert(CGPoint(x: 0, y: 0), to: nil)
-        let p1 = webView.convert(CGPoint(x: b.width, y: 0), to: nil)
+        let p1 = webView.convert(CGPoint(x: b.width, y: b.height), to: nil)
         let s0 = w.convertPoint(toScreen: p0)
         let s1 = w.convertPoint(toScreen: p1)
         let sh = (w.screen ?? NSScreen.screens.first)?.frame.height ?? 0
         return [
             "x": s0.x,
-            "y": sh - s0.y,
-            "w": abs(s1.x - s0.x),
-            "h": abs(s1.y - s0.y),
+            "y": sh - s1.y,
+            "w": s1.x - s0.x,
+            "h": s1.y - s0.y,
+        ]
+    }
+
+    /// 诊断用：屏幕与窗口的 Quartz 矩形
+    func screenInfo() -> [String: Any] {
+        guard let w = webView.window else { return [:] }
+        let scr = w.screen ?? NSScreen.screens.first
+        let sh = scr?.frame.height ?? 0
+        let wf = w.frame
+        let ws = w.convertPoint(toScreen: CGPoint(x: wf.origin.x, y: wf.origin.y))
+        return [
+            "screenFrame": ["x": scr?.frame.origin.x ?? 0, "y": 0,
+                            "w": scr?.frame.width ?? 0, "h": sh],
+            "visibleFrame": ["x": scr?.visibleFrame.origin.x ?? 0,
+                             "y": sh - (scr?.visibleFrame.maxY ?? 0),
+                             "w": scr?.visibleFrame.width ?? 0,
+                             "h": scr?.visibleFrame.height ?? 0],
+            "windowQuartzFrame": ["x": ws.x, "y": sh - (ws.y + wf.height),
+                                  "w": wf.width, "h": wf.height],
         ]
     }
 

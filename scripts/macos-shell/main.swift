@@ -128,11 +128,195 @@ func writePidFile(_ pid: Int32) {
     try? ("\(pid)\n").write(to: pidPath, atomically: true, encoding: .utf8)
 }
 
+// MARK: - 拖放（v1.6）
+//
+// 浏览器侧的 HTML5 拖放拿不到磁盘路径，也无法把文件真正放到访达，
+// 因此拖入 / 拖出都必须由原生层接管：
+//   拖入：WKWebView 子类在 draggingEntered/draggingUpdated 里命中 fileURL 时原生返回 .copy，
+//         performDragOperation 取出真实路径 → evaluateJavaScript 交给页面 → 页面调用导入接口。
+//   拖出：页面在「导出把手」上 mousedown → postMessage 告知原生要导出的路径 →
+//         原生在下一次 mouseDragged 里发起真正的 NSDraggingSession（访达才会落盘真文件）。
+//
+// 实测要点（来自 v1.6 前置实验）：
+//   - 必须在真实的 mouseDragged 事件派发中发起 beginDraggingSession；
+//     在脚本消息回调里直接发起会被访达以 op=0 拒绝。
+//   - draggingEntered 与 draggingUpdated 必须返回同一策略，否则拖放中途被拒。
+//   - NSDraggingItem 的 pasteboardWriter 必须传 NSURL（Swift URL 不符 NSPasteboardWriting）。
+//   - 拖出前必须校验路径存在性，否则 AppKit 抛 NSGenericException（0 items on the pasteboard）。
+//   - NSView 不实现 draggingEnded，override 时不得转发 super。
+
+/// 原生拖出来源
+final class StudioDragSource: NSObject, NSDraggingSource {
+    func draggingSession(_ session: NSDraggingSession,
+                         sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        return .copy
+    }
+    func draggingSession(_ session: NSDraggingSession,
+                         endedAt point: NSPoint,
+                         operation: NSDragOperation) {
+        NSLog("OCAssetStudio: drag-out ended, operation=\(operation.rawValue)")
+    }
+}
+
+/// 页面 → 原生的脚本消息通道
+final class StudioScriptHandler: NSObject, WKScriptMessageHandler {
+    var onMessage: (([String: Any]) -> Void)?
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any] else { return }
+        onMessage?(body)
+    }
+}
+
+/// 支持「访达 → 程序」拖入 与 「程序 → 访达」拖出的 WKWebView 子类
+final class StudioWebView: WKWebView {
+    /// 拖入回调：真实磁盘路径数组（可能包含文件夹）
+    var onDropFiles: (([String]) -> Void)?
+    /// 拖放悬停状态回调（true=有文件拖到窗口上）
+    var onDragHover: ((Bool) -> Void)?
+
+    /// 待导出的文件路径（页面通过脚本消息告知；非空表示下一次 mouseDragged 里发起原生拖出）
+    private var pendingExportPaths: [String] = []
+    private var dragSource: StudioDragSource?
+    private var hoverActive = false
+    /// 左键是否按下（用来判断脚本消息是不是「当前这次按压」发出来的）
+    private var mouseIsDown = false
+
+    /// 从拖放剪贴板里读出真实文件 URL（只保留磁盘上确实存在的）
+    private func fileURLs(from sender: any NSDraggingInfo) -> [URL] {
+        let urls = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        let fm = FileManager.default
+        return urls.filter { fm.fileExists(atPath: $0.path) }
+    }
+
+    private func setHover(_ active: Bool) {
+        guard hoverActive != active else { return }
+        hoverActive = active
+        onDragHover?(active)
+    }
+
+    // MARK: 拖入
+
+    override func draggingEntered(_ sender: (any NSDraggingInfo)?) -> NSDragOperation {
+        guard let sender = sender else { return [] }
+        if !fileURLs(from: sender).isEmpty {
+            setHover(true)
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: (any NSDraggingInfo)?) -> NSDragOperation {
+        guard let sender = sender else { return [] }
+        // 必须与 draggingEntered 同策略，否则 super 返回 none，拖放会在中途被拒
+        if !fileURLs(from: sender).isEmpty {
+            setHover(true)
+            return .copy
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func performDragOperation(_ sender: (any NSDraggingInfo)?) -> Bool {
+        guard let sender = sender else { return false }
+        let urls = fileURLs(from: sender)
+        if !urls.isEmpty {
+            setHover(false)
+            onDropFiles?(urls.map { $0.path })
+            return true
+        }
+        return super.performDragOperation(sender)
+    }
+
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        setHover(false)
+        super.draggingExited(sender)
+    }
+
+    override func prepareForDragOperation(_ sender: (any NSDraggingInfo)?) -> Bool {
+        guard let sender = sender else { return false }
+        // 只在「确实是文件拖入」时放行；否则交给 WebKit 自己的 HTML5 拖放检查
+        // （否则页面内部的素材拖放会被这里无条件接管）
+        if !fileURLs(from: sender).isEmpty { return true }
+        return super.prepareForDragOperation(sender)
+    }
+
+    override func concludeDragOperation(_ sender: (any NSDraggingInfo)?) {
+        setHover(false)
+        super.concludeDragOperation(sender)
+    }
+
+    // MARK: 拖出
+
+    /// 页面告知「接下来要导出这些路径」
+    func requestExport(paths: [String]) {
+        // 页面消息是异步到达的：如果左键已经松开（例如只是点了一下），
+        // 这条请求已经过期，直接丢弃，否则会劫持下一次拖拽。
+        guard mouseIsDown else {
+            NSLog("OCAssetStudio: export request ignored (mouse not down), paths=\(paths.count)")
+            return
+        }
+        let fm = FileManager.default
+        var seen = Set<String>()
+        var valid: [String] = []
+        for raw in paths {
+            let p = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !p.isEmpty, !seen.contains(p) else { continue }
+            seen.insert(p)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: p, isDirectory: &isDir), !isDir.boolValue {
+                valid.append(p)
+            }
+        }
+        pendingExportPaths = valid
+        NSLog("OCAssetStudio: export requested, valid=\(valid.count)/\(paths.count)")
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        mouseIsDown = true
+        // 清掉上一轮的残留状态；页面 mousedown 触发的脚本消息会在此之后到达
+        pendingExportPaths = []
+        super.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if !pendingExportPaths.isEmpty {
+            let paths = pendingExportPaths
+            pendingExportPaths = []
+            let src = StudioDragSource()
+            dragSource = src
+            var items: [NSDraggingItem] = []
+            for p in paths {
+                let item = NSDraggingItem(pasteboardWriter: NSURL(fileURLWithPath: p))
+                item.draggingFrame = NSRect(x: 0, y: 0, width: 96, height: 96)
+                items.append(item)
+            }
+            if !items.isEmpty {
+                NSLog("OCAssetStudio: beginDraggingSession paths=\(paths)")
+                beginDraggingSession(with: items, event: event, source: src)
+                mouseIsDown = false
+                return
+            }
+            NSLog("OCAssetStudio: export aborted, no valid items")
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        // 只点击不拖动时不要留下残留，否则后续拖拽会被劫持
+        pendingExportPaths = []
+        mouseIsDown = false
+        super.mouseUp(with: event)
+    }
+}
+
 // MARK: - 应用代理
 
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var window: NSWindow!
-    var webView: WKWebView!
+    var webView: StudioWebView!
+    let scriptHandler = StudioScriptHandler()
     var backendStarted = false
     var backendPID: Int32 = 0
     var usedExistingServer = false
@@ -202,10 +386,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
 
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
-        webView = WKWebView(frame: .zero, configuration: config)
+        config.userContentController.add(scriptHandler, name: "studio")
+        webView = StudioWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         webView.autoresizingMask = [.width, .height]
+        // 拖入必须注册在 view 上（registerForDraggedTypes 是 NSView 级方法）
+        webView.registerForDraggedTypes([.fileURL])
+        wireDragChannels()
 
         let container = NSView(frame: rect)
         container.autoresizingMask = [.width, .height]
@@ -214,6 +402,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         window.contentView = container
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: 拖放通道接线
+
+    /// 页面 → 原生：脚本消息（export-begin）
+    func wireDragChannels() {
+        scriptHandler.onMessage = { [weak self] body in
+            guard let self = self else { return }
+            let type = body["type"] as? String ?? ""
+            if type == "export-begin" {
+                let paths = body["paths"] as? [String] ?? []
+                self.webView.requestExport(paths: paths)
+            }
+        }
+        // 原生 → 页面：拖入的真实磁盘路径
+        webView.onDropFiles = { [weak self] paths in
+            self?.sendToPage(type: "drop-files", paths: paths)
+        }
+        // 原生 → 页面：拖放悬停提示
+        webView.onDragHover = { [weak self] active in
+            self?.sendToPage(type: "drag-hover", paths: [], flag: active)
+        }
+    }
+
+    /// 把消息交给页面（window.__studioNative）
+    func sendToPage(type: String, paths: [String], flag: Bool? = nil, attempt: Int = 0) {
+        var payload: [String: Any] = ["type": type]
+        if !paths.isEmpty { payload["paths"] = paths }
+        if let f = flag { payload["active"] = f }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+              let json = String(data: data, encoding: .utf8) else { return }
+        // 返回 1 表示页面已注册 handler；页面刚加载完时 __studioNative 可能还没挂上，短暂重试
+        let js = "(function(){ if (typeof window.__studioNative === 'function') { window.__studioNative(\(json)); return 1; } return 0; })();"
+        webView.evaluateJavaScript(js) { result, _ in
+            let ok = (result as? Int) == 1 || (result as? Bool) == true
+            if !ok && attempt < 4 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.sendToPage(type: type, paths: paths, flag: flag, attempt: attempt + 1)
+                }
+            }
+        }
     }
 
     func loadPage() {

@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import { api, type FsEntry } from '../api';
 import { t, type Lang } from '../i18n';
+import { ExportHandle } from '../dragdrop';
 import { BatchRenameModal, ContextMenu, ContextMenuItem, FolderTransferModal, RenameModal } from './ContextMenu';
 import { DocumentPreview, isDocumentTextExt } from './DocumentPreview';
 
@@ -678,12 +679,13 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                     cursor: 'pointer',
                   }}
                 >
-                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden' }}>
+                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', position: 'relative' }}>
                     {f.thumb_url ? (
-                      <img src={f.thumb_url} alt={f.name} style={{ width: '100%', height: '100%', objectFit: 'cover' }} loading="lazy" />
+                      <img src={f.thumb_url} alt={f.name} style={{ width: '100%', height: '100%', objectFit: 'cover' }} loading="lazy" draggable={false} />
                     ) : (
                       renderMediaIcon(f, 28)
                     )}
+                    <ExportHandle paths={[f.path]} title="按住拖到访达，即可把这个文件导出到访达" />
                   </div>
                   <div className="dam-tile-name" style={{ padding: '3px 6px', fontSize: 10.5, background: 'var(--surface-2)' }}>{f.name}</div>
                 </div>
@@ -735,11 +737,16 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                   >
                     <td style={{ padding: '6px 14px', display: 'flex', alignItems: 'center', gap: 8 }}>
                       {f.thumb_url ? (
-                        <img src={f.thumb_url} style={{ width: 28, height: 20, objectFit: 'cover', borderRadius: 3 }} loading="lazy" />
+                        <img src={f.thumb_url} style={{ width: 28, height: 20, objectFit: 'cover', borderRadius: 3 }} loading="lazy" draggable={false} />
                       ) : (
                         renderMediaIcon(f, 15)
                       )}
                       <span>{f.name}</span>
+                      <ExportHandle
+                        className="studio-export-handle-inline"
+                        paths={[f.path]}
+                        title="按住拖到访达，即可把这个文件导出到访达"
+                      />
                     </td>
                     <td style={{ padding: '6px 10px', color: 'var(--text-muted)' }}>{f.ext || f.media_kind}</td>
                     <td className="mono" style={{ padding: '6px 10px', color: 'var(--text-muted)' }}>{formatBytes(f.size)}</td>
@@ -802,7 +809,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                 >
                   <div className="dam-tile-media" style={!f.thumb_url ? { height: 110, display: 'flex', alignItems: 'center', justifyContent: 'center' } : undefined}>
                     {f.thumb_url ? (
-                      <img src={f.thumb_url} alt={f.name} loading="lazy" />
+                      <img src={f.thumb_url} alt={f.name} loading="lazy" draggable={false} />
                     ) : (
                       renderMediaIcon(f, 34)
                     )}
@@ -811,6 +818,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                         <span className="dam-pill final">定稿</span>
                       </div>
                     )}
+                    <ExportHandle paths={[f.path]} title="按住拖到访达，即可把这个文件导出到访达" />
                   </div>
                   <div className="dam-tile-footer">
                     <div className="dam-tile-name" title={f.name}>{f.name}</div>

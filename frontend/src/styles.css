@@ -854,6 +854,69 @@ button {
   backdrop-filter: blur(4px);
 }
 
+/* ── v1.6 拖放 ─────────────────────────────────────────────
+   .studio-export-handle：素材瓦片 / 列表行上的「导出到访达」把手。
+   把手本身必须 draggable=false + -webkit-user-drag:none，
+   否则浏览器会把它当成祖先瓦片的 HTML5 拖拽，原生收不到 mouseDragged。 */
+.studio-export-handle {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  z-index: 5;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #e2e8f0;
+  background: rgba(12, 13, 18, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  opacity: 0.32;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-drag: none;
+  transition: opacity 0.12s, background 0.12s;
+}
+
+.studio-export-handle:hover {
+  opacity: 1;
+  background: rgba(103, 232, 249, 0.28);
+}
+
+.dam-tile:hover .studio-export-handle,
+.dam-tile-media:hover .studio-export-handle {
+  opacity: 1;
+}
+
+/* 列表行 / 普通文本流里的把手：不绝对定位，跟随内容排布 */
+.studio-export-handle.studio-export-handle-inline {
+  position: relative;
+  right: auto;
+  bottom: auto;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  margin-left: 4px;
+}
+
+/* 从访达往程序里拖拽时的高亮提示 */
+body.studio-drop-active::after {
+  content: '松开鼠标：把文件导入素材库';
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+  letter-spacing: 1px;
+  color: var(--text);
+  background: rgba(8, 9, 13, 0.55);
+  border: 3px dashed rgba(103, 232, 249, 0.8);
+}
+
 .dam-pill.final {
   background: rgba(16, 185, 129, 0.85);
   color: #04130d;

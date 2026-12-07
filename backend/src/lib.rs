@@ -2,6 +2,7 @@ pub mod agent;
 pub mod config;
 pub mod db;
 pub mod document_text;
+pub mod drag_import;
 pub mod fs_browser;
 pub mod models;
 pub mod provenance;

@@ -265,6 +265,30 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ path }),
     }),
+  /** v1.6：从访达拖入文件/文件夹后导入素材库 */
+  importFiles: (paths: string[]) =>
+    request<{
+      ok: boolean;
+      received: number;
+      considered: number;
+      new: number;
+      existing: number;
+      revived: number;
+      skipped: number;
+      errors: number;
+      truncated: boolean;
+      items: {
+        path: string;
+        filename: string;
+        status: 'new' | 'existing' | 'revived' | 'skipped' | 'error';
+        asset_id: number | null;
+        reason: string;
+        content_duplicate: boolean;
+      }[];
+    }>('/api/fs/import-files', {
+      method: 'POST',
+      body: JSON.stringify({ paths }),
+    }),
   annotateFs: (body: {
     path: string;
     rating?: number;

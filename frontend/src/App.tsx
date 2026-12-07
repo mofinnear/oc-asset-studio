@@ -11,6 +11,7 @@ import { RosterView } from './components/RosterView';
 import { ScenesHubView } from './components/ScenesHubView';
 import { TemplateHubView } from './components/TemplateHubView';
 import { detectInitialLang, t, type Lang } from './i18n';
+import { installBrowserDropGuard, notifyAssetsChanged, setNativeDropHandler } from './dragdrop';
 import type {
   AiTagSummary,
   CharacterItem,
@@ -132,6 +133,39 @@ export default function App() {
 
   useEffect(() => {
     refreshCore();
+  }, []);
+
+  // v1.6：原生壳把访达拖进来的真实磁盘路径交给页面 → 调导入接口 → 刷新素材库
+  useEffect(() => {
+    installBrowserDropGuard();
+    setNativeDropHandler(
+      async (paths) => {
+        const list = paths.filter((p) => typeof p === 'string' && p.trim().length > 0);
+        if (!list.length) return;
+        try {
+          const res = await api.importFiles(list);
+          const parts: string[] = [];
+          if (res.new) parts.push(`新增 ${res.new}`);
+          if (res.existing) parts.push(`已存在 ${res.existing}`);
+          if (res.revived) parts.push(`恢复 ${res.revived}`);
+          if (res.skipped) parts.push(`跳过 ${res.skipped}`);
+          if (res.errors) parts.push(`失败 ${res.errors}`);
+          const detail = parts.length ? parts.join('，') : '没有可入库的文件';
+          notify(
+            res.truncated
+              ? `从访达导入完成（数量超上限，已截断）：${detail}`
+              : `从访达导入完成：${detail}`
+          );
+          refreshCore();
+          notifyAssetsChanged();
+        } catch (e: any) {
+          notify(`从访达导入失败: ${e.message}`);
+        }
+      },
+      (active) => {
+        document.body.classList.toggle('studio-drop-active', active);
+      }
+    );
   }, []);
 
   useEffect(() => {

@@ -21,6 +21,7 @@ use oc_asset_studio::db::{
     AssetFilter,
 };
 use oc_asset_studio::document_text::extract_document_text;
+use oc_asset_studio::drag_import::import_paths;
 use oc_asset_studio::fs_browser::{
     add_folder_to_library, annotate_fs_file, batch_rename_fs_entries, browse_directory,
     copy_fs_entries, duplicate_fs_entry, export_directory_manifest, get_or_create_fs_thumb,
@@ -1257,6 +1258,20 @@ async fn api_fs_quick_index(Json(body): Json<FsPathBody>) -> Response {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct FsImportFilesBody {
+    paths: Vec<String>,
+}
+
+/// 拖放导入：把从访达拖进来的文件 / 文件夹登记进素材库。
+async fn api_fs_import_files(Json(body): Json<FsImportFilesBody>) -> Response {
+    match tokio::task::spawn_blocking(move || import_paths(&body.paths)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 async fn api_fs_annotate(Json(req): Json<FsAnnotateReq>) -> Response {
     match tokio::task::spawn_blocking(move || annotate_fs_file(req)).await {
         Ok(Ok(v)) => Json(v).into_response(),
@@ -2229,6 +2244,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/fs/mkdir", post(api_fs_mkdir))
         .route("/api/fs/sync-manifest", post(api_fs_sync_manifest))
         .route("/api/fs/quick-index", post(api_fs_quick_index))
+        .route("/api/fs/import-files", post(api_fs_import_files))
         .route("/api/fs/annotate", post(api_fs_annotate))
         .route("/api/fs/stage-delete", post(api_fs_stage_delete))
         .route("/api/fs/rename", post(api_fs_rename))

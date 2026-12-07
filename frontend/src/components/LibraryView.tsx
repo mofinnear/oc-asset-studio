@@ -40,6 +40,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { DocumentPreview, isDocumentTextExt } from './DocumentPreview';
+import { ExportHandle } from '../dragdrop';
 import type {
   AiTagSummary,
   AssetDetail,
@@ -374,6 +375,17 @@ export const LibraryView: React.FC<Props> = ({
       setLoadingMore(false);
     }
   };
+
+  // v1.6：从访达拖入导入后，广播事件让本视图重新拉取列表
+  const loadAssetsRef = useRef(loadAssets);
+  loadAssetsRef.current = loadAssets;
+  useEffect(() => {
+    const onAssetsChanged = () => {
+      loadAssetsRef.current();
+    };
+    window.addEventListener('studio:assets-changed', onAssetsChanged);
+    return () => window.removeEventListener('studio:assets-changed', onAssetsChanged);
+  }, []);
 
   // 删除后：立刻把已删项从本地列表移除（不整表重取、不清空已加载分页、不重置滚动位置）
   const applyLocalRemoval = (ids: number[]) => {
@@ -1172,6 +1184,25 @@ export const LibraryView: React.FC<Props> = ({
     [items, masonryCols, layoutMode, masonryColWidth]
   );
 
+  // v1.6：导出把手的目标路径。语义与瓦片自身的 onDragStart 保持一致：
+  // 该资产在当前勾选集合内 → 导出整组勾选；否则只导出它自己。
+  const exportPathsFor = (a: AssetItem): string[] => {
+    const ids = checkedIds.includes(a.id) ? checkedIds : [a.id];
+    const paths: string[] = [];
+    for (const id of ids) {
+      const item = id === a.id ? a : items.find((i) => i.id === id);
+      const p = item?.primary_path;
+      if (p && !paths.includes(p)) paths.push(p);
+    }
+    return paths;
+  };
+
+  const exportHandleTitle = (a: AssetItem): string => {
+    const n = exportPathsFor(a).length;
+    if (n <= 1) return '按住拖到访达，即可把这个文件导出到访达';
+    return `按住拖到访达，即可把 ${n} 个已选文件导出到访达`;
+  };
+
   const renderTile = (a: AssetItem) => {
     const isChecked = checkedIds.includes(a.id);
     const isActive = activeId === a.id;
@@ -1201,7 +1232,7 @@ export const LibraryView: React.FC<Props> = ({
           }
         >
           {a.media_kind === 'image' || (a.media_kind !== 'document' && a.thumb_url && !a.thumb_url.endsWith('/')) ? (
-            <img src={a.thumb_url} alt={a.filename} loading="lazy" />
+            <img src={a.thumb_url} alt={a.filename} loading="lazy" draggable={false} />
           ) : a.media_kind === 'video' ? (
             <FileVideo size={36} color="#a78bfa" />
           ) : a.media_kind === 'audio' ? (
@@ -1222,6 +1253,7 @@ export const LibraryView: React.FC<Props> = ({
               {a.stack_count > 1 && <span className="dam-pill stack">{a.stack_count}版</span>}
             </div>
           )}
+          <ExportHandle paths={exportPathsFor(a)} title={exportHandleTitle(a)} />
         </div>
         {showTileCaption && (
           <div className="dam-tile-footer">
@@ -2017,10 +2049,12 @@ export const LibraryView: React.FC<Props> = ({
                     cursor: 'pointer',
                     display: 'flex',
                     flexDirection: 'column',
+                    position: 'relative',
                   }}
                 >
-                  <img src={a.thumb_url} alt={a.filename} style={{ flex: 1, width: '100%', objectFit: 'cover' }} loading="lazy" />
+                  <img src={a.thumb_url} alt={a.filename} style={{ flex: 1, width: '100%', objectFit: 'cover' }} loading="lazy" draggable={false} />
                   <div className="dam-tile-name" style={{ padding: '2px 5px', fontSize: 10, background: 'var(--surface-2)' }}>{a.filename}</div>
+                  <ExportHandle paths={exportPathsFor(a)} title={exportHandleTitle(a)} />
                 </div>
               ))}
             </div>
@@ -2061,7 +2095,7 @@ export const LibraryView: React.FC<Props> = ({
                   >
                     <td style={{ padding: '6px 14px', display: 'flex', alignItems: 'center', gap: 8 }}>
                       {a.media_kind === 'image' || (a.thumb_url && !a.thumb_url.endsWith('/')) ? (
-                        <img src={a.thumb_url} style={{ width: 32, height: 20, objectFit: 'cover', borderRadius: 3 }} loading="lazy" />
+                        <img src={a.thumb_url} style={{ width: 32, height: 20, objectFit: 'cover', borderRadius: 3 }} loading="lazy" draggable={false} />
                       ) : (
                         <span
                           style={{
@@ -2080,6 +2114,11 @@ export const LibraryView: React.FC<Props> = ({
                         </span>
                       )}
                       <span>{a.filename}</span>
+                      <ExportHandle
+                        className="studio-export-handle-inline"
+                        paths={exportPathsFor(a)}
+                        title={exportHandleTitle(a)}
+                      />
                     </td>
                     <td className="mono" style={{ padding: '6px 10px', color: 'var(--text-muted)' }}>{assetSizeLabel(a)}</td>
                     <td style={{ padding: '6px 10px', color: 'var(--text-dim)' }}>

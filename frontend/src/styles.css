@@ -1405,6 +1405,11 @@ body.studio-drop-active::after {
   background: rgba(103, 232, 249, 0.2);
   border-color: var(--accent);
 }
+/* 双栏行上的导出把手：inline 形态跟随行排布，悬停整行时才点亮 */
+.dam-pane-row:hover .studio-export-handle {
+  opacity: 1;
+  background: rgba(103, 232, 249, 0.28);
+}
 .dam-pane-icon {
   display: inline-flex;
   align-items: center;

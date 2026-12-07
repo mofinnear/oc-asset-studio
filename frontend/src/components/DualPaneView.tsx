@@ -416,7 +416,13 @@ export function DualPaneView({
                 </span>
                 <span className="dam-pane-size">{isFolder ? '—' : fmtSize(f.size)}</span>
                 <span className="dam-pane-time">{f.modified_at}</span>
-                <ExportHandle paths={[f.path]} title="按住拖到访达，即可把这个文件导出到访达" />
+                {/* 把手必须用 inline 形态：绝对定位的把手会全部叠到栏的右下角，
+                    拿到的还是同一个坐标，拖出就会拖错文件 */}
+                <ExportHandle
+                  paths={[f.path]}
+                  className="studio-export-handle-inline"
+                  title="按住拖到访达，即可把这个文件导出到访达"
+                />
               </div>
             );
           })}

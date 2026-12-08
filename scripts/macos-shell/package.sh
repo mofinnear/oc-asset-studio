@@ -51,7 +51,16 @@ done
 
 echo "== 1/6 清空暂存目录 =="
 mkdir -p "${APP_OUT}"
-rm -rf "${APP}"
+if [ -e "${APP}" ]; then
+  # 规矩：删除一律走 safe-rm（挪进 99_待删除，可撤销），不直接 rm -rf
+  SAFE_RM="/Volumes/JD_SSD/10_代码/agent-house-rules/bin/safe-rm"
+  if [ -x "${SAFE_RM}" ]; then
+    "${SAFE_RM}" --原因 "重新打包 v1.10 前清掉旧的暂存包" "${APP}"
+  else
+    echo "找不到 safe-rm（${SAFE_RM}），请先处理旧包再打包。" >&2
+    exit 1
+  fi
+fi
 mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources/bin" "${APP}/Contents/Resources/dist"
 
 echo "== 2/6 放入原生壳与后端 =="
@@ -73,7 +82,7 @@ cp -R "${DIST_DIR}/." "${APP}/Contents/Resources/dist/"
 
 echo "== 4/6 由 master PNG 生成 .icns =="
 ICONSET="${CACHE_ROOT}/iconset-build/AppIcon.iconset"
-rm -rf "${ICONSET}"
+# 固定十个文件名，sips 每次覆盖写，不做删除
 mkdir -p "${ICONSET}"
 sips -z 16 16     "${ICON_PNG}" --out "${ICONSET}/icon_16x16.png"        >/dev/null
 sips -z 32 32     "${ICON_PNG}" --out "${ICONSET}/icon_16x16@2x.png"     >/dev/null

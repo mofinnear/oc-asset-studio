@@ -28,6 +28,8 @@ let port = envValue("OC_STUDIO_PORT") ?? "8788"
 let urlQueryRaw = envValue("OC_STUDIO_URL_QUERY") ?? ""
 let urlQuery = urlQueryRaw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
 let pageURLString = "http://127.0.0.1:\(port)/" + (urlQuery.isEmpty ? "" : "?\(urlQuery)")
+/// 后端自身的只读接口，用来确认「应答的确实是本程序的后端」
+let summaryURLString = "http://127.0.0.1:\(port)/api/summary"
 let probeFile = envValue("OC_STUDIO_PROBE_FILE")
 let probeSnapshot = envValue("OC_STUDIO_PROBE_SNAPSHOT")
 let probeExit = envValue("OC_STUDIO_PROBE_EXIT") == "1"
@@ -46,17 +48,40 @@ func shellQuote(_ s: String) -> String {
     return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }
 
+/// 字节流拷贝：读写文件内容，不走任何「同卷克隆」快路径。
+///
+/// 为什么不用 FileManager.copyItem：它内部调用 copyfile()，当源与目标在同一卷上时
+/// 会尝试 clonefileat() 做写时复制克隆。实测在「由 open(LaunchServices) 启动的进程 +
+/// 源与目标同卷」这一组合下会永久阻塞在 clonefileat（进程栈两次采样相隔数分钟完全不变），
+/// 结果是 syncDist() 永远返回不了，后端永远起不来，界面只显示
+/// 「界面加载失败：Could not connect to the server.」。终端直跑与 cp 都不触发，
+/// 只有这个组合会。改成自己读写字节，彻底不进入克隆分支。
+func copyBytes(src: URL, dst: URL) throws {
+    guard let input = try? FileHandle(forReadingFrom: src) else {
+        throw CocoaError(.fileReadUnknown)
+    }
+    defer { try? input.close() }
+    FileManager.default.createFile(atPath: dst.path, contents: nil)
+    guard let output = FileHandle(forWritingAtPath: dst.path) else {
+        throw CocoaError(.fileWriteUnknown)
+    }
+    defer { try? output.close() }
+    while let chunk = try? input.read(upToCount: 1 << 20), !chunk.isEmpty {
+        try? output.write(contentsOf: chunk)
+    }
+}
+
 /// 覆盖式复制：先写同目录临时文件再 rename，避免「先删后拷」的空窗
 func copyReplacing(src: URL, dst: URL) throws {
     let dir = dst.deletingLastPathComponent()
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let tmp = dir.appendingPathComponent(".\(dst.lastPathComponent).incoming-\(getpid())")
     try? FileManager.default.removeItem(at: tmp)
-    try FileManager.default.copyItem(at: src, to: tmp)
+    try copyBytes(src: src, dst: tmp)
     if rename(tmp.path, dst.path) != 0 {
         try? FileManager.default.removeItem(at: tmp)
         try? FileManager.default.removeItem(at: dst)
-        try FileManager.default.copyItem(at: src, to: dst)
+        try copyBytes(src: src, dst: dst)
     }
 }
 
@@ -87,16 +112,64 @@ func syncDist() -> Bool {
     }
 }
 
-/// 端口是否已经在提供 HTTP 服务
-func httpReady() -> Bool {
-    guard let u = URL(string: pageURLString) else { return false }
+/// 127.0.0.1:port 上是否有进程在监听。
+///
+/// 刻意不用 HTTP 探测来判断「后端是否在跑」：URLCache 会把上一次后端在线时的
+/// index.html 缓存下来，之后即使端口上根本没有服务，URLSession 也会直接回一份
+/// 缓存响应（HTTP 200 + 旧正文）。壳据此以为「后端已经在跑」而跳过启动步骤，
+/// 界面最终显示「界面加载失败：Could not connect to the server.」。
+/// 直接做一次 TCP 连接，既不受 URLCache 影响，也不受系统代理与 ATS 影响。
+func tcpPortOpen() -> Bool {
+    guard let portNumber = UInt16(port) else { return false }
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = portNumber.bigEndian
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+    // 非阻塞连接，避免探测本身卡住
+    let flags = fcntl(fd, F_GETFL, 0)
+    if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+
+    let rc = withUnsafePointer(to: &addr) { ptr -> Int32 in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    if rc == 0 { return true }
+    if errno == EINPROGRESS {
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        let n = poll(&pfd, 1, 1000)
+        if n > 0 {
+            var soErr: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len)
+            return soErr == 0
+        }
+    }
+    return false
+}
+
+/// 后端是否真的在提供本程序的服务。
+///
+/// 判定分两层：先看端口有没有人监听（排除缓存造成的假阳性），
+/// 再用「禁用缓存」的请求打一次后端接口确认应答的确实是本服务。
+func backendReachable() -> Bool {
+    guard tcpPortOpen() else { return false }
+    guard let u = URL(string: summaryURLString) else { return false }
     var request = URLRequest(url: u)
     request.httpMethod = "GET"
     request.timeoutInterval = 2
+    // 关键：禁用本地缓存，否则又会被上一次的缓存响应骗过去
+    request.cachePolicy = .reloadIgnoringLocalCacheData
     let sem = DispatchSemaphore(value: 0)
     var ok = false
     let task = URLSession.shared.dataTask(with: request) { _, response, _ in
-        if let http = response as? HTTPURLResponse, http.statusCode < 500 { ok = true }
+        if let http = response as? HTTPURLResponse, http.statusCode == 200 { ok = true }
         sem.signal()
     }
     task.resume()
@@ -349,7 +422,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         var startedPID: Int32? = nil
         var reused = false
 
-        if httpReady() {
+        if backendReachable() {
             reused = true
         } else {
             startedPID = startBackend()
@@ -358,7 +431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             }
             // 最多等约 20 秒
             for _ in 0..<40 {
-                if httpReady() { break }
+                if backendReachable() { break }
                 Thread.sleep(forTimeInterval: 0.5)
             }
         }
@@ -372,7 +445,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 self.showError("前端资源同步到共享缓存失败。\n目录：\(cacheRoot)/dist")
                 return
             }
-            if !httpReady() {
+            if !backendReachable() {
                 self.showError("OC Asset Studio 启动失败：等待 \(port) 端口就绪超时。\n日志：\(cacheRoot)/server.log")
                 return
             }

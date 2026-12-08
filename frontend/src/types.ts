@@ -167,6 +167,22 @@ export interface ScanRootStatsItem extends ScanRootStats {
   id: number;
 }
 
+/** v1.14：一次磁盘对账的结果 */
+export interface ReconcileReport {
+  ok: boolean;
+  scanned_assets: number;
+  checked_paths: number;
+  hidden: number;
+  restored: number;
+  aliases_marked_missing: number;
+  aliases_marked_present: number;
+  unknown_paths: number;
+  skipped_volumes: string[];
+  visible_after: number;
+  duration_ms: number;
+  message: string;
+}
+
 export interface CharacterBrief {
   id: number;
   code: string;

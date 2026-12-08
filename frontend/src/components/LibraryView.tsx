@@ -20,6 +20,7 @@ import {
   FolderPlus,
   GitBranch,
   Grid,
+  HardDrive,
   Images,
   Layers,
   LayoutGrid,
@@ -30,6 +31,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   SlidersHorizontal,
@@ -193,6 +195,8 @@ export const LibraryView: React.FC<Props> = ({
   });
   // v1.10：路径设置面板
   const [showPathSettings, setShowPathSettings] = useState(false);
+  // v1.14：正在按磁盘真实情况对账（隐藏已经被删掉的素材）
+  const [reconciling, setReconciling] = useState(false);
   const [layoutMode, setLayoutMode] = useState<'masonry' | 'grid' | 'filmstrip' | 'list'>('masonry');
   const [tileSize, setTileSize] = useState(230);
   // v1.13：缩放滑块只在瀑布流 / 规整网格下有意义；胶片条与详细列表模式下隐藏但保留占位，
@@ -438,6 +442,28 @@ export const LibraryView: React.FC<Props> = ({
     window.addEventListener('studio:assets-changed', onAssetsChanged);
     return () => window.removeEventListener('studio:assets-changed', onAssetsChanged);
   }, []);
+
+  // v1.14：按磁盘上的真实情况对账 —— 磁盘上已经删掉的素材，从库里隐藏掉。
+  // 不会删除任何文件：只是不再显示；文件放回并重新扫描后会自动回来。
+  const handleReconcile = useCallback(async () => {
+    if (reconciling) return;
+    setReconciling(true);
+    try {
+      const report = await api.reconcileAssets();
+      onNotify(report.message);
+      onRefreshAll();
+      await loadAssetsRef.current?.();
+    } catch (e: any) {
+      // 对账读的是外接盘上的真实文件：如果 macOS 还没给这个 app「可移动卷」权限，
+      // 读盘会被系统挡住，表现为超时或无法访问 —— 直接把该怎么点告诉业主。
+      onNotify(
+        `核对磁盘失败：${e?.message || String(e)}。若提示超时或无法访问磁盘，` +
+          `请到「系统设置 → 隐私与安全性 → 可移动卷」里允许 OC Asset Studio 后重试`,
+      );
+    } finally {
+      setReconciling(false);
+    }
+  }, [reconciling, onNotify, onRefreshAll]);
 
   // 删除后：立刻把已删项从本地列表移除（不整表重取、不清空已加载分页、不重置滚动位置）
   const applyLocalRemoval = (ids: number[]) => {
@@ -2086,6 +2112,22 @@ export const LibraryView: React.FC<Props> = ({
               style={{ flexShrink: 0 }}
             >
               <FolderOpen size={12} /> 路径设置
+            </button>
+
+            {/* v1.14：核对磁盘 —— 按磁盘上的真实情况，隐藏已经被删掉的素材。
+                用固定宽的图标按钮（30px），不占文字按钮的宽度，避免把工具栏挤到换行。
+                高度特意压到 27px（与同行的 .btn-sm 按钮等高）：默认 .icon-btn 是 30px 高，
+                放在 27px 高的文字按钮旁边会把那一行撑高 3px，工具栏变高后右侧
+                「视图切换」组会整体下移 3px —— 保持等高是为了不动业主已经看惯的位置。 */}
+            <button
+              className="icon-btn"
+              onClick={() => void handleReconcile()}
+              title="核对磁盘：按磁盘上的真实情况，隐藏已经被你删掉的素材（不会删除任何文件）"
+              aria-label="核对磁盘"
+              style={{ flexShrink: 0, height: 27 }}
+              disabled={reconciling}
+            >
+              {reconciling ? <RefreshCw size={13} /> : <HardDrive size={13} />}
             </button>
 
             {smartView === 'rejected' && (

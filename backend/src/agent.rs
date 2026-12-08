@@ -167,7 +167,7 @@ pub fn restore_pending_delete(pending_id: i64) -> Result<Value> {
         [&orig_path],
     )?;
     conn.execute(
-        "UPDATE assets SET is_removed = 0, primary_path = ?1, updated_at = ?2 WHERE id = ?3",
+        "UPDATE assets SET is_removed = 0, on_disk = 1, primary_path = ?1, updated_at = ?2 WHERE id = ?3",
         params![orig_path, now, asset_id],
     )?;
     sync_fts_for_asset(&conn, asset_id)?;

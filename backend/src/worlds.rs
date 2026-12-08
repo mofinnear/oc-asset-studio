@@ -350,7 +350,7 @@ pub fn get_world_detail(conn: &Connection, world_id: i64) -> Result<Option<World
             FROM asset_characters ac
             JOIN world_members wm ON wm.character_id = ac.character_id
             JOIN assets a ON a.id = ac.asset_id
-            WHERE wm.world_id = ?1 AND a.is_removed = 0
+            WHERE wm.world_id = ?1 AND a.is_removed = 0 AND a.on_disk = 1
             LIMIT 200
             "#,
         )?;

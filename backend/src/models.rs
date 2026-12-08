@@ -34,6 +34,32 @@ pub struct SummaryStats {
     pub rejected_assets: i64,
 }
 
+/// v1.14：一次磁盘对账的结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconcileReport {
+    pub ok: bool,
+    /// 参与本轮判定的素材条数
+    pub scanned_assets: i64,
+    /// 实际 stat 过的路径条数
+    pub checked_paths: i64,
+    /// 本轮由「在盘上」变成「不在盘上」的素材条数
+    pub hidden: i64,
+    /// 本轮由「不在盘上」变回「在盘上」的素材条数
+    pub restored: i64,
+    /// 本轮被标记为「文件已不在」的副本（alias）条数
+    pub aliases_marked_missing: i64,
+    /// 本轮被标记为「文件确实在」的副本（alias）条数
+    pub aliases_marked_present: i64,
+    /// 判定不出来（盘没插 / 无权限）的路径条数
+    pub unknown_paths: i64,
+    /// 被整体跳过的卷（例如盘没插上）
+    pub skipped_volumes: Vec<String>,
+    /// 对账后素材库里「可见」的素材条数
+    pub visible_after: i64,
+    pub duration_ms: u128,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TagItem {
     pub id: i64,

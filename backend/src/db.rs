@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS assets (
     thumb_rel TEXT NOT NULL DEFAULT '',
     manual_locked INTEGER NOT NULL DEFAULT 0,
     is_removed INTEGER NOT NULL DEFAULT 0,
+    on_disk INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -398,12 +399,24 @@ pub fn init_db_on_conn(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    // v1.14：on_disk 表示「这份素材的内容此刻是否真在磁盘上」。
+    // 默认 1（先一律当作还在），只有对账确认磁盘上确实没有任何副本时才置 0。
+    // 这样即使对账失败或超时，库里也不会凭空少东西。
+    let has_on_disk: bool = conn
+        .prepare("PRAGMA table_info(assets)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|x| x.ok())
+        .any(|col| col == "on_disk");
+    if !has_on_disk {
+        conn.execute("ALTER TABLE assets ADD COLUMN on_disk INTEGER NOT NULL DEFAULT 1", [])?;
+    }
     // Create indexes on migrated columns AFTER migrations so fresh & legacy DBs both succeed cleanly
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_assets_media_kind ON assets(is_removed, media_kind);
          CREATE INDEX IF NOT EXISTS idx_assets_color_label ON assets(is_removed, color_label);
          CREATE INDEX IF NOT EXISTS idx_world_locations_wl ON world_locations(world_line_code);
-         CREATE INDEX IF NOT EXISTS idx_assets_reviewed ON assets(is_removed, reviewed);",
+         CREATE INDEX IF NOT EXISTS idx_assets_reviewed ON assets(is_removed, reviewed);
+         CREATE INDEX IF NOT EXISTS idx_assets_on_disk ON assets(is_removed, on_disk);",
     )?;
     seed_starter_taxonomy(conn)?;
     // Ensure the built-in Scenes cartridge exists even on pre-existing DBs
@@ -744,20 +757,21 @@ pub fn sync_fts_for_assets(conn: &Connection, asset_ids: &[i64]) -> Result<()> {
 }
 
 pub fn get_summary(conn: &Connection) -> Result<SummaryStats> {
-    let total_assets: i64 =
-        conn.query_row("SELECT COUNT(*) FROM assets WHERE is_removed = 0", [], |r| r.get(0))?;
+    // v1.14：所有计数口径统一加 on_disk = 1 —— 磁盘上已经没有的素材不再计入。
+    let total_assets: i64 = conn
+        .query_row("SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND on_disk = 1", [], |r| r.get(0))?;
     let final_assets: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND status = 'final'",
+        "SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND on_disk = 1 AND status = 'final'",
         [],
         |r| r.get(0),
     )?;
     let untagged_assets: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM assets a WHERE a.is_removed = 0 AND NOT EXISTS (SELECT 1 FROM asset_tags atg WHERE atg.asset_id = a.id)",
+        "SELECT COUNT(*) FROM assets a WHERE a.is_removed = 0 AND a.on_disk = 1 AND NOT EXISTS (SELECT 1 FROM asset_tags atg WHERE atg.asset_id = a.id)",
         [],
         |r| r.get(0),
     )?;
     let duplicate_assets: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM assets a WHERE a.is_removed = 0 AND (SELECT COUNT(*) FROM asset_aliases aa WHERE aa.asset_id = a.id AND aa.exists_on_disk = 1) > 1",
+        "SELECT COUNT(*) FROM assets a WHERE a.is_removed = 0 AND a.on_disk = 1 AND (SELECT COUNT(*) FROM asset_aliases aa WHERE aa.asset_id = a.id AND aa.exists_on_disk = 1) > 1",
         [],
         |r| r.get(0),
     )?;
@@ -767,7 +781,7 @@ pub fn get_summary(conn: &Connection) -> Result<SummaryStats> {
         |r| r.get(0),
     )?;
     let total_aliases: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM asset_aliases aa JOIN assets a ON a.id = aa.asset_id WHERE a.is_removed = 0 AND aa.exists_on_disk = 1",
+        "SELECT COUNT(*) FROM asset_aliases aa JOIN assets a ON a.id = aa.asset_id WHERE a.is_removed = 0 AND a.on_disk = 1 AND aa.exists_on_disk = 1",
         [],
         |r| r.get(0),
     )?;
@@ -783,17 +797,17 @@ pub fn get_summary(conn: &Connection) -> Result<SummaryStats> {
         conn.query_row("SELECT COUNT(*) FROM collections", [], |r| r.get(0))?;
     // v1.8 审阅统计：已判定 / 未判定 / 已标废弃
     let reviewed_assets: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND COALESCE(reviewed,0) = 1",
+        "SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND on_disk = 1 AND COALESCE(reviewed,0) = 1",
         [],
         |r| r.get(0),
     )?;
     let unreviewed_assets: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND COALESCE(reviewed,0) = 0",
+        "SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND on_disk = 1 AND COALESCE(reviewed,0) = 0",
         [],
         |r| r.get(0),
     )?;
     let rejected_assets: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND status = 'rejected'",
+        "SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND on_disk = 1 AND status = 'rejected'",
         [],
         |r| r.get(0),
     )?;
@@ -907,7 +921,7 @@ pub fn list_tags(conn: &Connection) -> Result<Vec<TagItem>> {
     let mut stmt = conn.prepare(
         r#"
         SELECT t.id, t.name, t.color, t.group_name,
-               (SELECT COUNT(*) FROM asset_tags atg JOIN assets a ON a.id = atg.asset_id WHERE atg.tag_id = t.id AND a.is_removed = 0) AS cnt
+               (SELECT COUNT(*) FROM asset_tags atg JOIN assets a ON a.id = atg.asset_id WHERE atg.tag_id = t.id AND a.is_removed = 0 AND a.on_disk = 1) AS cnt
         FROM tags t
         ORDER BY t.group_name ASC, cnt DESC, t.name ASC
         "#,
@@ -931,8 +945,8 @@ pub fn list_collections(conn: &Connection) -> Result<Vec<CollectionItem>> {
     let mut stmt = conn.prepare(
         r#"
         SELECT c.id, c.name, c.description, c.color, c.created_at,
-               (SELECT COUNT(*) FROM collection_assets ca JOIN assets a ON a.id = ca.asset_id WHERE ca.collection_id = c.id AND a.is_removed = 0) AS cnt,
-               (SELECT a.thumb_rel FROM collection_assets ca JOIN assets a ON a.id = ca.asset_id WHERE ca.collection_id = c.id AND a.is_removed = 0 ORDER BY ca.added_at DESC LIMIT 1) AS cover
+               (SELECT COUNT(*) FROM collection_assets ca JOIN assets a ON a.id = ca.asset_id WHERE ca.collection_id = c.id AND a.is_removed = 0 AND a.on_disk = 1) AS cnt,
+               (SELECT a.thumb_rel FROM collection_assets ca JOIN assets a ON a.id = ca.asset_id WHERE ca.collection_id = c.id AND a.is_removed = 0 AND a.on_disk = 1 ORDER BY ca.added_at DESC LIMIT 1) AS cover
         FROM collections c
         ORDER BY c.id ASC
         "#,
@@ -983,7 +997,7 @@ pub fn list_ai_tags_summary(conn: &Connection) -> Result<Vec<AiTagSummary>> {
                SUM(CASE WHEN ait.status = 'verified' THEN 1 ELSE 0 END) AS vcnt
         FROM asset_ai_tags ait
         JOIN assets a ON a.id = ait.asset_id
-        WHERE a.is_removed = 0
+        WHERE a.is_removed = 0 AND a.on_disk = 1
         GROUP BY ait.name
         ORDER BY cnt DESC, ait.name ASC
         LIMIT 200
@@ -1120,7 +1134,7 @@ pub fn delete_scan_root(conn: &Connection, id: i64) -> Result<()> {
 /// 不用 SQL 截字符串：像 `v1.2_final` 这种带点的名字会被 SQL 误判成扩展名。
 /// 返回的 ext 一律小写；没有扩展名的文件归到空串这一档（前端只做展示，不参与过滤）。
 pub fn extension_counts(conn: &Connection) -> Result<Vec<(String, i64)>> {
-    let mut stmt = conn.prepare("SELECT filename FROM assets WHERE is_removed = 0")?;
+    let mut stmt = conn.prepare("SELECT filename FROM assets WHERE is_removed = 0 AND on_disk = 1")?;
     let mut counter: HashMap<String, i64> = HashMap::new();
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
     for row in rows {
@@ -1150,7 +1164,7 @@ pub fn scan_root_asset_stats(conn: &Connection, root_path: &str) -> Result<(i64,
     let prefix = format!("{}/%", escaped);
     let mut stmt = conn.prepare(
         "SELECT COALESCE(a.media_kind, 'image') AS mk, COUNT(*) FROM assets a \
-         WHERE a.is_removed = 0 AND a.primary_path LIKE ?1 ESCAPE '\\' GROUP BY mk ORDER BY 2 DESC",
+         WHERE a.is_removed = 0 AND a.on_disk = 1 AND a.primary_path LIKE ?1 ESCAPE '\\' GROUP BY mk ORDER BY 2 DESC",
     )?;
     let mut by_kind: Vec<(String, i64)> = Vec::new();
     let mut total: i64 = 0;
@@ -1191,9 +1205,9 @@ pub fn list_characters(conn: &Connection) -> Result<Vec<CharacterItem>> {
             c.visual_hooks, c.outfit, c.scene_fit, c.palette_json,
             c.baseline_prompt, c.negative_prompt, c.canonical_asset_id,
             ca.thumb_rel, ca.primary_path, c.notes,
-            (SELECT COUNT(*) FROM asset_characters ac JOIN assets a ON a.id = ac.asset_id WHERE ac.character_id = c.id AND a.is_removed = 0 AND a.asset_type = 'sheet') AS sheet_count,
-            (SELECT COUNT(*) FROM asset_characters ac JOIN assets a ON a.id = ac.asset_id WHERE ac.character_id = c.id AND a.is_removed = 0 AND a.asset_type IN ('wallpaper', 'pilot')) AS wallpaper_count,
-            (SELECT COUNT(*) FROM asset_characters ac JOIN assets a ON a.id = ac.asset_id WHERE ac.character_id = c.id AND a.is_removed = 0) AS total_assets
+            (SELECT COUNT(*) FROM asset_characters ac JOIN assets a ON a.id = ac.asset_id WHERE ac.character_id = c.id AND a.is_removed = 0 AND a.on_disk = 1 AND a.asset_type = 'sheet') AS sheet_count,
+            (SELECT COUNT(*) FROM asset_characters ac JOIN assets a ON a.id = ac.asset_id WHERE ac.character_id = c.id AND a.is_removed = 0 AND a.on_disk = 1 AND a.asset_type IN ('wallpaper', 'pilot')) AS wallpaper_count,
+            (SELECT COUNT(*) FROM asset_characters ac JOIN assets a ON a.id = ac.asset_id WHERE ac.character_id = c.id AND a.is_removed = 0 AND a.on_disk = 1) AS total_assets
         FROM characters c
         LEFT JOIN assets ca ON ca.id = c.canonical_asset_id
         ORDER BY CAST(c.code AS INTEGER) ASC, c.code ASC, c.id ASC
@@ -1261,7 +1275,7 @@ fn load_asset_chars_map(conn: &Connection) -> Result<HashMap<i64, Vec<CharacterB
 
 fn load_stack_counts(conn: &Connection) -> Result<HashMap<String, i64>> {
     let mut stmt = conn.prepare(
-        "SELECT stack_key, COUNT(*) FROM assets WHERE is_removed = 0 AND stack_key != '' GROUP BY stack_key",
+        "SELECT stack_key, COUNT(*) FROM assets WHERE is_removed = 0 AND on_disk = 1 AND stack_key != '' GROUP BY stack_key",
     )?;
     let mut map = HashMap::new();
     for row in stmt
@@ -1389,7 +1403,7 @@ fn hydrate_asset_relations(conn: &Connection, items: &mut [AssetItem]) -> Result
         let sph = stack_keys.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sp: Vec<&dyn rusqlite::ToSql> = stack_keys.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
         let sql = format!(
-            "SELECT stack_key, COUNT(*) FROM assets WHERE is_removed = 0 AND stack_key IN ({}) GROUP BY stack_key",
+            "SELECT stack_key, COUNT(*) FROM assets WHERE is_removed = 0 AND on_disk = 1 AND stack_key IN ({}) GROUP BY stack_key",
             sph
         );
         let mut st = conn.prepare(&sql)?;
@@ -1432,7 +1446,7 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
             COALESCE(a.color_label, '') AS color_label,
             COALESCE(a.reviewed, 0) AS reviewed
         FROM assets a
-        WHERE a.is_removed = 0 AND a.id IN ({})
+        WHERE a.is_removed = 0 AND a.on_disk = 1 AND a.id IN ({})
         ORDER BY (a.status = 'final') DESC, a.rating DESC, a.version_num DESC, a.created_at DESC
         "#,
         placeholders
@@ -1514,7 +1528,7 @@ pub struct AssetFilter {
 }
 
 pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<AssetItem>, i64)> {
-    let mut where_clauses = vec!["a.is_removed = 0".to_string()];
+    let mut where_clauses = vec!["a.is_removed = 0 AND a.on_disk = 1".to_string()];
     let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
 
     if let Some(ref q) = filter.q {
@@ -1913,7 +1927,7 @@ pub fn get_asset_detail(conn: &Connection, asset_id: i64) -> Result<Option<Asset
     // Stack siblings
     let stack_siblings = if !asset.stack_key.is_empty() {
         let mut s_stmt = conn.prepare(
-            "SELECT id FROM assets WHERE stack_key = ? AND is_removed = 0 ORDER BY version_num ASC, created_at ASC, id ASC",
+            "SELECT id FROM assets WHERE stack_key = ? AND is_removed = 0 AND on_disk = 1 ORDER BY version_num ASC, created_at ASC, id ASC",
         )?;
         let s_ids: Vec<i64> = s_stmt
             .query_map([&asset.stack_key], |r| r.get(0))?
@@ -2064,7 +2078,7 @@ pub fn list_template_entities(conn: &Connection, slug: &str) -> Result<Vec<Templ
         r#"
         SELECT te.id, te.template_slug, te.code, te.name, te.subtitle, te.cover_asset_id,
                a.thumb_rel, te.attrs_json, te.notes,
-               (SELECT COUNT(*) FROM asset_entities ae JOIN assets a2 ON a2.id = ae.asset_id WHERE ae.entity_id = te.id AND a2.is_removed = 0) AS cnt
+               (SELECT COUNT(*) FROM asset_entities ae JOIN assets a2 ON a2.id = ae.asset_id WHERE ae.entity_id = te.id AND a2.is_removed = 0 AND a2.on_disk = 1) AS cnt
         FROM template_entities te
         LEFT JOIN assets a ON a.id = te.cover_asset_id
         WHERE te.template_slug = ?1

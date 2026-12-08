@@ -26,6 +26,7 @@ import type {
   ExtensionCount,
   ScanRootStats,
   ScanRootStatsItem,
+  ReconcileReport,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -369,6 +370,8 @@ export const api = {
   /** v1.12：一次拿回所有扫描根的统计（省掉每条路径各发一次请求） */
   getAllScanRootStats: () => request<{ items: ScanRootStatsItem[] }>('/api/scan-roots/stats'),
   getAssetExtensions: () => request<{ items: ExtensionCount[] }>('/api/asset-extensions'),
+  /** v1.14：按磁盘真实情况对账，隐藏已经被删掉的素材 */
+  reconcileAssets: () => request<ReconcileReport>('/api/assets/reconcile', { method: 'POST' }),
   triggerScan: (rootId?: number) =>
     request<ScanStats>('/api/scan', {
       method: 'POST',

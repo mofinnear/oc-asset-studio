@@ -251,7 +251,7 @@ fn build_metadata_snapshot() -> Result<Value> {
             LEFT JOIN tags t ON t.id = atg.tag_id
             LEFT JOIN collection_assets ca ON ca.asset_id = a.id
             LEFT JOIN collections c ON c.id = ca.collection_id
-            WHERE a.is_removed = 0 AND (a.rating > 0 OR a.status != 'draft' OR a.iteration_note != '' OR atg.tag_id IS NOT NULL OR ca.collection_id IS NOT NULL)
+            WHERE a.is_removed = 0 AND a.on_disk = 1 AND (a.rating > 0 OR a.status != 'draft' OR a.iteration_note != '' OR atg.tag_id IS NOT NULL OR ca.collection_id IS NOT NULL)
             GROUP BY a.id
             "#,
         )?;

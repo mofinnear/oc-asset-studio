@@ -7,6 +7,7 @@ pub mod fs_browser;
 pub mod models;
 pub mod provenance;
 pub mod provenance_html;
+pub mod reconcile;
 pub mod scanner;
 pub mod sync;
 pub mod worlds;

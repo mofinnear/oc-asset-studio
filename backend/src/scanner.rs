@@ -925,6 +925,8 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
                 "UPDATE asset_aliases SET exists_on_disk = 1 WHERE file_path = ?1",
                 [&file_str],
             )?;
+            // v1.14：文件又出现在磁盘上了 → 这份素材重新「在盘上」，恢复显示。
+            tx.execute("UPDATE assets SET on_disk = 1 WHERE id = ?1", [aid])?;
             if is_final_hint && locked == 0 && status != "final" && status != "rejected" {
                 tx.execute(
                     "UPDATE assets SET status = 'final', updated_at = ?1 WHERE id = ?2",
@@ -1089,7 +1091,7 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
                 SELECT a.id, a.dominant_colors_json
                 FROM assets a
                 JOIN asset_characters ac ON ac.asset_id = a.id
-                WHERE ac.character_id = ?1 AND a.asset_type = 'sheet' AND a.is_removed = 0
+                WHERE ac.character_id = ?1 AND a.asset_type = 'sheet' AND a.is_removed = 0 AND a.on_disk = 1
                 ORDER BY (a.status = 'final') DESC, a.version_num DESC, a.updated_at DESC
                 LIMIT 1
                 "#,
@@ -1272,7 +1274,7 @@ pub fn ensure_single_file_indexed(path: &Path) -> Result<i64> {
         [&file_str],
         |r| r.get(0),
     ) {
-        conn.execute("UPDATE assets SET is_removed = 0 WHERE id = ?1", [aid])?;
+        conn.execute("UPDATE assets SET is_removed = 0, on_disk = 1 WHERE id = ?1", [aid])?;
         conn.execute("UPDATE asset_aliases SET exists_on_disk = 1 WHERE file_path = ?1", [&file_str])?;
         return Ok(aid);
     }
@@ -1298,7 +1300,7 @@ pub fn ensure_single_file_indexed(path: &Path) -> Result<i64> {
             "INSERT OR IGNORE INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at) VALUES (?1,?2,?3,0,1,?4)",
             params![aid, file_str, folder_name, now],
         )?;
-        conn.execute("UPDATE assets SET is_removed = 0 WHERE id = ?1", [aid])?;
+        conn.execute("UPDATE assets SET is_removed = 0, on_disk = 1 WHERE id = ?1", [aid])?;
         return Ok(aid);
     }
 

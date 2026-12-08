@@ -38,6 +38,9 @@ use oc_asset_studio::models::{
 };
 use oc_asset_studio::provenance;
 use oc_asset_studio::provenance_html;
+use oc_asset_studio::reconcile::{
+    reconcile_disk_state, spawn_startup_reconcile, DEFAULT_TIMEOUT, SCAN_HOOK_TIMEOUT,
+};
 use oc_asset_studio::scanner::run_scan;
 use oc_asset_studio::sync::{
     delete_sync_profile, list_sync_profiles, pull_encrypted_sync, push_encrypted_sync,
@@ -467,14 +470,21 @@ async fn api_safe_remove(AxumPath(id): AxumPath<i64>, Json(req): Json<SafeRemove
             |r| r.get(0),
         )?;
         if remaining == 0 {
-            conn.execute("UPDATE assets SET is_removed = 1, updated_at = ?1 WHERE id = ?2", params![now, id])?;
+            // v1.14：原路径上的文件已被移走，磁盘上不再有这份素材的内容 → 标记为不在盘上。
+            conn.execute(
+                "UPDATE assets SET is_removed = 1, on_disk = 0, updated_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )?;
         } else {
             let next_primary: String = conn.query_row(
                 "SELECT file_path FROM asset_aliases WHERE asset_id = ?1 AND exists_on_disk = 1 LIMIT 1",
                 [id],
                 |r| r.get(0),
             )?;
-            conn.execute("UPDATE assets SET primary_path = ?1, updated_at = ?2 WHERE id = ?3", params![next_primary, now, id])?;
+            conn.execute(
+                "UPDATE assets SET primary_path = ?1, on_disk = 1, updated_at = ?2 WHERE id = ?3",
+                params![next_primary, now, id],
+            )?;
         }
         sync_fts_for_asset(&conn, id)?;
         Ok(())
@@ -782,7 +792,28 @@ async fn api_trigger_scan(body: Option<Json<TriggerScanReq>>) -> Response {
     // v1.10：可只扫某一个扫描根；不传 body 时扫全部启用的根（与旧行为一致）。
     let root_id = body.and_then(|Json(req)| req.root_id);
     match tokio::task::spawn_blocking(move || run_scan(root_id)).await {
-        Ok(Ok(stats)) => Json(stats).into_response(),
+        Ok(Ok(stats)) => {
+            // v1.14：扫完立刻对账一次，把「磁盘上已经删掉、库里还留着」的素材隐藏掉。
+            // 对账失败不影响扫描结果（扫描本身已经落库）。
+            match tokio::task::spawn_blocking(|| reconcile_disk_state(SCAN_HOOK_TIMEOUT)).await {
+                Ok(Ok(report)) => eprintln!(
+                    "[reconcile] 扫描后对账：隐藏 {} 条，恢复 {} 条，可见 {} 项",
+                    report.hidden, report.restored, report.visible_after
+                ),
+                Ok(Err(e)) => eprintln!("[reconcile] 扫描后对账未完成：{}", e),
+                Err(e) => eprintln!("[reconcile] 扫描后对账任务异常：{}", e),
+            }
+            Json(stats).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// v1.14：手动「核对磁盘」——按磁盘上的真实情况，隐藏已经被删掉的素材。
+async fn api_reconcile_assets() -> Response {
+    match tokio::task::spawn_blocking(|| reconcile_disk_state(DEFAULT_TIMEOUT)).await {
+        Ok(Ok(report)) => Json(report).into_response(),
         Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -1105,7 +1136,7 @@ async fn api_export_collection(AxumPath(col_id): AxumPath<i64>, Json(req): Json<
             SELECT a.id, a.primary_path, a.filename, a.width, a.height, a.asset_type, a.engine, a.status
             FROM collection_assets ca
             JOIN assets a ON a.id = ca.asset_id
-            WHERE ca.collection_id = ?1 AND a.is_removed = 0
+            WHERE ca.collection_id = ?1 AND a.is_removed = 0 AND a.on_disk = 1
             ORDER BY ca.sort_order ASC, ca.added_at ASC, a.id ASC
             "#,
         )?;
@@ -2328,6 +2359,8 @@ async fn local_origin_guard(req: Request, next: Next) -> Response {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_db()?;
+    // v1.14：启动后后台跑一次磁盘对账（不阻塞 HTTP 服务；失败只记日志，不影响启动）。
+    spawn_startup_reconcile();
 
     let p = port();
     let allowed_origins = [
@@ -2383,6 +2416,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/collections/{id}/export", post(api_export_collection))
         .route("/api/assets", get(api_assets))
         .route("/api/assets/batch-update", post(api_batch_update))
+        // v1.14：静态段 reconcile 要排在 /api/assets/{id} 之前（axum 静态段优先匹配）
+        .route("/api/assets/reconcile", post(api_reconcile_assets))
         .route("/api/assets/{id}", get(api_asset_detail))
         .route("/api/assets/{id}", patch(api_update_asset))
         .route("/api/assets/{id}/prompts", post(api_add_prompt))

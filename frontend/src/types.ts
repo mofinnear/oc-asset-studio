@@ -145,7 +145,21 @@ export interface ScanRoot {
   path: string;
   label: string;
   enabled: boolean;
+  /** 是否穿透子文件夹（true=递归扫描，false=只看本层） */
+  recursive: boolean;
   last_scanned_at: string | null;
+}
+
+/** 扩展名统计条目：ext 为小写扩展名，无扩展名文件归入空串 */
+export interface ExtensionCount {
+  ext: string;
+  count: number;
+}
+
+/** 扫描根下已索引素材的类型构成 */
+export interface ScanRootStats {
+  total: number;
+  by_kind: Array<{ media_kind: string; count: number }>;
 }
 
 export interface CharacterBrief {

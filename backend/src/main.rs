@@ -14,11 +14,11 @@ use oc_asset_studio::config::{
     build_pack_script, dist_dir, host, is_document_ext, port, thumb_dir, OUTPUT_ROOT, SAFE_RM_BIN,
 };
 use oc_asset_studio::db::{
-    get_asset_detail, get_lineage_graph, get_summary, init_db, list_agent_providers,
-    list_ai_tags_summary, list_characters, list_collections, list_packs, list_pending_deletes,
-    list_scan_roots, list_tags, list_template_entities, list_workspace_templates, open_conn,
-    query_assets, sync_fts_for_asset, sync_fts_for_assets, toggle_workspace_template, utc_now_iso,
-    AssetFilter,
+    delete_scan_root, extension_counts, get_asset_detail, get_lineage_graph, get_summary, init_db,
+    list_agent_providers, list_ai_tags_summary, list_characters, list_collections, list_packs,
+    list_pending_deletes, list_scan_roots, list_tags, list_template_entities,
+    list_workspace_templates, open_conn, query_assets, scan_root_asset_stats, sync_fts_for_asset,
+    sync_fts_for_assets, toggle_workspace_template, update_scan_root, utc_now_iso, AssetFilter,
 };
 use oc_asset_studio::document_text::extract_document_text;
 use oc_asset_studio::drag_import::import_paths;
@@ -33,7 +33,7 @@ use oc_asset_studio::models::{
     BatchClaimReq, BatchUpdateReq, BuildPackReq, CollectionAssetsReq, CreateCollectionReq,
     CreateTagReq, EntityAssetsReq, ExportCollectionReq, SafeRemoveReq, SaveAgentProviderReq,
     SaveAssetCustomFieldsReq, SaveEntityReq, SaveTemplateReq, StageDeleteReq, ToggleTemplateReq,
-    TriggerAiTagReq, UpdateAiTagReq, UpdateAssetReq,
+    TriggerAiTagReq, TriggerScanReq, UpdateAiTagReq, UpdateAssetReq, UpdateScanRootReq,
 };
 use oc_asset_studio::provenance;
 use oc_asset_studio::provenance_html;
@@ -237,6 +237,8 @@ struct AssetsQuery {
     unclaimed_only: Option<bool>,
     collapse_stacks: Option<bool>,
     reviewed: Option<i64>,
+    /// v1.10：业主取消勾选的扩展名，逗号分隔（例：txt,md）。
+    ext_exclude: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
 }
@@ -262,6 +264,16 @@ async fn api_assets(Query(q): Query<AssetsQuery>) -> Response {
         unclaimed_only: q.unclaimed_only.unwrap_or(false),
         collapse_stacks: q.collapse_stacks.unwrap_or(false),
         reviewed: q.reviewed,
+        // v1.10：空串 = 什么都没排除（等价于不筛选）
+        ext_exclude: q
+            .ext_exclude
+            .map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect::<Vec<String>>()
+            })
+            .filter(|v: &Vec<String>| !v.is_empty()),
         limit: q.limit.unwrap_or(180),
         offset: q.offset.unwrap_or(0),
     };
@@ -618,13 +630,52 @@ async fn api_add_scan_root(Json(req): Json<AddScanRootReq>) -> Response {
                 .unwrap_or_else(|| "自定义目录".to_string())
         });
     let path_str = path.to_string_lossy().to_string();
+    // v1.10：新建扫描根时可指定是否穿透子文件夹（缺省 true = 沿用旧行为）
+    let recursive = req.recursive.unwrap_or(true);
+    // v1.10：路径已存在时要如实告诉前端「没有新建」，而不是 INSERT OR IGNORE 静默无变化还回 ok:true。
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<(bool, i64)> {
+        let conn = open_conn()?;
+        let existing: Option<i64> = conn
+            .query_row("SELECT id FROM scan_roots WHERE path = ?1", [&path_str], |r| {
+                r.get(0)
+            })
+            .ok();
+        if let Some(id) = existing {
+            return Ok((false, id));
+        }
+        conn.execute(
+            "INSERT INTO scan_roots (path, label, enabled, recursive) VALUES (?1, ?2, 1, ?3)",
+            params![path_str, label, if recursive { 1 } else { 0 }],
+        )?;
+        let id: i64 = conn.query_row(
+            "SELECT id FROM scan_roots WHERE path = ?1",
+            [&path_str],
+            |r| r.get(0),
+        )?;
+        Ok((true, id))
+    })
+    .await
+    {
+        Ok(Ok((created, id))) => Json(json!({
+            "ok": true,
+            "created": created,
+            "id": id,
+            "message": if created { "已添加路径" } else { "这个路径已经在列表里了，没有重复添加" },
+        }))
+        .into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// v1.10 路径设置：改启用状态 / 是否穿透子文件夹 / 显示名。
+async fn api_update_scan_root(
+    AxumPath(id): AxumPath<i64>,
+    Json(req): Json<UpdateScanRootReq>,
+) -> Response {
     match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let conn = open_conn()?;
-        conn.execute(
-            "INSERT OR IGNORE INTO scan_roots (path, label, enabled) VALUES (?1, ?2, 1)",
-            params![path_str, label],
-        )?;
-        Ok(())
+        update_scan_root(&conn, id, req.enabled, req.recursive, req.label)
     })
     .await
     {
@@ -634,8 +685,69 @@ async fn api_add_scan_root(Json(req): Json<AddScanRootReq>) -> Response {
     }
 }
 
-async fn api_trigger_scan() -> Response {
-    match tokio::task::spawn_blocking(|| run_scan(None)).await {
+/// v1.10 路径设置：移除扫描根（只删扫描配置，已索引的素材不动）。
+async fn api_delete_scan_root(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        delete_scan_root(&conn, id)
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// v1.10 路径设置：这个扫描根下面已经索引了多少素材、按类型怎么分布。
+async fn api_scan_root_stats(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<(i64, Vec<(String, i64)>)> {
+        let conn = open_conn()?;
+        let roots = list_scan_roots(&conn)?;
+        let root = roots
+            .into_iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| anyhow::anyhow!("扫描根不存在"))?;
+        scan_root_asset_stats(&conn, &root.path)
+    })
+    .await
+    {
+        Ok(Ok((total, by_kind))) => {
+            let items: Vec<serde_json::Value> = by_kind
+                .into_iter()
+                .map(|(k, n)| json!({ "media_kind": k, "count": n }))
+                .collect();
+            Json(json!({ "total": total, "by_kind": items })).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// v1.10：素材库里到底有哪些扩展名、各有多少条（供筛选弹层勾选）。
+async fn api_asset_extensions() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        extension_counts(&conn)
+    })
+    .await
+    {
+        Ok(Ok(list)) => {
+            let items: Vec<serde_json::Value> = list
+                .into_iter()
+                .map(|(ext, n)| json!({ "ext": ext, "count": n }))
+                .collect();
+            Json(json!({ "items": items })).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_trigger_scan(body: Option<Json<TriggerScanReq>>) -> Response {
+    // v1.10：可只扫某一个扫描根；不传 body 时扫全部启用的根（与旧行为一致）。
+    let root_id = body.and_then(|Json(req)| req.root_id);
+    match tokio::task::spawn_blocking(move || run_scan(root_id)).await {
         Ok(Ok(stats)) => Json(stats).into_response(),
         Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1142,6 +1254,8 @@ async fn api_reveal_in_finder(AxumPath(id): AxumPath<i64>) -> Response {
 struct FsPathQuery {
     path: String,
     show_hidden: Option<bool>,
+    /// v1.10 路径设置：是否连子文件夹一起统计（默认 false = 只看这一层）。
+    recursive: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1158,7 +1272,12 @@ async fn api_fs_roots() -> Response {
 }
 
 async fn api_fs_browse(Query(q): Query<FsPathQuery>) -> Response {
-    match tokio::task::spawn_blocking(move || browse_directory(&q.path, q.show_hidden.unwrap_or(false))).await {
+    let recursive = q.recursive.unwrap_or(false);
+    match tokio::task::spawn_blocking(move || {
+        browse_directory(&q.path, q.show_hidden.unwrap_or(false), recursive)
+    })
+    .await
+    {
         Ok(Ok(res)) => Json(res).into_response(),
         Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -2269,6 +2388,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/batch-claim", post(api_batch_claim))
         .route("/api/scan-roots", get(api_scan_roots))
         .route("/api/scan-roots", post(api_add_scan_root))
+        .route("/api/scan-roots/{id}", patch(api_update_scan_root))
+        .route("/api/scan-roots/{id}", delete(api_delete_scan_root))
+        .route("/api/scan-roots/{id}/stats", get(api_scan_root_stats))
+        .route("/api/asset-extensions", get(api_asset_extensions))
         .route("/api/scan", post(api_trigger_scan))
         .route("/api/packs", get(api_list_packs))
         .route("/api/packs", post(api_build_pack))

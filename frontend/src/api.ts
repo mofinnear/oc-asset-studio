@@ -23,6 +23,8 @@ import type {
   ProvenanceSession,
   ProvenanceCharacterSummary,
   ProvenanceCharacterDetail,
+  ExtensionCount,
+  ScanRootStats,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -208,7 +210,7 @@ export const api = {
     }),
   openTrashFolder: () => request<{ ok: boolean; path: string }>('/api/pending-deletes/open-trash', { method: 'POST' }),
   getFsRoots: () => request<{ name: string; path: string; kind: string }[]>('/api/fs/roots'),
-  browseFs: (path: string, showHidden = false) =>
+  browseFs: (path: string, showHidden = false, recursive = false) =>
     request<{
       current_path: string;
       parent_path: string | null;
@@ -216,7 +218,24 @@ export const api = {
       has_manifest: boolean;
       folders: FsEntry[];
       files: FsEntry[];
-    }>(`/api/fs/browse?path=${encodeURIComponent(path)}&show_hidden=${showHidden}`),
+      /** v1.10：勾了「穿透子文件夹」时后端会带上整棵目录树的汇总 */
+      tree?: {
+        folder_count: number;
+        file_count: number;
+        by_kind: [string, number][];
+        folders: {
+          path: string;
+          name: string;
+          depth: number;
+          file_count: number;
+          direct_file_count: number;
+        }[];
+        truncated: boolean;
+        max_depth: number;
+      } | null;
+    }>(
+      `/api/fs/browse?path=${encodeURIComponent(path)}&show_hidden=${showHidden}&recursive=${recursive}`,
+    ),
   openFsFile: (path: string) => request<{ ok: boolean }>('/api/fs/open', { method: 'POST', body: JSON.stringify({ path }) }),
   getDocumentText: (path: string) =>
     request<{
@@ -334,9 +353,24 @@ export const api = {
   batchClaim: (body: Record<string, unknown>) =>
     request<{ ok: boolean; updated: number }>('/api/batch-claim', { method: 'POST', body: JSON.stringify(body) }),
   getScanRoots: () => request<ScanRoot[]>('/api/scan-roots'),
-  addScanRoot: (path: string, label?: string) =>
-    request<{ ok: boolean }>('/api/scan-roots', { method: 'POST', body: JSON.stringify({ path, label }) }),
-  triggerScan: () => request<ScanStats>('/api/scan', { method: 'POST' }),
+  addScanRoot: (path: string, label?: string, recursive = true) =>
+    request<{ ok: boolean; created: boolean; id: number; message: string }>('/api/scan-roots', {
+      method: 'POST',
+      body: JSON.stringify({ path, label, recursive }),
+    }),
+  updateScanRoot: (
+    id: number,
+    body: { enabled?: boolean; recursive?: boolean; label?: string },
+  ) => request<{ ok: boolean }>(`/api/scan-roots/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteScanRoot: (id: number) =>
+    request<{ ok: boolean }>(`/api/scan-roots/${id}`, { method: 'DELETE' }),
+  getScanRootStats: (id: number) => request<ScanRootStats>(`/api/scan-roots/${id}/stats`),
+  getAssetExtensions: () => request<{ items: ExtensionCount[] }>('/api/asset-extensions'),
+  triggerScan: (rootId?: number) =>
+    request<ScanStats>('/api/scan', {
+      method: 'POST',
+      body: JSON.stringify(rootId === undefined ? {} : { root_id: rootId }),
+    }),
   getPacks: () => request<PackRecord[]>('/api/packs'),
   buildPack: (body: Record<string, unknown>) =>
     request<{ ok: boolean; pack_id: number; output_dir: string; status: string }>('/api/packs', {

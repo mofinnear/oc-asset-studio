@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS scan_roots (
     path TEXT NOT NULL UNIQUE,
     label TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
+    recursive INTEGER NOT NULL DEFAULT 1,
     last_scanned_at TEXT
 );
 
@@ -383,6 +384,19 @@ pub fn init_db_on_conn(conn: &Connection) -> Result<()> {
         .any(|col| col == "reviewed");
     if !has_reviewed {
         conn.execute("ALTER TABLE assets ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    // v1.10 路径设置：recursive 决定扫描该根目录时是否穿透子文件夹。
+    // 默认 1（沿用旧行为：一直是递归扫描）；旧库补列后行为不变。
+    let has_scan_root_recursive: bool = conn
+        .prepare("PRAGMA table_info(scan_roots)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|x| x.ok())
+        .any(|col| col == "recursive");
+    if !has_scan_root_recursive {
+        conn.execute(
+            "ALTER TABLE scan_roots ADD COLUMN recursive INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
     }
     // Create indexes on migrated columns AFTER migrations so fresh & legacy DBs both succeed cleanly
     conn.execute_batch(
@@ -1043,7 +1057,7 @@ fn color_distance_sq(a: (i32, i32, i32), b: (i32, i32, i32)) -> i32 {
 
 pub fn list_scan_roots(conn: &Connection) -> Result<Vec<ScanRoot>> {
     let mut stmt = conn.prepare(
-        "SELECT id, path, label, enabled, last_scanned_at FROM scan_roots ORDER BY id ASC",
+        "SELECT id, path, label, enabled, recursive, last_scanned_at FROM scan_roots ORDER BY id ASC",
     )?;
     let rows = stmt
         .query_map([], |r| {
@@ -1052,12 +1066,104 @@ pub fn list_scan_roots(conn: &Connection) -> Result<Vec<ScanRoot>> {
                 path: r.get(1)?,
                 label: r.get(2)?,
                 enabled: r.get::<_, i64>(3)? != 0,
-                last_scanned_at: r.get(4)?,
+                recursive: r.get::<_, i64>(4)? != 0,
+                last_scanned_at: r.get(5)?,
             })
         })?
         .filter_map(|x| x.ok())
         .collect();
     Ok(rows)
+}
+
+/// v1.10 路径设置：改扫描根的启用状态 / 是否穿透子文件夹 / 显示名。
+/// 只改扫描配置，绝不碰已经索引出来的素材。
+pub fn update_scan_root(
+    conn: &Connection,
+    id: i64,
+    enabled: Option<bool>,
+    recursive: Option<bool>,
+    label: Option<String>,
+) -> Result<()> {
+    if let Some(v) = enabled {
+        conn.execute(
+            "UPDATE scan_roots SET enabled = ?1 WHERE id = ?2",
+            params![if v { 1 } else { 0 }, id],
+        )?;
+    }
+    if let Some(v) = recursive {
+        conn.execute(
+            "UPDATE scan_roots SET recursive = ?1 WHERE id = ?2",
+            params![if v { 1 } else { 0 }, id],
+        )?;
+    }
+    if let Some(l) = label {
+        let trimmed = l.trim();
+        if !trimmed.is_empty() {
+            conn.execute(
+                "UPDATE scan_roots SET label = ?1 WHERE id = ?2",
+                params![trimmed, id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// v1.10 路径设置：移除扫描根。只删这条扫描配置，库里已索引的素材一律不动。
+pub fn delete_scan_root(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM scan_roots WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+/// v1.10：按「真实扩展名」统计素材数量。
+///
+/// 扩展名用 Rust 的 `Path::extension()` 取（取文件名里最后一个点之后的部分），
+/// 不用 SQL 截字符串：像 `v1.2_final` 这种带点的名字会被 SQL 误判成扩展名。
+/// 返回的 ext 一律小写；没有扩展名的文件归到空串这一档（前端只做展示，不参与过滤）。
+pub fn extension_counts(conn: &Connection) -> Result<Vec<(String, i64)>> {
+    let mut stmt = conn.prepare("SELECT filename FROM assets WHERE is_removed = 0")?;
+    let mut counter: HashMap<String, i64> = HashMap::new();
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        let Ok(filename) = row else { continue };
+        let ext = std::path::Path::new(&filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        *counter.entry(ext).or_insert(0) += 1;
+    }
+    let mut out: Vec<(String, i64)> = counter.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(out)
+}
+
+/// v1.10：某个扫描根下面已经索引了多少素材、按类型怎么分布（路径前缀匹配）。
+///
+/// 路径里可能带 `_` / `%`（目录名很常见），LIKE 会把它们当通配符，
+/// 所以先按 `ESCAPE '\'` 的规则把路径里的 `%` `_` `\` 转义掉再拼前缀。
+pub fn scan_root_asset_stats(conn: &Connection, root_path: &str) -> Result<(i64, Vec<(String, i64)>)> {
+    let root = root_path.trim_end_matches('/');
+    let escaped = root
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let prefix = format!("{}/%", escaped);
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(a.media_kind, 'image') AS mk, COUNT(*) FROM assets a \
+         WHERE a.is_removed = 0 AND a.primary_path LIKE ?1 ESCAPE '\\' GROUP BY mk ORDER BY 2 DESC",
+    )?;
+    let mut by_kind: Vec<(String, i64)> = Vec::new();
+    let mut total: i64 = 0;
+    let rows = stmt.query_map([&prefix], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    for row in rows {
+        if let Ok((mk, n)) = row {
+            total += n;
+            by_kind.push((mk, n));
+        }
+    }
+    Ok((total, by_kind))
 }
 
 pub fn list_characters(conn: &Connection) -> Result<Vec<CharacterItem>> {
@@ -1383,6 +1489,9 @@ pub struct AssetFilter {
     pub collapse_stacks: bool,
     /// v1.8：Some(0) 只看未判定（未审阅），Some(1) 只看已判定。
     pub reviewed: Option<i64>,
+    /// v1.10：被取消勾选的扩展名（黑名单语义）：列在里面的扩展名一律不显示。
+    /// 空串与含非字母数字字符的项会被忽略（避免把 % / _ 当成 LIKE 通配符）。
+    pub ext_exclude: Option<Vec<String>>,
     pub limit: i64,
     pub offset: i64,
 }
@@ -1513,6 +1622,30 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
     if let Some(rv) = filter.reviewed {
         where_clauses.push("COALESCE(a.reviewed,0) = ?".to_string());
         bind_vals.push(rusqlite::types::Value::Integer(rv));
+    }
+
+    // v1.10 扩展名手动勾选：业主不勾的扩展名一律不显示。
+    // 用「文件名以 .ext 结尾」判定扩展名：assets.filename 是 basename，
+    // `Path::extension()` 取的也就是最后一个点之后的部分，两边口径一致
+    // （Rust 实测：a.b.c → c、v1.2_final → 2_final、.gitignore → 无扩展名）。
+    //
+    // 扩展名里的 % _ \ 是 SQL LIKE 的通配符，必须转义，否则会误伤别的文件；
+    // 这里用 ESCAPE '\' 转义，而不是像早期版本那样「含非字母数字就整个忽略」
+    // （那样会让带下划线的扩展名看着能勾、实际过滤不掉）。
+    if let Some(ref exs) = filter.ext_exclude {
+        for ext in exs {
+            let e = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+            if e.is_empty() {
+                // 没有扩展名的那一组不参与过滤（前端也不给它勾选框）
+                continue;
+            }
+            let escaped = e
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            where_clauses.push("lower(a.filename) NOT LIKE ? ESCAPE '\\'".to_string());
+            bind_vals.push(rusqlite::types::Value::Text(format!("%.{}", escaped)));
+        }
     }
 
     if let Some(ref color_hex) = filter.color {

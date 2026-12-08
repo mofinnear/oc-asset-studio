@@ -84,6 +84,8 @@ pub struct ScanRoot {
     pub path: String,
     pub label: String,
     pub enabled: bool,
+    /// v1.10：是否穿透子文件夹。1 = 递归扫描子目录；0 = 只看本层。
+    pub recursive: bool,
     pub last_scanned_at: Option<String>,
 }
 
@@ -322,6 +324,27 @@ pub struct SafeRemoveReq {
 pub struct AddScanRootReq {
     pub path: String,
     pub label: Option<String>,
+    /// v1.10：是否穿透子文件夹。缺省为 true（沿用旧行为：一直递归）。
+    #[serde(default)]
+    pub recursive: Option<bool>,
+}
+
+/// v1.10 路径设置：改扫描根的启用 / 穿透子文件夹 / 显示名。
+#[derive(Debug, Deserialize)]
+pub struct UpdateScanRootReq {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub recursive: Option<bool>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// v1.10：只扫某一个扫描根（不传则扫全部启用的根）。
+#[derive(Debug, Default, Deserialize)]
+pub struct TriggerScanReq {
+    #[serde(default)]
+    pub root_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]

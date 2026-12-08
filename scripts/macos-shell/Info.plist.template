@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>OC Asset Studio</string>
+	<key>CFBundleExecutable</key>
+	<string>OC-Asset-Studio</string>
+	<key>CFBundleIdentifier</key>
+	<string>studio.local.oc-asset-studio</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>OC Asset Studio</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>__VERSION__</string>
+	<key>CFBundleVersion</key>
+	<string>__VERSION__</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>12.0</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>OCStudioBuildDate</key>
+	<string>__BUILD_DATE__</string>
+	<key>OCStudioCommit</key>
+	<string>__COMMIT__</string>
+	<key>OCStudioDataPaths</key>
+	<string>__DATA_PATHS__</string>
+	<key>OCStudioFrontendCommit</key>
+	<string>__FRONTEND_COMMIT__</string>
+	<key>OCStudioIcon</key>
+	<string>AppIcon.icns</string>
+	<key>OCStudioShell</key>
+	<string>swift-wkwebview</string>
+	<key>OCStudioShellCommit</key>
+	<string>__SHELL_COMMIT__</string>
+</dict>
+</plist>

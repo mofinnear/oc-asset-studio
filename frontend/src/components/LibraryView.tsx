@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Ban,
@@ -50,6 +50,7 @@ import type {
   AssetItem,
   CharacterItem,
   CollectionItem,
+  ExtensionCount,
   PendingDeleteItem,
   SummaryStats,
   TagItem,
@@ -67,6 +68,7 @@ import {
   RenameModal,
 } from './ContextMenu';
 import { ReviewSession } from './ReviewSession';
+import { PathSettingsPanel } from './PathSettingsPanel';
 
 interface Props {
   summary: SummaryStats | null;
@@ -177,6 +179,20 @@ export const LibraryView: React.FC<Props> = ({
   const [aspectRatio, setAspectRatio] = useState('all');
   const [sort, setSort] = useState('default');
   const [collapseStacks, setCollapseStacks] = useState(true);
+  // v1.10：扩展名手动勾选 —— 不勾的扩展名隐藏掉（黑名单语义）。
+  // 勾选状态记在本机：新冒出来的扩展名默认可见，不会被误伤。
+  const [extOptions, setExtOptions] = useState<ExtensionCount[]>([]);
+  const [hiddenExts, setHiddenExts] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('studio_hidden_exts');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
+  // v1.10：路径设置面板
+  const [showPathSettings, setShowPathSettings] = useState(false);
   const [layoutMode, setLayoutMode] = useState<'masonry' | 'grid' | 'filmstrip' | 'list'>('masonry');
   const [tileSize, setTileSize] = useState(230);
   // 瀑布流 / 网格的卡片文字（文件名 + 比例 + 尺寸）：默认隐藏，工具栏可一键切换，选择记在本机
@@ -186,6 +202,9 @@ export const LibraryView: React.FC<Props> = ({
   useEffect(() => {
     localStorage.setItem('studio_tile_caption', showTileCaption ? '1' : '0');
   }, [showTileCaption]);
+  useEffect(() => {
+    localStorage.setItem('studio_hidden_exts', JSON.stringify(hiddenExts));
+  }, [hiddenExts]);
   const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
 
   // Create tag / collection inline state
@@ -276,7 +295,27 @@ export const LibraryView: React.FC<Props> = ({
     (assetType !== 'all' ? 1 : 0) +
     (engine !== 'all' ? 1 : 0) +
     (aspectRatio !== 'all' ? 1 : 0) +
-    (sort !== 'default' ? 1 : 0);
+    (sort !== 'default' ? 1 : 0) +
+    (hiddenExts.length > 0 ? 1 : 0);
+
+  // v1.10：拉扩展名清单（带各扩展名的素材条数），供筛选弹层里的勾选行显示
+  const loadExtOptions = useCallback(async () => {
+    try {
+      const res = await api.getAssetExtensions();
+      setExtOptions(res.items || []);
+    } catch {
+      // 后端还没升级到这个接口时静默跳过，不打断浏览
+    }
+  }, []);
+
+  useEffect(() => {
+    loadExtOptions();
+  }, [loadExtOptions]);
+
+  // 切换某个扩展名的显示/隐藏（黑名单：不勾 = 隐藏）
+  const toggleExt = (ext: string) => {
+    setHiddenExts((prev) => (prev.includes(ext) ? prev.filter((x) => x !== ext) : [...prev, ext]));
+  };
 
   const selectSmartView = (sv: string) => {
     setSmartView(sv);
@@ -340,6 +379,8 @@ export const LibraryView: React.FC<Props> = ({
     aspect_ratio: aspectRatio,
     sort,
     collapse_stacks: collapseStacks,
+    // v1.10：把「不勾选」的扩展名黑名单交给服务端过滤（分页与总数一起算）
+    ext_exclude: hiddenExts.length > 0 ? hiddenExts.join(',') : undefined,
     limit,
     offset,
   });
@@ -559,6 +600,7 @@ export const LibraryView: React.FC<Props> = ({
     aspectRatio,
     sort,
     collapseStacks,
+    hiddenExts.join(','),
   ]);
 
   const loadDetail = async (id: number) => {
@@ -1867,7 +1909,10 @@ export const LibraryView: React.FC<Props> = ({
                   borderColor: activeFilterCount > 0 ? 'var(--accent)' : undefined,
                   color: activeFilterCount > 0 ? 'var(--accent)' : undefined,
                 }}
-                onClick={() => setShowFilterPopover((v) => !v)}
+                onClick={() => {
+                  setShowFilterPopover((v) => !v);
+                  loadExtOptions();
+                }}
               >
                 <SlidersHorizontal size={13} /> 筛选{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
               </button>
@@ -1936,6 +1981,60 @@ export const LibraryView: React.FC<Props> = ({
                       onChange={(e) => setCollapseStacks(e.target.checked)}
                     />
                   </label>
+
+                  {/* v1.10：扩展名手动勾选 —— 不勾的扩展名直接隐藏掉 */}
+                  <div className="ext-filter-block">
+                    <div className="ext-filter-head">
+                      <span>
+                        文件扩展名
+                        {hiddenExts.length > 0 && <em className="ext-filter-hint">已隐藏 {hiddenExts.length} 个</em>}
+                      </span>
+                      <span className="ext-filter-actions">
+                        <button className="btn btn-sm" onClick={() => setHiddenExts([])} disabled={hiddenExts.length === 0}>
+                          全选
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          onClick={() => setHiddenExts(extOptions.map((o) => o.ext).filter(Boolean))}
+                          disabled={extOptions.length === 0}
+                        >
+                          全不选
+                        </button>
+                      </span>
+                    </div>
+                    {extOptions.length === 0 ? (
+                      <div className="ext-filter-empty">正在读取扩展名清单…</div>
+                    ) : (
+                      <div className="ext-filter-list">
+                        {extOptions.map((o) => {
+                          // 没有扩展名的文件（后端 ext 为空串）暂时不支持单独隐藏：
+                          // 给的是一行说明，不是能勾但勾了不生效的假复选框。
+                          if (!o.ext) {
+                            return (
+                              <div
+                                key="__noext__"
+                                className="ext-filter-item ext-filter-item-locked"
+                                title="没有扩展名的文件暂时不支持单独隐藏"
+                              >
+                                <span className="ext-filter-name ext-filter-name-locked">（无扩展名）</span>
+                                <span className="ext-filter-count">{o.count}</span>
+                                <span className="ext-filter-locked-tip">不能单独隐藏</span>
+                              </div>
+                            );
+                          }
+                          const hidden = hiddenExts.includes(o.ext);
+                          return (
+                            <label key={o.ext} className="ext-filter-item" title={hidden ? '已隐藏，点一下显示' : '显示中，点一下隐藏'}>
+                              <input type="checkbox" checked={!hidden} onChange={() => toggleExt(o.ext)} />
+                              <span className="ext-filter-name">{o.ext}</span>
+                              <span className="ext-filter-count">{o.count}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
                   <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: 4, borderTop: '1px solid var(--border)' }}>
                     <button
                       className="btn btn-sm"
@@ -1946,6 +2045,7 @@ export const LibraryView: React.FC<Props> = ({
                         setAspectRatio('all');
                         setSort('default');
                         setActiveColor('');
+                        setHiddenExts([]);
                       }}
                     >
                       重置筛选
@@ -1971,6 +2071,16 @@ export const LibraryView: React.FC<Props> = ({
               title="逐张审阅：一张一张看，自己决定「保留」还是「标为废弃」"
             >
               <Eye size={12} /> 逐张审阅
+            </button>
+
+            {/* v1.10：路径设置 —— 选路径、选要不要穿透子文件夹 */}
+            <button
+              className="btn btn-sm"
+              onClick={() => setShowPathSettings(true)}
+              title="路径设置：选择要识别的路径，可选是否穿透子文件夹"
+              style={{ flexShrink: 0 }}
+            >
+              <FolderOpen size={12} /> 路径设置
             </button>
 
             {smartView === 'rejected' && (
@@ -3184,6 +3294,18 @@ export const LibraryView: React.FC<Props> = ({
             void loadPendingDeletes();
             // v1.8 修复：必须同时刷新 summary，否则侧栏「未审阅/已审阅/已标废弃」计数停在旧值
             onRefreshAll();
+          }}
+        />
+      )}
+
+      {/* v1.10 路径设置面板 */}
+      {showPathSettings && (
+        <PathSettingsPanel
+          onClose={() => setShowPathSettings(false)}
+          onNotify={onNotify}
+          onChanged={() => {
+            loadAssets();
+            loadExtOptions();
           }}
         />
       )}

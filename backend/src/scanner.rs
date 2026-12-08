@@ -666,17 +666,24 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
     ensure_default_scan_roots(&conn)?;
     let characters_synced = parse_roster_markdown(&conn)?;
 
-    let roots: Vec<(i64, String)> = if let Some(rid) = only_root_id {
-        let mut s = conn.prepare("SELECT id, path FROM scan_roots WHERE id = ?1 AND enabled = 1")?;
+    // v1.10：每个扫描根带自己的「是否穿透子文件夹」开关
+    let roots: Vec<(i64, String, bool)> = if let Some(rid) = only_root_id {
+        let mut s =
+            conn.prepare("SELECT id, path, recursive FROM scan_roots WHERE id = ?1 AND enabled = 1")?;
         let x = s
-            .query_map([rid], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([rid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+            })?
             .filter_map(|x| x.ok())
             .collect();
         x
     } else {
-        let mut s = conn.prepare("SELECT id, path FROM scan_roots WHERE enabled = 1 ORDER BY id")?;
+        let mut s =
+            conn.prepare("SELECT id, path, recursive FROM scan_roots WHERE enabled = 1 ORDER BY id")?;
         let x = s
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+            })?
             .filter_map(|x| x.ok())
             .collect();
         x
@@ -709,7 +716,7 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
     // media's prompt/notes attachment and is not indexed as an independent asset.
     let mut candidate_files: Vec<PathBuf> = Vec::new();
     let mut excluded_sidecar_documents: usize = 0;
-    for (_, root_str) in &roots {
+    for (_, root_str, recursive) in &roots {
         let root_path = Path::new(root_str);
         if !root_path.exists() {
             continue;
@@ -719,7 +726,10 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
         let mut root_documents: Vec<(PathBuf, String)> = Vec::new();
         let mut root_media_files: Vec<PathBuf> = Vec::new();
 
-        for entry in WalkDir::new(root_path).into_iter().filter_map(|e| e.ok()) {
+        // v1.10：不穿透子文件夹时只看本层（max_depth 1 = 根目录 + 直接子项）。
+        let walker = WalkDir::new(root_path);
+        let walker = if *recursive { walker } else { walker.max_depth(1) };
+        for entry in walker.into_iter().filter_map(|e| e.ok()) {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -1063,7 +1073,7 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
         }
     }
 
-    for (rid, _) in &roots {
+    for (rid, _, _) in &roots {
         tx.execute(
             "UPDATE scan_roots SET last_scanned_at = ?1 WHERE id = ?2",
             params![now, rid],

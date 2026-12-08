@@ -45,6 +45,35 @@ pub struct FsBrowseResp {
     pub has_manifest: bool,
     pub folders: Vec<FsEntry>,
     pub files: Vec<FsEntry>,
+    /// v1.10 路径设置：勾了「穿透子文件夹」时给出的整棵目录树汇总；
+    /// 不递归浏览时为 None（省略不返回）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree: Option<FsTreeSummary>,
+}
+
+/// v1.10 路径设置：目录树里的一层子文件夹。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsTreeFolder {
+    pub path: String,
+    pub name: String,
+    /// 相对当前目录的层数：1 = 直接子文件夹，2 = 子文件夹的子文件夹…
+    pub depth: usize,
+    /// 这个文件夹下面（递归算）有多少个文件
+    pub file_count: i64,
+    /// 这个文件夹正下方一层有多少个文件
+    pub direct_file_count: i64,
+}
+
+/// v1.10 路径设置：整个目录树的文件构成汇总。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsTreeSummary {
+    pub folder_count: i64,
+    pub file_count: i64,
+    pub by_kind: Vec<(String, i64)>,
+    pub folders: Vec<FsTreeFolder>,
+    /// 目录太大 / 太深时只统计到上限，这里如实标 true
+    pub truncated: bool,
+    pub max_depth: usize,
 }
 
 pub fn classify_media_kind(ext: &str) -> &'static str {
@@ -173,7 +202,7 @@ fn build_breadcrumbs(path: &Path) -> Vec<(String, String)> {
     crumbs
 }
 
-pub fn browse_directory(dir_str: &str, show_hidden: bool) -> Result<FsBrowseResp> {
+pub fn browse_directory(dir_str: &str, show_hidden: bool, recursive: bool) -> Result<FsBrowseResp> {
     let target = PathBuf::from(dir_str.trim());
     if !target.is_dir() {
         bail!("目录不存在或无访问权限: {}", dir_str);
@@ -298,6 +327,13 @@ pub fn browse_directory(dir_str: &str, show_hidden: bool) -> Result<FsBrowseResp
     folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
+    // v1.10 路径设置：勾了「穿透子文件夹」时，把整棵目录树的文件构成也一并统计出来。
+    let tree = if recursive {
+        Some(build_tree_summary(&canon, show_hidden))
+    } else {
+        None
+    };
+
     Ok(FsBrowseResp {
         current_path,
         parent_path,
@@ -305,7 +341,96 @@ pub fn browse_directory(dir_str: &str, show_hidden: bool) -> Result<FsBrowseResp
         has_manifest,
         folders,
         files,
+        tree,
     })
+}
+
+/// v1.10 路径设置：递归统计一个目录树里的文件夹与文件构成。
+///
+/// 统计口径：
+///   - 文件夹数 = 树里所有子文件夹（不含根目录本身）
+///   - 文件数 = 树里所有文件（不区分类型）
+///   - by_kind = 按 media_kind 分组计数（图片 / 视频 / 音频 / 文档 / 矢量 / 3D / CAD / 其他）
+/// 深度和数量都有上限，超了就如实标 truncated，不假装扫全了。
+pub fn build_tree_summary(root: &Path, show_hidden: bool) -> FsTreeSummary {
+    const MAX_DEPTH: usize = 8;
+    const MAX_FOLDERS: usize = 800;
+    const MAX_FILES: usize = 50000;
+
+    let mut by_kind: HashMap<String, i64> = HashMap::new();
+    let mut dir_paths: Vec<(String, String, usize)> = Vec::new(); // (path, name, depth)
+    let mut file_paths: Vec<String> = Vec::new();
+    let mut truncated = false;
+
+    let walker = walkdir::WalkDir::new(root)
+        .max_depth(MAX_DEPTH)
+        .follow_links(false)
+        .into_iter();
+    for entry in walker {
+        let Ok(entry) = entry else { continue };
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !show_hidden && (name.starts_with('.') || name.starts_with("._")) {
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            if dir_paths.len() >= MAX_FOLDERS {
+                truncated = true;
+                continue;
+            }
+            let depth = entry.depth();
+            if depth == 0 {
+                continue; // 根目录本身不算子文件夹
+            }
+            dir_paths.push((p.to_string_lossy().to_string(), name, depth));
+        } else if entry.file_type().is_file() {
+            if file_paths.len() >= MAX_FILES {
+                truncated = true;
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            *by_kind.entry(classify_media_kind(&ext).to_string()).or_insert(0) += 1;
+            file_paths.push(p.to_string_lossy().to_string());
+        }
+    }
+
+    let file_count = file_paths.len() as i64;
+    let folders: Vec<FsTreeFolder> = dir_paths
+        .iter()
+        .map(|(path, name, depth)| {
+            let prefix = format!("{}/", path);
+            let recursive_count = file_paths.iter().filter(|f| f.starts_with(&prefix)).count() as i64;
+            let direct_count = file_paths
+                .iter()
+                .filter(|f| {
+                    f.starts_with(&prefix) && !f[prefix.len()..].contains('/')
+                })
+                .count() as i64;
+            FsTreeFolder {
+                path: path.clone(),
+                name: name.clone(),
+                depth: *depth,
+                file_count: recursive_count,
+                direct_file_count: direct_count,
+            }
+        })
+        .collect();
+
+    let mut kind_items: Vec<(String, i64)> = by_kind.into_iter().collect();
+    kind_items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    FsTreeSummary {
+        folder_count: folders.len() as i64,
+        file_count,
+        by_kind: kind_items,
+        folders,
+        truncated,
+        max_depth: MAX_DEPTH,
+    }
 }
 
 fn urlencoding_path(s: &str) -> String {

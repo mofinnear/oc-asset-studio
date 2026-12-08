@@ -1111,7 +1111,9 @@ body.studio-drop-active::after {
   top: 36px;
   left: 0;
   z-index: 60;
-  width: 280px;
+  width: 320px;
+  max-height: min(70vh, 560px);
+  overflow-y: auto;
   background: #171a24;
   border: 1px solid var(--border-bright);
   border-radius: 11px;
@@ -1135,6 +1137,107 @@ body.studio-drop-active::after {
   width: 150px;
   padding: 4px 8px;
   font-size: 12px;
+}
+
+/* v1.10：筛选弹层里的扩展名手动勾选区 */
+.ext-filter-block {
+  border-top: 1px solid var(--border);
+  padding-top: 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ext-filter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ext-filter-hint {
+  font-style: normal;
+  margin-left: 6px;
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.ext-filter-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.ext-filter-empty {
+  font-size: 11px;
+  color: var(--text-dim);
+  padding: 4px 0;
+}
+
+.ext-filter-list {
+  max-height: 190px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 4px;
+}
+
+.ext-filter-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 5px;
+  border-radius: 5px;
+  font-size: 12px;
+  cursor: pointer;
+  color: var(--text-muted);
+}
+
+.ext-filter-item:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.ext-filter-item input {
+  flex-shrink: 0;
+  margin: 0;
+}
+
+.ext-filter-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-filter-count {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+/* v1.10：没有扩展名的那一行不可勾选，写清楚原因，不做假复选框 */
+.ext-filter-item-locked {
+  cursor: default;
+  opacity: 0.75;
+}
+
+.ext-filter-name-locked {
+  color: var(--text-dim);
+}
+
+.ext-filter-locked-tip {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--text-dim);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 4px;
 }
 
 /* Flat clean Inspector (no nested box clutter) */

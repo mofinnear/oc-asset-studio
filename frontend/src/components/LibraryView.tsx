@@ -195,6 +195,9 @@ export const LibraryView: React.FC<Props> = ({
   const [showPathSettings, setShowPathSettings] = useState(false);
   const [layoutMode, setLayoutMode] = useState<'masonry' | 'grid' | 'filmstrip' | 'list'>('masonry');
   const [tileSize, setTileSize] = useState(230);
+  // v1.13：缩放滑块只在瀑布流 / 规整网格下有意义；胶片条与详细列表模式下隐藏但保留占位，
+  // 让工具栏右组宽度与视图模式解耦（见下方 T 按钮 / 滑块的常驻占位说明）
+  const zoomApplicable = layoutMode === 'masonry' || layoutMode === 'grid';
   // 瀑布流 / 网格的卡片文字（文件名 + 比例 + 尺寸）：默认隐藏，工具栏可一键切换，选择记在本机
   const [showTileCaption, setShowTileCaption] = useState<boolean>(
     () => localStorage.getItem('studio_tile_caption') === '1'
@@ -2154,28 +2157,45 @@ export const LibraryView: React.FC<Props> = ({
                   </button>
                 </div>
 
-                {layoutMode !== 'list' && (
-                  <button
-                    className={`icon-btn ${showTileCaption ? 'active' : ''}`}
-                    onClick={() => setShowTileCaption((v) => !v)}
-                    title={showTileCaption ? '隐藏卡片文字（文件名 / 比例 / 尺寸）' : '显示卡片文字（文件名 / 比例 / 尺寸）'}
-                    aria-label={showTileCaption ? '隐藏卡片文字' : '显示卡片文字'}
-                  >
-                    <Type size={15} />
-                  </button>
-                )}
+                {/* v1.13：卡片文字开关与缩放滑块「常驻占位」。
+                    这两个控件只在部分视图模式下有意义（列表模式没有卡片文字、胶片条模式没有缩放），
+                    旧写法是条件渲染 → 右组宽度随视图模式变化 → 整组在工具栏里的落点随宽度博弈漂移
+                    （切到详细列表模式时整组被挤到第一行最右端）。
+                    改为始终渲染、在不适用的模式下用 visibility:hidden 保留同样的占位宽度，
+                    右组宽度从此与视图模式无关，视图切换组的位置在 4 种模式、任意窗口宽度下完全一致。 */}
+                <button
+                  className={`icon-btn ${showTileCaption ? 'active' : ''}`}
+                  onClick={() => setShowTileCaption((v) => !v)}
+                  title={
+                    layoutMode === 'list'
+                      ? '卡片文字开关在详细列表模式下不适用'
+                      : showTileCaption
+                        ? '隐藏卡片文字（文件名 / 比例 / 尺寸）'
+                        : '显示卡片文字（文件名 / 比例 / 尺寸）'
+                  }
+                  aria-label={layoutMode === 'list' ? '卡片文字开关（详细列表模式下不适用）' : showTileCaption ? '隐藏卡片文字' : '显示卡片文字'}
+                  aria-hidden={layoutMode === 'list' ? 'true' : undefined}
+                  tabIndex={layoutMode === 'list' ? -1 : undefined}
+                  style={layoutMode === 'list' ? { visibility: 'hidden', pointerEvents: 'none' } : undefined}
+                >
+                  <Type size={15} />
+                </button>
 
-                {(layoutMode === 'masonry' || layoutMode === 'grid') && (
-                  <input
-                    type="range"
-                    min={150}
-                    max={340}
-                    value={tileSize}
-                    onChange={(e) => setTileSize(Number(e.target.value))}
-                    style={{ width: 68, accentColor: 'var(--accent)' }}
-                    title="缩放缩略图"
-                  />
-                )}
+                <input
+                  type="range"
+                  min={150}
+                  max={340}
+                  value={tileSize}
+                  onChange={(e) => setTileSize(Number(e.target.value))}
+                  style={{
+                    width: 68,
+                    accentColor: 'var(--accent)',
+                    ...(zoomApplicable ? {} : { visibility: 'hidden', pointerEvents: 'none' }),
+                  }}
+                  title={zoomApplicable ? '缩放缩略图' : '缩放在当前视图模式下不适用'}
+                  aria-hidden={zoomApplicable ? undefined : 'true'}
+                  tabIndex={zoomApplicable ? undefined : -1}
+                />
               </>
             )}
 

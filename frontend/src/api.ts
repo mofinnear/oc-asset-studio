@@ -25,6 +25,7 @@ import type {
   ProvenanceCharacterDetail,
   ExtensionCount,
   ScanRootStats,
+  ScanRootStatsItem,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -365,6 +366,8 @@ export const api = {
   deleteScanRoot: (id: number) =>
     request<{ ok: boolean }>(`/api/scan-roots/${id}`, { method: 'DELETE' }),
   getScanRootStats: (id: number) => request<ScanRootStats>(`/api/scan-roots/${id}/stats`),
+  /** v1.12：一次拿回所有扫描根的统计（省掉每条路径各发一次请求） */
+  getAllScanRootStats: () => request<{ items: ScanRootStatsItem[] }>('/api/scan-roots/stats'),
   getAssetExtensions: () => request<{ items: ExtensionCount[] }>('/api/asset-extensions'),
   triggerScan: (rootId?: number) =>
     request<ScanStats>('/api/scan', {

@@ -1166,6 +1166,23 @@ pub fn scan_root_asset_stats(conn: &Connection, root_path: &str) -> Result<(i64,
     Ok((total, by_kind))
 }
 
+/// v1.12：一次拿到所有扫描根的已索引统计。
+///
+/// 以前前端要为每个根各发一次 /api/scan-roots/{id}/stats，
+/// 七十多条路径就是七十几次 HTTP 往返。这里在**一次**请求里把每个根都算一遍，
+/// 统计口径与单根接口完全一致（同样按路径前缀、同样跳过 is_removed=1 的行）。
+pub fn scan_roots_asset_stats(
+    conn: &Connection,
+    roots: &[(i64, String)],
+) -> Result<Vec<(i64, i64, Vec<(String, i64)>)>> {
+    let mut out = Vec::with_capacity(roots.len());
+    for (id, path) in roots {
+        let (total, by_kind) = scan_root_asset_stats(conn, path)?;
+        out.push((*id, total, by_kind));
+    }
+    Ok(out)
+}
+
 pub fn list_characters(conn: &Connection) -> Result<Vec<CharacterItem>> {
     let mut stmt = conn.prepare(
         r#"

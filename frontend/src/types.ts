@@ -162,6 +162,11 @@ export interface ScanRootStats {
   by_kind: Array<{ media_kind: string; count: number }>;
 }
 
+/** v1.12：批量统计条目（一次请求拿回所有扫描根的统计） */
+export interface ScanRootStatsItem extends ScanRootStats {
+  id: number;
+}
+
 export interface CharacterBrief {
   id: number;
   code: string;

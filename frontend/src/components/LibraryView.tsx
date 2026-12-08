@@ -619,6 +619,8 @@ export const LibraryView: React.FC<Props> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       // v1.8：逐张审阅面板打开时，素材库的全局快捷键整体让位给面板自己处理
       if (reviewOpen) return;
+      // v1.12：路径设置面板打开时也一样让位，Esc 只由面板自己逐层处理
+      if (showPathSettings) return;
       const tag = (e.target as HTMLElement)?.tagName;
       const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 
@@ -732,7 +734,7 @@ export const LibraryView: React.FC<Props> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeId, lightboxId, items, checkedIds, detail, showFilterPopover, reviewOpen]);
+  }, [activeId, lightboxId, items, checkedIds, detail, showFilterPopover, reviewOpen, showPathSettings]);
 
   const handleAssetContextMenu = (a: AssetItem, e: React.MouseEvent) => {
     e.preventDefault();

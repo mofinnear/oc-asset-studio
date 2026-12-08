@@ -17,8 +17,9 @@ use oc_asset_studio::db::{
     delete_scan_root, extension_counts, get_asset_detail, get_lineage_graph, get_summary, init_db,
     list_agent_providers, list_ai_tags_summary, list_characters, list_collections, list_packs,
     list_pending_deletes, list_scan_roots, list_tags, list_template_entities,
-    list_workspace_templates, open_conn, query_assets, scan_root_asset_stats, sync_fts_for_asset,
-    sync_fts_for_assets, toggle_workspace_template, update_scan_root, utc_now_iso, AssetFilter,
+    list_workspace_templates, open_conn, query_assets, scan_root_asset_stats,
+    scan_roots_asset_stats, sync_fts_for_asset, sync_fts_for_assets, toggle_workspace_template,
+    update_scan_root, utc_now_iso, AssetFilter,
 };
 use oc_asset_studio::document_text::extract_document_text;
 use oc_asset_studio::drag_import::import_paths;
@@ -720,6 +721,39 @@ async fn api_scan_root_stats(AxumPath(id): AxumPath<i64>) -> Response {
             Json(json!({ "total": total, "by_kind": items })).into_response()
         }
         Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// v1.12 路径设置：一次拿到所有扫描根的已索引统计。
+///
+/// v1.11 的路径面板打开时会为每个根各发一次 /api/scan-roots/{id}/stats，
+/// 七十三条路径就是七十三个请求。这里合并成一次，统计口径与单根接口一致。
+async fn api_scan_roots_stats() -> Response {
+    match tokio::task::spawn_blocking(
+        move || -> anyhow::Result<Vec<(i64, i64, Vec<(String, i64)>)>> {
+            let conn = open_conn()?;
+            let roots = list_scan_roots(&conn)?;
+            let pairs: Vec<(i64, String)> = roots.into_iter().map(|r| (r.id, r.path)).collect();
+            scan_roots_asset_stats(&conn, &pairs)
+        },
+    )
+    .await
+    {
+        Ok(Ok(list)) => {
+            let items: Vec<serde_json::Value> = list
+                .into_iter()
+                .map(|(id, total, by_kind)| {
+                    let kinds: Vec<serde_json::Value> = by_kind
+                        .into_iter()
+                        .map(|(k, n)| json!({ "media_kind": k, "count": n }))
+                        .collect();
+                    json!({ "id": id, "total": total, "by_kind": kinds })
+                })
+                .collect();
+            Json(json!({ "items": items })).into_response()
+        }
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -2388,6 +2422,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/batch-claim", post(api_batch_claim))
         .route("/api/scan-roots", get(api_scan_roots))
         .route("/api/scan-roots", post(api_add_scan_root))
+        // v1.12：静态段 stats 要排在 /api/scan-roots/{id} 之前（axum 静态段优先匹配）
+        .route("/api/scan-roots/stats", get(api_scan_roots_stats))
         .route("/api/scan-roots/{id}", patch(api_update_scan_root))
         .route("/api/scan-roots/{id}", delete(api_delete_scan_root))
         .route("/api/scan-roots/{id}/stats", get(api_scan_root_stats))

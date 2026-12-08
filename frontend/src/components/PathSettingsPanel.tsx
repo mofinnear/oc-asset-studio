@@ -3,11 +3,12 @@ import {
   ChevronDown,
   ChevronRight,
   FolderOpen,
+  FolderSearch,
   FolderTree,
   MoreHorizontal,
   Plus,
   RefreshCw,
-  Search,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react';
@@ -15,20 +16,33 @@ import { api, type FsEntry } from '../api';
 import type { ScanRoot, ScanRootStats } from '../types';
 
 /**
- * v1.10 路径设置面板（v1.11 重排）。
+ * v1.12 路径设置面板（极简化）。
  *
- * 业主原话：「这个路径设置很乱」。乱在三处：
- *   1) 几十条路径各占一张大卡片，扫一眼看不见几个；
- *   2) 「添加路径」埋在列表最底端，「看看里面有什么」的内容渲染在几十条之后，点了像没反应；
- *   3) 每点一次开关就整页重载一次统计，几十条路径时会有几十次请求。
+ * 业主原话：「现在UI太繁琐了，内容太多，不够极简」「功能上不一定都要展开，
+ * 可以折叠起来，用户需要时自己展开」。
  *
- * 现在的结构：
- *   - 头部固定：标题 + 计数 + 「添加路径」+「扫描全部」；
- *   - 工具条固定：搜索 + 状态筛选 + 批量操作（只作用于当前筛出来的路径）；
- *   - 列表按「上级目录」分组折叠，每条路径压成一行，行内只留必要信息；
- *   - 「看看里面有什么」改成面板内的二级视图（带返回键），不再堆在列表下面；
- *   - 「移除」收进行尾的更多菜单，再要一次行内确认，不会误点；
- *   - 开关就地生效，不重载统计。
+ * v1.11 的毛病：顶栏 4 个计数胶囊 + 常驻搜索条 + 4 个筛选胶囊 + 4 个批量按钮 + 常驻添加条，
+ * 73 条路径按组展开后一屏只看得见 3~4 条，每行还常驻 3 个图标按钮。
+ *
+ * v1.12 的结构 —— 首屏只有两层：
+ *   1) 极简顶栏：标题 + 一行纯文本摘要 + 4 个图标按钮；
+ *   2) 默认全折叠的分组列表（73 条路径按上级目录分组，7 个组默认全收着）。
+ *
+ * 折进抽屉、用到才展开的：
+ *   - 「筛选与批量」抽屉：搜索 + 4 个状态筛选 + 批量操作菜单；
+ *   - 「＋ 添加」抽屉：路径输入 + 含子目录 + 添加 + 浏览选择；
+ *   - 行尾「⋯」展开条：含子目录/仅本层、立即扫描、看看里面有什么、移除路径；
+ *   - 组头「⋯」菜单：本组启用 / 停用 / 穿透切换。
+ *
+ * 一个不少保留的能力（v1.11 有的，v1.12 只是折叠起来）：
+ *    1 单条启用开关        2 单条穿透子文件夹切换   3 单条立即扫描
+ *    4 看看里面有什么       5 移除路径（行内二次确认） 6 添加路径（手填绝对路径）
+ *    7 浏览选择添加         8 扫描全部              9 搜索路径
+ *   10 状态筛选（全部/已启用/已停用/未扫描）          11 批量启用/停用/穿透切换
+ *   12 组级启用/停用/穿透切换                        13 分组折叠展开
+ *
+ * v1.12 另修一处老毛病：v1.11 打开面板要为每个路径各发一次统计请求（73 条 = 73 个请求），
+ * 现在改成一次 /api/scan-roots/stats 拿回全部统计。
  */
 
 const KIND_LABEL: Record<string, string> = {
@@ -43,8 +57,8 @@ const KIND_LABEL: Record<string, string> = {
   other: '其他文件',
 };
 
-/** 取统计时的并发上限：几十条路径时别一次打几十个请求 */
-const STATS_CONCURRENCY = 8;
+/** 批量改配置时的并发上限：别一次打几十个请求 */
+const PATCH_CONCURRENCY = 8;
 
 type RootFilter = 'all' | 'enabled' | 'disabled' | 'unscanned';
 
@@ -97,12 +111,25 @@ function baseName(p: string): string {
   return i >= 0 ? p.slice(i + 1) : p;
 }
 
+/** 组头只显示末 1~2 级目录名，完整绝对路径放 title（业主嫌长路径看着乱） */
+function shortDirLabel(dir: string): string {
+  const parts = dir.split('/').filter(Boolean);
+  if (parts.length === 0) return '/';
+  return parts.slice(-2).join('/');
+}
+
 export const PathSettingsPanel: React.FC<PathSettingsPanelProps> = ({ onClose, onNotify, onChanged }) => {
   const [roots, setRoots] = useState<ScanRoot[]>([]);
   const [stats, setStats] = useState<Record<number, ScanRootStats>>({});
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<RootFilter>('all');
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  /** 展开了哪些分组（默认一个都不展开，首屏只看得到组头） */
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  /** 「筛选与批量」抽屉，默认收起 */
+  const [filterOpen, setFilterOpen] = useState(false);
+  /** 批量操作菜单，默认收起 */
+  const [batchMenuOpen, setBatchMenuOpen] = useState(false);
+  /** 「＋ 添加」抽屉，默认收起 */
   const [addOpen, setAddOpen] = useState(false);
   const [newPath, setNewPath] = useState('');
   const [newRecursive, setNewRecursive] = useState(true);
@@ -113,35 +140,32 @@ export const PathSettingsPanel: React.FC<PathSettingsPanelProps> = ({ onClose, o
   const [browseLoading, setBrowseLoading] = useState(false);
   // 浏览预览时要不要穿透子文件夹（跟扫描时的「穿透」开关是两件事）
   const [browseRecursive, setBrowseRecursive] = useState(false);
-  /** 展开了更多菜单的行 */
-  const [menuFor, setMenuFor] = useState<number | null>(null);
+  /** 展开了操作条的行（手风琴：同时只展一条） */
+  const [expandedRow, setExpandedRow] = useState<number | null>(null);
   /** 正在做移除二次确认的行 */
   const [confirmRemove, setConfirmRemove] = useState<number | null>(null);
+  /** 展开了组级菜单的分组 */
+  const [groupMenu, setGroupMenu] = useState<string | null>(null);
 
-  const loadStats = useCallback(async (list: ScanRoot[]) => {
-    const next: Record<number, ScanRootStats> = {};
-    let cursor = 0;
-    const worker = async () => {
-      while (cursor < list.length) {
-        const r = list[cursor++];
-        try {
-          next[r.id] = await api.getScanRootStats(r.id);
-        } catch {
-          // 单条统计失败不影响其余行
-        }
+  /** 一次拿回所有扫描根的统计（v1.12：一个请求，不再几十个） */
+  const loadStats = useCallback(async () => {
+    try {
+      const res = await api.getAllScanRootStats();
+      const next: Record<number, ScanRootStats> = {};
+      for (const item of res.items) {
+        next[item.id] = { total: item.total, by_kind: item.by_kind };
       }
-    };
-    await Promise.all(
-      Array.from({ length: Math.min(STATS_CONCURRENCY, list.length) }, () => worker()),
-    );
-    setStats(next);
+      setStats(next);
+    } catch {
+      // 统计拿不到不影响其余功能（行内显示「统计读取中…」）
+    }
   }, []);
 
   const loadRoots = useCallback(async () => {
     try {
       const list = await api.getScanRoots();
       setRoots(list);
-      await loadStats(list);
+      await loadStats();
     } catch (e: any) {
       onNotify(`读取扫描路径失败: ${e.message}`);
     }
@@ -151,14 +175,40 @@ export const PathSettingsPanel: React.FC<PathSettingsPanelProps> = ({ onClose, o
     loadRoots();
   }, [loadRoots]);
 
-  // Esc 关掉面板
+  // Esc 逐层返回：先退确认层 → 展开层 → 组级菜单 → 批量菜单 → 二级视图 → 抽屉 → 关面板
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key !== 'Escape') return;
+      if (confirmRemove !== null) {
+        setConfirmRemove(null);
+        return;
+      }
+      if (expandedRow !== null) {
+        setExpandedRow(null);
+        return;
+      }
+      if (groupMenu !== null) {
+        setGroupMenu(null);
+        return;
+      }
+      if (batchMenuOpen) {
+        setBatchMenuOpen(false);
+        return;
+      }
+      if (view === 'browse') {
+        setView('list');
+        return;
+      }
+      if (filterOpen || addOpen) {
+        setFilterOpen(false);
+        setAddOpen(false);
+        return;
+      }
+      onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [confirmRemove, expandedRow, groupMenu, batchMenuOpen, view, filterOpen, addOpen, onClose]);
 
   const openBrowse = async (path: string, recursive?: boolean) => {
     const useRecursive = recursive === undefined ? browseRecursive : recursive;
@@ -200,7 +250,7 @@ export const PathSettingsPanel: React.FC<PathSettingsPanelProps> = ({ onClose, o
     }
   };
 
-  /** 单条开关：就地生效，不整页重载（几十条路径时旧做法会打出几十个统计请求） */
+  /** 单条开关：就地生效，不整页重载 */
   const handleToggle = async (root: ScanRoot, patch: { enabled?: boolean; recursive?: boolean }) => {
     const before = root;
     setRoots((rs) => rs.map((r) => (r.id === root.id ? { ...r, ...patch } : r)));
@@ -212,18 +262,34 @@ export const PathSettingsPanel: React.FC<PathSettingsPanelProps> = ({ onClose, o
     }
   };
 
-  /** 批量：作用在一批路径上 */
+  /** 批量：作用在一批路径上（限流，免得几十个请求一起打出去） */
   const patchMany = async (targets: ScanRoot[], patch: { enabled?: boolean; recursive?: boolean }) => {
     if (targets.length === 0) return;
     setBusy(true);
+    let cursor = 0;
+    let failed = 0;
+    const worker = async () => {
+      while (cursor < targets.length) {
+        const t = targets[cursor++];
+        try {
+          await api.updateScanRoot(t.id, patch);
+        } catch {
+          failed += 1;
+        }
+      }
+    };
     try {
-      await Promise.all(targets.map((r) => api.updateScanRoot(r.id, patch)));
+      await Promise.all(
+        Array.from({ length: Math.min(PATCH_CONCURRENCY, targets.length) }, () => worker()),
+      );
       const ids = new Set(targets.map((t) => t.id));
       setRoots((rs) => rs.map((r) => (ids.has(r.id) ? { ...r, ...patch } : r)));
-      onNotify(`已更新 ${targets.length} 条路径`);
-    } catch (e: any) {
-      onNotify(`批量修改失败: ${e.message}`);
-      await loadRoots();
+      if (failed > 0) {
+        onNotify(`已更新 ${targets.length - failed} 条路径，${failed} 条失败`);
+        await loadRoots();
+      } else {
+        onNotify(`已更新 ${targets.length} 条路径`);
+      }
     } finally {
       setBusy(false);
     }
@@ -231,7 +297,7 @@ export const PathSettingsPanel: React.FC<PathSettingsPanelProps> = ({ onClose, o
 
   const handleRemove = async (root: ScanRoot) => {
     setConfirmRemove(null);
-    setMenuFor(null);
+    setExpandedRow(null);
     setBusy(true);
     try {
       await api.deleteScanRoot(root.id);
@@ -247,7 +313,6 @@ export const PathSettingsPanel: React.FC<PathSettingsPanelProps> = ({ onClose, o
 
   const handleScanRoot = async (root: ScanRoot) => {
     setRowBusy(root.id);
-    setMenuFor(null);
     try {
       const s = await api.triggerScan(root.id);
       onNotify(`扫描完成：${s.scanned_files} 个文件，新增 ${s.new_assets} 个素材`);
@@ -313,123 +378,187 @@ export const PathSettingsPanel: React.FC<PathSettingsPanelProps> = ({ onClose, o
   const enabledCount = roots.filter((r) => r.enabled).length;
   const unscannedCount = roots.filter((r) => !r.last_scanned_at).length;
   const indexedTotal = Object.values(stats).reduce((sum, s) => sum + (s?.total || 0), 0);
+  const statsLoaded = Object.keys(stats).length > 0;
 
-  const toggleGroup = (key: string) => setCollapsed((c) => ({ ...c, [key]: !c[key] }));
+  /** 一行纯文本摘要（不再用四个花里胡哨的计数胶囊） */
+  const summaryParts = [`${roots.length} 条`, `已启用 ${enabledCount}`];
+  if (unscannedCount > 0) summaryParts.push(`未扫描 ${unscannedCount}`);
+  if (statsLoaded) summaryParts.push(`已索引 ${indexedTotal} 项`);
+
+  /** 搜索或筛选时自动展开命中分组，免得「搜到了却看不见」 */
+  const forceExpand = q !== '' || filter !== 'all';
+
+  const toggleGroup = (key: string) => {
+    setExpandedGroups((c) => {
+      const now = !c[key];
+      if (!now) {
+        // 收起分组时顺手收起行内展开层
+        setExpandedRow(null);
+        setConfirmRemove(null);
+      }
+      return { ...c, [key]: now };
+    });
+  };
+
+  const toggleFilterDrawer = () => {
+    setFilterOpen((v) => !v);
+    setAddOpen(false);
+    setBatchMenuOpen(false);
+    setView('list');
+  };
+
+  const toggleAddDrawer = () => {
+    setAddOpen((v) => !v);
+    setFilterOpen(false);
+    setBatchMenuOpen(false);
+    setView('list');
+  };
 
   return (
     <div className="ps-backdrop" onClick={onClose}>
       <div className="ps-card" onClick={(e) => e.stopPropagation()}>
-        {/* ---------- 头部（固定） ---------- */}
+        {/* ---------- 极简顶栏 ---------- */}
         <div className="ps-header">
           <div className="ps-header-main">
             <div className="ps-title">路径设置</div>
-            <div className="ps-sub">
-              <span className="chip">{roots.length} 条</span>
-              <span className="chip chip-accent">已启用 {enabledCount}</span>
-              {unscannedCount > 0 && <span className="chip chip-warn">未扫描 {unscannedCount}</span>}
-              <span className="chip">已索引 {indexedTotal} 项</span>
-            </div>
+            <div className="ps-summary">{summaryParts.join(' · ')}</div>
           </div>
           <div className="ps-header-actions">
             <button
-              className="btn btn-sm"
-              onClick={() => {
-                setAddOpen((v) => !v);
-                setView('list');
-              }}
+              className={`ps-icon-btn${filterOpen ? ' active' : ''}`}
+              title="筛选与批量操作"
+              aria-label="筛选与批量操作"
+              onClick={toggleFilterDrawer}
             >
-              <Plus size={12} /> 添加路径
+              <SlidersHorizontal size={13} />
             </button>
-            <button className="btn btn-sm" onClick={handleScanAll} disabled={busy}>
-              <RefreshCw size={12} /> 扫描全部
+            <button
+              className={`ps-icon-btn${addOpen ? ' active' : ''}`}
+              title="添加路径"
+              aria-label="添加路径"
+              onClick={toggleAddDrawer}
+            >
+              <Plus size={13} />
             </button>
-            <button className="ps-icon-btn" onClick={onClose} title="关闭">
+            <button
+              className="ps-icon-btn"
+              title="扫描全部已启用的路径"
+              aria-label="扫描全部"
+              onClick={handleScanAll}
+              disabled={busy}
+            >
+              <RefreshCw size={13} className={busy ? 'ps-spin' : undefined} />
+            </button>
+            <button className="ps-icon-btn" title="关闭" aria-label="关闭" onClick={onClose}>
               <X size={13} />
             </button>
           </div>
         </div>
 
-        {/* ---------- 添加路径（展开时占一条，不埋到列表底部） ---------- */}
-        {addOpen && (
-          <div className="ps-addbar">
-            <input
-              className="input ps-add-input"
-              placeholder="粘贴一个目录的绝对路径，例如 /Volumes/JD_SSD/10_代码/素材"
-              value={newPath}
-              onChange={(e) => setNewPath(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') handleAdd();
-              }}
-            />
-            <label className="ps-inline-check" title="勾上：连这个目录下面的子文件夹一起认">
+        {/* ---------- 「筛选与批量」抽屉（默认收起） ---------- */}
+        {filterOpen && view === 'list' && (
+          <div className="ps-drawer">
+            <div className="ps-drawer-row">
               <input
-                type="checkbox"
-                checked={newRecursive}
-                onChange={(e) => setNewRecursive(e.target.checked)}
+                className="input ps-search"
+                placeholder="搜索路径…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
               />
-              含子目录
-            </label>
-            <button className="btn btn-primary btn-sm" onClick={handleAdd} disabled={busy}>
-              添加
-            </button>
-            <button className="btn btn-sm" onClick={() => openBrowse(newPath.trim() || '/')}>
-              <FolderTree size={12} /> 浏览选择
-            </button>
-            <button className="btn btn-sm" onClick={() => setAddOpen(false)}>
-              取消
-            </button>
+              <div className="ps-filters">
+                {(Object.keys(FILTER_LABEL) as RootFilter[]).map((f) => (
+                  <button
+                    key={f}
+                    className={`ps-chip-btn${filter === f ? ' active' : ''}`}
+                    onClick={() => setFilter(f)}
+                  >
+                    {FILTER_LABEL[f]}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="ps-drawer-row">
+              <span className="ps-batch-label">批量 · 作用范围：当前筛出的 {visibleRoots.length} 条</span>
+              <button
+                className="ps-chip-btn"
+                disabled={busy || visibleRoots.length === 0}
+                onClick={() => setBatchMenuOpen((v) => !v)}
+              >
+                批量操作 ▾
+              </button>
+              {batchMenuOpen && (
+                <div className="ps-batch-menu">
+                  <button
+                    className="ps-menu-item"
+                    onClick={() => {
+                      setBatchMenuOpen(false);
+                      patchMany(visibleRoots, { enabled: true });
+                    }}
+                  >
+                    全部启用
+                  </button>
+                  <button
+                    className="ps-menu-item"
+                    onClick={() => {
+                      setBatchMenuOpen(false);
+                      patchMany(visibleRoots, { enabled: false });
+                    }}
+                  >
+                    全部停用
+                  </button>
+                  <button
+                    className="ps-menu-item"
+                    onClick={() => {
+                      setBatchMenuOpen(false);
+                      patchMany(visibleRoots, { recursive: true });
+                    }}
+                  >
+                    全部含子目录
+                  </button>
+                  <button
+                    className="ps-menu-item"
+                    onClick={() => {
+                      setBatchMenuOpen(false);
+                      patchMany(visibleRoots, { recursive: false });
+                    }}
+                  >
+                    全部仅本层
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
-        {/* ---------- 工具条（固定） ---------- */}
-        {view === 'list' && (
-          <div className="ps-toolbar">
-            <input
-              className="input ps-search"
-              placeholder="搜索路径…"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            <div className="ps-filters">
-              {(Object.keys(FILTER_LABEL) as RootFilter[]).map((f) => (
-                <button
-                  key={f}
-                  className={`ps-chip-btn${filter === f ? ' active' : ''}`}
-                  onClick={() => setFilter(f)}
-                >
-                  {FILTER_LABEL[f]}
-                </button>
-              ))}
-            </div>
-            <div className="ps-batch">
-              <span className="ps-batch-label">批量（当前 {visibleRoots.length} 条）</span>
-              <button
-                className="ps-chip-btn"
-                disabled={busy || visibleRoots.length === 0}
-                onClick={() => patchMany(visibleRoots, { enabled: true })}
-              >
-                全部启用
+        {/* ---------- 「＋ 添加」抽屉（默认收起） ---------- */}
+        {addOpen && view === 'list' && (
+          <div className="ps-drawer">
+            <div className="ps-drawer-row">
+              <input
+                className="input ps-add-input"
+                placeholder="粘贴一个目录的绝对路径，例如 /Volumes/JD_SSD/10_代码/素材"
+                value={newPath}
+                onChange={(e) => setNewPath(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleAdd();
+                }}
+              />
+              <label className="ps-inline-check" title="勾上：连这个目录下面的子文件夹一起认">
+                <input
+                  type="checkbox"
+                  checked={newRecursive}
+                  onChange={(e) => setNewRecursive(e.target.checked)}
+                />
+                含子目录
+              </label>
+              <button className="btn btn-primary btn-sm" onClick={handleAdd} disabled={busy}>
+                添加
               </button>
-              <button
-                className="ps-chip-btn"
-                disabled={busy || visibleRoots.length === 0}
-                onClick={() => patchMany(visibleRoots, { enabled: false })}
-              >
-                全部停用
+              <button className="btn btn-sm" onClick={() => openBrowse(newPath.trim() || '/')}>
+                <FolderTree size={12} /> 浏览选择
               </button>
-              <button
-                className="ps-chip-btn"
-                disabled={busy || visibleRoots.length === 0}
-                onClick={() => patchMany(visibleRoots, { recursive: true })}
-              >
-                全部含子目录
-              </button>
-              <button
-                className="ps-chip-btn"
-                disabled={busy || visibleRoots.length === 0}
-                onClick={() => patchMany(visibleRoots, { recursive: false })}
-              >
-                全部仅本层
+              <button className="btn btn-sm" onClick={() => setAddOpen(false)}>
+                取消
               </button>
             </div>
           </div>
@@ -570,11 +699,11 @@ export const PathSettingsPanel: React.FC<PathSettingsPanelProps> = ({ onClose, o
               )}
             </div>
           ) : (
-            /* ---- 主视图：路径列表 ---- */
+            /* ---- 主视图：按上级目录分组的路径列表（默认全折叠） ---- */
             <div className="ps-list">
               {roots.length === 0 && (
                 <div className="ps-empty">
-                  还没有配置路径。点右上角「添加路径」，或直接粘贴一个目录进去。
+                  还没有配置路径。点顶栏的「＋」添加一条，或者直接粘贴一个目录进去。
                 </div>
               )}
 
@@ -583,43 +712,80 @@ export const PathSettingsPanel: React.FC<PathSettingsPanelProps> = ({ onClose, o
               )}
 
               {groups.map(([key, items]) => {
-                const isCollapsed = !!collapsed[key];
+                const isCollapsed = !forceExpand && !expandedGroups[key];
                 const groupEnabled = items.filter((r) => r.enabled).length;
+                let groupIndexed = 0;
+                let groupStatsKnown = true;
+                for (const it of items) {
+                  const st = stats[it.id];
+                  if (!st) {
+                    groupStatsKnown = false;
+                    continue;
+                  }
+                  groupIndexed += st.total;
+                }
                 return (
                   <section key={key} className="ps-group">
                     <div className="ps-group-head" onClick={() => toggleGroup(key)}>
-                      <span className="ps-chevron">{isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}</span>
-                      <span className="ps-group-path" title={key}>
-                        {key}
+                      <span className="ps-chevron">
+                        {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                      </span>
+                      <span className="ps-group-name" title={key}>
+                        {shortDirLabel(key)}
                       </span>
                       <span className="ps-group-count">
                         {items.length} 条 · 已启用 {groupEnabled}
+                        {groupStatsKnown ? ` · 已索引 ${groupIndexed} 项` : ''}
                       </span>
                       <span className="ps-group-actions" onClick={(e) => e.stopPropagation()}>
                         <button
-                          className="ps-chip-btn"
-                          disabled={busy}
-                          onClick={() =>
-                            patchMany(
-                              items.filter((r) => !r.enabled),
-                              { enabled: true },
-                            )
-                          }
+                          className={`ps-icon-btn${groupMenu === key ? ' active' : ''}`}
+                          title="本组批量操作"
+                          aria-label="本组批量操作"
+                          onClick={() => setGroupMenu(groupMenu === key ? null : key)}
                         >
-                          启用
+                          <MoreHorizontal size={13} />
                         </button>
-                        <button
-                          className="ps-chip-btn"
-                          disabled={busy}
-                          onClick={() =>
-                            patchMany(
-                              items.filter((r) => r.enabled),
-                              { enabled: false },
-                            )
-                          }
-                        >
-                          停用
-                        </button>
+                        {groupMenu === key && (
+                          <div className="ps-group-menu">
+                            <button
+                              className="ps-menu-item"
+                              onClick={() => {
+                                setGroupMenu(null);
+                                patchMany(items.filter((r) => !r.enabled), { enabled: true });
+                              }}
+                            >
+                              启用本组
+                            </button>
+                            <button
+                              className="ps-menu-item"
+                              onClick={() => {
+                                setGroupMenu(null);
+                                patchMany(items.filter((r) => r.enabled), { enabled: false });
+                              }}
+                            >
+                              停用本组
+                            </button>
+                            <button
+                              className="ps-menu-item"
+                              onClick={() => {
+                                setGroupMenu(null);
+                                patchMany(items, { recursive: true });
+                              }}
+                            >
+                              本组含子目录
+                            </button>
+                            <button
+                              className="ps-menu-item"
+                              onClick={() => {
+                                setGroupMenu(null);
+                                patchMany(items, { recursive: false });
+                              }}
+                            >
+                              本组仅本层
+                            </button>
+                          </div>
+                        )}
                       </span>
                     </div>
 
@@ -627,13 +793,10 @@ export const PathSettingsPanel: React.FC<PathSettingsPanelProps> = ({ onClose, o
                       <div className="ps-group-body">
                         {items.map((r) => {
                           const st = stats[r.id];
-                          const kinds = st
-                            ? st.by_kind.filter((k) => k.count > 0).slice(0, 3)
-                            : [];
-                          const rowOpen = menuFor === r.id;
+                          const rowOpen = expandedRow === r.id;
                           const rowConfirm = confirmRemove === r.id;
                           return (
-                            <div key={r.id} className={`ps-row${r.enabled ? '' : ' off'}`}>
+                            <div key={r.id} className={`ps-row${r.enabled ? '' : ' off'}${rowOpen ? ' expanded' : ''}`}>
                               <label
                                 className="ps-switch"
                                 title={r.enabled ? '已启用：扫描时会认这个路径' : '已停用：扫描时跳过这个路径'}
@@ -646,9 +809,7 @@ export const PathSettingsPanel: React.FC<PathSettingsPanelProps> = ({ onClose, o
                                 <span />
                               </label>
 
-                              <div className="ps-row-main" title={`${r.path}\n上次扫描：${
-                                r.last_scanned_at ? new Date(r.last_scanned_at).toLocaleString() : '未扫描'
-                              }`}>
+                              <div className="ps-row-main">
                                 <div className="ps-row-name">
                                   {r.label || baseName(r.path)}
                                   {r.label && r.label !== baseName(r.path) && (
@@ -656,105 +817,106 @@ export const PathSettingsPanel: React.FC<PathSettingsPanelProps> = ({ onClose, o
                                   )}
                                 </div>
                                 <div className="ps-row-meta">
-                                  {st ? (
-                                    <>
-                                      已索引 {st.total} 项
-                                      {kinds.length > 0 && (
-                                        <span className="ps-row-kinds">
-                                          {kinds.map((k) => `${KIND_LABEL[k.media_kind] || k.media_kind} ${k.count}`).join(' / ')}
-                                        </span>
-                                      )}
-                                    </>
+                                  {!r.enabled && <span className="ps-off-chip">已停用</span>}
+                                  {!r.last_scanned_at ? (
+                                    <span className="ps-warn-chip">未扫描</span>
+                                  ) : st ? (
+                                    <span>已索引 {st.total} 项</span>
                                   ) : (
                                     <span className="ps-row-kinds">统计读取中…</span>
                                   )}
-                                  {!r.last_scanned_at && <span className="ps-warn-chip">未扫描</span>}
                                 </div>
                               </div>
 
                               <button
-                                className={`ps-toggle-chip${r.recursive ? ' on' : ''}`}
-                                title={
-                                  r.recursive
-                                    ? '含子目录：扫描时会连子文件夹一起认（点一下改成仅本层）'
-                                    : '仅本层：只认这个目录里的文件，不进子文件夹（点一下改成含子目录）'
-                                }
-                                onClick={() => handleToggle(r, { recursive: !r.recursive })}
+                                className={`ps-icon-btn${rowOpen ? ' active' : ''}`}
+                                title="更多操作"
+                                aria-label="更多操作"
+                                onClick={() => {
+                                  setConfirmRemove(null);
+                                  setExpandedRow(rowOpen ? null : r.id);
+                                }}
                               >
-                                {r.recursive ? '含子目录' : '仅本层'}
+                                <MoreHorizontal size={13} />
                               </button>
-
-                              <div className="ps-row-actions">
-                                <button
-                                  className="ps-icon-btn"
-                                  title="扫描这个路径"
-                                  disabled={rowBusy !== null}
-                                  onClick={() => handleScanRoot(r)}
-                                >
-                                  {rowBusy === r.id ? <RefreshCw size={12} className="ps-spin" /> : <RefreshCw size={12} />}
-                                </button>
-                                <button
-                                  className="ps-icon-btn"
-                                  title="看看里面有什么"
-                                  onClick={() => openBrowse(r.path, r.recursive)}
-                                >
-                                  <Search size={12} />
-                                </button>
-                                <button
-                                  className="ps-icon-btn"
-                                  title="更多"
-                                  onClick={() => {
-                                    setConfirmRemove(null);
-                                    setMenuFor(rowOpen ? null : r.id);
-                                  }}
-                                >
-                                  <MoreHorizontal size={12} />
-                                </button>
-                              </div>
 
                               {rowOpen && (
                                 <div className="ps-row-expand">
-                                  <button
-                                    className="ps-menu-item"
-                                    onClick={() => {
-                                      setMenuFor(null);
-                                      handleScanRoot(r);
-                                    }}
-                                  >
-                                    <RefreshCw size={11} /> 扫描这个路径
-                                  </button>
-                                  <button
-                                    className="ps-menu-item"
-                                    onClick={() => {
-                                      setMenuFor(null);
-                                      openBrowse(r.path, r.recursive);
-                                    }}
-                                  >
-                                    <Search size={11} /> 看看里面有什么
-                                  </button>
-                                  <button
-                                    className="ps-menu-item"
-                                    onClick={() => {
-                                      setMenuFor(null);
-                                      setConfirmRemove(r.id);
-                                    }}
-                                  >
-                                    <Trash2 size={11} /> 移除路径
-                                  </button>
-                                </div>
-                              )}
-
-                              {rowConfirm && (
-                                <div className="ps-row-expand ps-confirm">
-                                  <span className="ps-confirm-text">
-                                    移除「{r.label || baseName(r.path)}」？只移除这条路径设置，库里已索引的素材不会动。
-                                  </span>
-                                  <button className="btn btn-danger btn-sm" onClick={() => handleRemove(r)}>
-                                    确认移除
-                                  </button>
-                                  <button className="btn btn-sm" onClick={() => setConfirmRemove(null)}>
-                                    取消
-                                  </button>
+                                  {rowConfirm ? (
+                                    <>
+                                      <span className="ps-confirm-text">
+                                        移除「{r.label || baseName(r.path)}」？只移除这条路径设置，库里已索引的素材不会动。
+                                      </span>
+                                      <div className="ps-row-ops">
+                                        <button className="btn btn-danger btn-sm" onClick={() => handleRemove(r)}>
+                                          确认移除
+                                        </button>
+                                        <button className="btn btn-sm" onClick={() => setConfirmRemove(null)}>
+                                          取消
+                                        </button>
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <div className="ps-row-detail">
+                                        <span className="ps-detail-path" title={r.path}>
+                                          {r.path}
+                                        </span>
+                                        <span className="ps-detail-meta">
+                                          上次扫描：
+                                          {r.last_scanned_at
+                                            ? new Date(r.last_scanned_at).toLocaleString()
+                                            : '未扫描'}
+                                          {st && st.by_kind.some((k) => k.count > 0)
+                                            ? ` · ${st.by_kind
+                                                .filter((k) => k.count > 0)
+                                                .map(
+                                                  (k) =>
+                                                    `${KIND_LABEL[k.media_kind] || k.media_kind} ${k.count}`,
+                                                )
+                                                .join(' / ')}`
+                                            : ''}
+                                        </span>
+                                      </div>
+                                      <div className="ps-row-ops">
+                                        <button
+                                          className="ps-menu-item"
+                                          title={
+                                            r.recursive
+                                              ? '当前：穿透子文件夹。点一下改成只看本层'
+                                              : '当前：只看本层。点一下改成穿透子文件夹'
+                                          }
+                                          onClick={() => handleToggle(r, { recursive: !r.recursive })}
+                                        >
+                                          {r.recursive ? '含子目录' : '仅本层'}
+                                        </button>
+                                        <button
+                                          className="ps-menu-item"
+                                          disabled={rowBusy !== null}
+                                          onClick={() => handleScanRoot(r)}
+                                        >
+                                          {rowBusy === r.id ? (
+                                            <RefreshCw size={11} className="ps-spin" />
+                                          ) : (
+                                            <RefreshCw size={11} />
+                                          )}
+                                          扫描这个路径
+                                        </button>
+                                        <button
+                                          className="ps-menu-item"
+                                          onClick={() => openBrowse(r.path, r.recursive)}
+                                        >
+                                          <FolderSearch size={11} /> 看看里面有什么
+                                        </button>
+                                        <button
+                                          className="ps-menu-item ps-menu-danger"
+                                          onClick={() => setConfirmRemove(r.id)}
+                                        >
+                                          <Trash2 size={11} /> 移除路径
+                                        </button>
+                                      </div>
+                                    </>
+                                  )}
                                 </div>
                               )}
                             </div>

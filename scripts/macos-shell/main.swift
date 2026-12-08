@@ -56,18 +56,48 @@ func shellQuote(_ s: String) -> String {
 /// 结果是 syncDist() 永远返回不了，后端永远起不来，界面只显示
 /// 「界面加载失败：Could not connect to the server.」。终端直跑与 cp 都不触发，
 /// 只有这个组合会。改成自己读写字节，彻底不进入克隆分支。
+///
+/// 2026-12-08 补充：改成纯 POSIX open/read/write 之后，又发现 Foundation 的写文件
+/// 路径在「USB 外接 APFS 卷（/Volumes/LQ1000）+ 由 open(LaunchServices) 启动的进程」
+/// 这一组合下会永久阻塞：栈稳定停在
+/// copyBytes → specialized writeToFileAux → openat（两次采样相隔数分钟完全不变），
+/// 同样表现为 syncDist() 永不返回、后端永不启动、界面报「Could not connect to the server」。
+/// 同一目录用 POSIX 直接 open/write 仅需 0.01s，故本函数完全不使用 Foundation 的
+/// FileHandle / FileManager.createFile 写路径，只用 Darwin.* 系统调用。
 func copyBytes(src: URL, dst: URL) throws {
-    guard let input = try? FileHandle(forReadingFrom: src) else {
-        throw CocoaError(.fileReadUnknown)
+    let inFD = Darwin.open(src.path, O_RDONLY)
+    guard inFD >= 0 else {
+        throw NSError(domain: "copyBytes", code: Int(errno), userInfo: [NSFilePathErrorKey: src.path])
     }
-    defer { try? input.close() }
-    FileManager.default.createFile(atPath: dst.path, contents: nil)
-    guard let output = FileHandle(forWritingAtPath: dst.path) else {
-        throw CocoaError(.fileWriteUnknown)
+    defer { Darwin.close(inFD) }
+
+    let outFD = Darwin.open(dst.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+    guard outFD >= 0 else {
+        throw NSError(domain: "copyBytes", code: Int(errno), userInfo: [NSFilePathErrorKey: dst.path])
     }
-    defer { try? output.close() }
-    while let chunk = try? input.read(upToCount: 1 << 20), !chunk.isEmpty {
-        try? output.write(contentsOf: chunk)
+    defer { Darwin.close(outFD) }
+
+    var buffer = [UInt8](repeating: 0, count: 1 << 20)
+    while true {
+        let n = buffer.withUnsafeMutableBytes { raw -> Int in
+            Darwin.read(inFD, raw.baseAddress, 1 << 20)
+        }
+        if n < 0 {
+            if errno == EINTR { continue }
+            throw NSError(domain: "copyBytes", code: Int(errno), userInfo: [NSFilePathErrorKey: src.path])
+        }
+        if n == 0 { break }
+        var written = 0
+        while written < n {
+            let w = buffer.withUnsafeBytes { raw -> Int in
+                Darwin.write(outFD, raw.baseAddress!.advanced(by: written), n - written)
+            }
+            if w < 0 {
+                if errno == EINTR { continue }
+                throw NSError(domain: "copyBytes", code: Int(errno), userInfo: [NSFilePathErrorKey: dst.path])
+            }
+            written += w
+        }
     }
 }
 
@@ -76,11 +106,11 @@ func copyReplacing(src: URL, dst: URL) throws {
     let dir = dst.deletingLastPathComponent()
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let tmp = dir.appendingPathComponent(".\(dst.lastPathComponent).incoming-\(getpid())")
-    try? FileManager.default.removeItem(at: tmp)
+    _ = unlink(tmp.path)
     try copyBytes(src: src, dst: tmp)
     if rename(tmp.path, dst.path) != 0 {
-        try? FileManager.default.removeItem(at: tmp)
-        try? FileManager.default.removeItem(at: dst)
+        _ = unlink(tmp.path)
+        _ = unlink(dst.path)
         try copyBytes(src: src, dst: dst)
     }
 }

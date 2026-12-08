@@ -321,7 +321,7 @@ final class StudioWebView: WKWebView {
 
 // MARK: - 应用代理
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
     var window: NSWindow!
     var webView: StudioWebView!
     let scriptHandler = StudioScriptHandler()
@@ -397,6 +397,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         config.userContentController.add(scriptHandler, name: "studio")
         webView = StudioWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
+        // v1.9：必须设置 uiDelegate。WKWebView 在没有 uiDelegate 时会**静默丢弃**页面里的
+        // window.alert / window.confirm / window.prompt —— 不弹窗、不报错，confirm 直接返回 false、
+        // prompt 直接返回 null。所有带二次确认的按钮（尤其「移入待删除区」）都会表现为「点了没反应」。
+        webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         webView.autoresizingMask = [.width, .height]
         // 拖入必须注册在 view 上（registerForDraggedTypes 是 NSView 级方法）
@@ -822,6 +826,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
 
     @objc func reloadPage(_ sender: Any?) {
         loadPage()
+    }
+
+    // MARK: - 原生对话框（WKUIDelegate）
+    //
+    // v1.9 修复：原先没有实现 WKUIDelegate，WKWebView 会静默丢弃页面里的
+    // alert / confirm / prompt（confirm 返回 false、prompt 返回 null），
+    // 导致「移入待删除区」这类按钮点了毫无反应。这里把三个对话框接管成 NSAlert。
+
+    /// 把多行提示拆成 (标题, 正文)：NSAlert 的 messageText 只适合放一行短标题。
+    private func splitDialogText(_ text: String) -> (head: String, body: String) {
+        let lines = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        let first = lines.first ?? text
+        let rest = lines.dropFirst().filter { !$0.isEmpty }.joined(separator: "\n")
+        // 首行太长时，改用短标题，把全文放进正文，避免标题被截断看不清。
+        if first.count > 40 {
+            return ("确认操作", text)
+        }
+        return (first, rest)
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping () -> Void) {
+        DispatchQueue.main.async {
+            let (head, body) = self.splitDialogText(message)
+            let alert = NSAlert()
+            alert.messageText = head
+            alert.informativeText = body
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+            completionHandler()
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (Bool) -> Void) {
+        DispatchQueue.main.async {
+            let (head, body) = self.splitDialogText(message)
+            let alert = NSAlert()
+            alert.messageText = head
+            alert.informativeText = body.isEmpty ? "确认继续吗？" : body
+            alert.addButton(withTitle: "确定")
+            alert.addButton(withTitle: "取消")
+            let response = alert.runModal()
+            completionHandler(response == .alertFirstButtonReturn)
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        DispatchQueue.main.async {
+            let (head, body) = self.splitDialogText(prompt)
+            let alert = NSAlert()
+            alert.messageText = head
+            alert.informativeText = body
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 24))
+            field.stringValue = defaultText ?? ""
+            alert.accessoryView = field
+            alert.addButton(withTitle: "确定")
+            alert.addButton(withTitle: "取消")
+            // 让回车落在输入框上（提交输入），而不是直接触发默认按钮。
+            alert.window.initialFirstResponder = field
+            let response = alert.runModal()
+            if response == .alertFirstButtonReturn {
+                let typed = field.stringValue
+                completionHandler(typed.isEmpty ? nil : typed)
+            } else {
+                completionHandler(nil)
+            }
+        }
     }
 
     func showError(_ message: String) {

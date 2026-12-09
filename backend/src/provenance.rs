@@ -1165,7 +1165,7 @@ pub fn library_overview(conn: &Connection) -> Result<serde_json::Value> {
         prompt_covered += s.prompt_covered;
     }
     let library_asset_total: i64 = conn
-        .query_row("SELECT COUNT(*) FROM assets WHERE is_removed = 0", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND on_disk = 1", [], |r| r.get(0))
         .unwrap_or(0);
     let library_coverage_percent = if library_asset_total > 0 {
         (assets as f64 / library_asset_total as f64) * 100.0

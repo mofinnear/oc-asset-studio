@@ -86,6 +86,8 @@ export default function App() {
   const [collections, setCollections] = useState<CollectionItem[]>([]);
   const [focusAssetId, setFocusAssetId] = useState<number | null>(null);
   const [compareAssetId, setCompareAssetId] = useState<number | null>(null);
+  const [lineageReturnTab, setLineageReturnTab] = useState<Tab | null>(null);
+  const [rosterCharId, setRosterCharId] = useState<number | null>(null);
   const [scanning, setScanning] = useState(false);
   const [agentOpen, setAgentOpen] = useState(false);
   const [modulesOpen, setModulesOpen] = useState(false);
@@ -247,10 +249,28 @@ export default function App() {
   };
 
   const openLineage = (assetId: number, compareId?: number) => {
+    if (tab !== 'lineage') {
+      setLineageReturnTab(tab);
+    }
     setFocusAssetId(assetId);
     setCompareAssetId(compareId ?? null);
     setTab('lineage');
   };
+
+  const lineageBackLabel =
+    lineageReturnTab === 'hub'
+      ? activeTemplate?.slug === 'anime_oc'
+        ? '返回角色图鉴'
+        : activeTemplate?.slug === 'scenes'
+          ? '返回场景库'
+          : '返回模块总览'
+      : lineageReturnTab === 'library'
+        ? '返回素材库'
+        : lineageReturnTab === 'bridge'
+          ? '返回文件浏览'
+          : lineageReturnTab === 'provenance'
+            ? '返回过程档案'
+            : '返回上一页';
 
   const handleToggleModule = async (tpl: WorkspaceTemplate) => {
     const next = !tpl.enabled;
@@ -632,7 +652,13 @@ export default function App() {
         )}
         {tab === 'hub' && activeTemplate && (
           activeTemplate.slug === 'anime_oc' ? (
-            <RosterView characters={characters} onOpenLineage={openLineage} onNotify={notify} />
+            <RosterView
+              characters={characters}
+              selectedCharId={rosterCharId}
+              onSelectCharId={setRosterCharId}
+              onOpenLineage={openLineage}
+              onNotify={notify}
+            />
           ) : activeTemplate.slug === 'scenes' ? (
             <ScenesHubView onOpenLineage={openLineage} onNotify={notify} />
           ) : (
@@ -652,6 +678,8 @@ export default function App() {
           <LineageWorkbench
             focusAssetId={focusAssetId}
             initialCompareId={compareAssetId}
+            returnLabel={lineageBackLabel}
+            onBack={() => setTab(lineageReturnTab || 'hub')}
             onSelectFocus={(id) => {
               setCompareAssetId(null);
               setFocusAssetId(id);

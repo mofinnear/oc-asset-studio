@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   ArrowLeftRight,
   Columns,
   Copy,
+  Image as ImageIcon,
   Link2,
   Plus,
   RotateCcw,
@@ -14,9 +16,65 @@ import {
 import { api } from '../api';
 import type { AssetDetail, AssetItem, LineageGraph } from '../types';
 
+const COMPARE_STORAGE_KEY = 'studio.lineage.compareEnabled';
+
+function readComparePref(): boolean {
+  try {
+    return localStorage.getItem(COMPARE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+const SafeAssetImage: React.FC<{
+  asset: AssetItem;
+  style: React.CSSProperties;
+}> = ({ asset, style }) => {
+  const [fallback, setFallback] = useState(false);
+  useEffect(() => {
+    setFallback(false);
+  }, [asset.id, asset.raw_url]);
+  const src = fallback && asset.thumb_url ? asset.thumb_url : asset.raw_url;
+  return (
+    <>
+      <img
+        src={src}
+        alt={asset.filename}
+        style={style}
+        onError={() => {
+          if (!fallback && asset.thumb_url) setFallback(true);
+        }}
+      />
+      {fallback && (
+        <div
+          style={{
+            position: 'absolute',
+            bottom: 10,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            padding: '3px 10px',
+            borderRadius: 999,
+            fontSize: 11,
+            background: 'rgba(245, 158, 11, 0.22)',
+            border: '1px solid rgba(251, 191, 36, 0.45)',
+            color: '#fcd34d',
+            pointerEvents: 'none',
+            whiteSpace: 'nowrap',
+            zIndex: 5,
+          }}
+        >
+          原图已移出原路径 · 当前显示缓存缩略图
+        </div>
+      )}
+    </>
+  );
+};
+
 interface Props {
   focusAssetId: number | null;
   initialCompareId?: number | null;
+  returnLabel?: string;
+  onBack?: () => void;
   onSelectFocus: (id: number) => void;
   onNotify: (msg: string) => void;
 }
@@ -24,6 +82,8 @@ interface Props {
 export const LineageWorkbench: React.FC<Props> = ({
   focusAssetId,
   initialCompareId,
+  returnLabel,
+  onBack,
   onSelectFocus,
   onNotify,
 }) => {
@@ -32,8 +92,26 @@ export const LineageWorkbench: React.FC<Props> = ({
 
   const [leftId, setLeftId] = useState<number | null>(null);
   const [rightId, setRightId] = useState<number | null>(null);
+  const [compareEnabled, setCompareEnabled] = useState<boolean>(() =>
+    initialCompareId ? true : readComparePref()
+  );
   const [compareMode, setCompareMode] = useState<'side' | 'curtain'>('side');
   const [curtainPct, setCurtainPct] = useState(50);
+
+  const toggleCompareEnabled = (next: boolean) => {
+    setCompareEnabled(next);
+    try {
+      localStorage.setItem(COMPARE_STORAGE_KEY, next ? '1' : '0');
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  useEffect(() => {
+    if (initialCompareId) {
+      setCompareEnabled(true);
+    }
+  }, [initialCompareId]);
 
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -269,28 +347,54 @@ export const LineageWorkbench: React.FC<Props> = ({
         {/* Compare Viewport */}
         <div className="compare-stage">
           <div className="compare-toolbar">
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+              {onBack && (
+                <button
+                  className="btn btn-sm"
+                  style={{ borderColor: 'rgba(103, 232, 249, 0.45)', color: 'var(--accent)' }}
+                  onClick={onBack}
+                >
+                  <ArrowLeft size={13} /> {returnLabel || '返回上一页'}
+                </button>
+              )}
               <button
-                className={`btn btn-sm ${compareMode === 'side' ? 'btn-primary' : ''}`}
-                onClick={() => setCompareMode('side')}
+                className={`btn btn-sm ${!compareEnabled ? 'btn-primary' : ''}`}
+                onClick={() => toggleCompareEnabled(false)}
+                title="只看当前大图，关闭双图对比"
+              >
+                <ImageIcon size={13} /> 单图预览
+              </button>
+              <button
+                className={`btn btn-sm ${compareEnabled && compareMode === 'side' ? 'btn-primary' : ''}`}
+                onClick={() => {
+                  toggleCompareEnabled(true);
+                  setCompareMode('side');
+                }}
+                title="左右并排同步放大对比两版差异"
               >
                 <Columns size={13} /> 并排同步缩放
               </button>
               <button
-                className={`btn btn-sm ${compareMode === 'curtain' ? 'btn-primary' : ''}`}
-                onClick={() => setCompareMode('curtain')}
+                className={`btn btn-sm ${compareEnabled && compareMode === 'curtain' ? 'btn-primary' : ''}`}
+                onClick={() => {
+                  toggleCompareEnabled(true);
+                  setCompareMode('curtain');
+                }}
+                title="叠图左右拉滑块对比两版差异"
               >
                 <SlidersHorizontal size={13} /> 卷帘滑块对比
               </button>
-              <button
-                className="btn btn-sm"
-                onClick={() => {
-                  setLeftId(rightId);
-                  setRightId(leftId);
-                }}
-              >
-                <ArrowLeftRight size={13} /> 交换 A/B
-              </button>
+              {compareEnabled && (
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setLeftId(rightId);
+                    setRightId(leftId);
+                  }}
+                >
+                  <ArrowLeftRight size={13} /> 交换 A/B
+                </button>
+              )}
             </div>
 
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -317,7 +421,18 @@ export const LineageWorkbench: React.FC<Props> = ({
             onMouseUp={onMouseUp}
             onMouseLeave={onMouseUp}
           >
-            {compareMode === 'side' ? (
+            {!compareEnabled ? (
+              <div className="compare-cell" style={{ width: '100%', height: '100%' }}>
+                {rightAsset && (
+                  <>
+                    <div className="compare-label">
+                      <b style={{ color: 'var(--accent)' }}>单图预览</b> · {rightAsset.filename} (V{rightAsset.version_num})
+                    </div>
+                    <SafeAssetImage asset={rightAsset} style={imgTransform} />
+                  </>
+                )}
+              </div>
+            ) : compareMode === 'side' ? (
               <div className="side-by-side">
                 <div className="compare-cell">
                   {leftAsset && (
@@ -325,7 +440,7 @@ export const LineageWorkbench: React.FC<Props> = ({
                       <div className="compare-label">
                         <b style={{ color: 'var(--accent)' }}>A</b> · {leftAsset.filename} (V{leftAsset.version_num})
                       </div>
-                      <img src={leftAsset.raw_url} alt={leftAsset.filename} style={imgTransform} />
+                      <SafeAssetImage asset={leftAsset} style={imgTransform} />
                     </>
                   )}
                 </div>
@@ -335,7 +450,7 @@ export const LineageWorkbench: React.FC<Props> = ({
                       <div className="compare-label">
                         <b style={{ color: 'var(--accent-2)' }}>B</b> · {rightAsset.filename} (V{rightAsset.version_num})
                       </div>
-                      <img src={rightAsset.raw_url} alt={rightAsset.filename} style={imgTransform} />
+                      <SafeAssetImage asset={rightAsset} style={imgTransform} />
                     </>
                   )}
                 </div>
@@ -344,7 +459,7 @@ export const LineageWorkbench: React.FC<Props> = ({
               <div className="curtain-stage">
                 {rightAsset && (
                   <div className="curtain-layer">
-                    <img src={rightAsset.raw_url} alt={rightAsset.filename} style={imgTransform} />
+                    <SafeAssetImage asset={rightAsset} style={imgTransform} />
                   </div>
                 )}
                 {leftAsset && (
@@ -352,7 +467,7 @@ export const LineageWorkbench: React.FC<Props> = ({
                     className="curtain-layer"
                     style={{ clipPath: `inset(0 ${100 - curtainPct}% 0 0)` }}
                   >
-                    <img src={leftAsset.raw_url} alt={leftAsset.filename} style={imgTransform} />
+                    <SafeAssetImage asset={leftAsset} style={imgTransform} />
                   </div>
                 )}
                 <div className="curtain-divider" style={{ left: `${curtainPct}%` }} />

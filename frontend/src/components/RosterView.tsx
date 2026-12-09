@@ -6,12 +6,31 @@ import { WorldDetailView } from './WorldDetailView';
 
 interface Props {
   characters: CharacterItem[];
+  selectedCharId?: number | null;
+  onSelectCharId?: (id: number | null) => void;
   onOpenLineage: (assetId: number, compareId?: number) => void;
   onNotify: (msg: string) => void;
 }
 
-export const RosterView: React.FC<Props> = ({ characters, onOpenLineage, onNotify }) => {
-  const [selected, setSelected] = useState<CharacterItem | null>(null);
+export const RosterView: React.FC<Props> = ({
+  characters,
+  selectedCharId,
+  onSelectCharId,
+  onOpenLineage,
+  onNotify,
+}) => {
+  const [internalSelected, setInternalSelected] = useState<CharacterItem | null>(null);
+  const selected =
+    selectedCharId !== undefined
+      ? characters.find((c) => c.id === selectedCharId) || null
+      : internalSelected;
+  const setSelected = (c: CharacterItem | null) => {
+    if (onSelectCharId) {
+      onSelectCharId(c ? c.id : null);
+    } else {
+      setInternalSelected(c);
+    }
+  };
   const [charAssets, setCharAssets] = useState<AssetItem[]>([]);
   const [charWorldCtx, setCharWorldCtx] = useState<CharacterWorldContext | null>(null);
   const [loadingAssets, setLoadingAssets] = useState(false);

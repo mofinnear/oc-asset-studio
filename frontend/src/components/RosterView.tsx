@@ -421,6 +421,7 @@ export const RosterView: React.FC<Props> = ({
           <div
             className="card"
             style={{
+              flexShrink: 0,
               overflow: 'hidden',
               cursor: selected.canonical_asset_id ? 'pointer' : 'default',
               borderRadius: 12,

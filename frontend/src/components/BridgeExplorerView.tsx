@@ -653,11 +653,11 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
               </button>
 
               <div className="segmented">
-                <button className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')} title={t(lang, 'view_grid')}>
-                  <Grid size={13} />
-                </button>
                 <button className={viewMode === 'masonry' ? 'active' : ''} onClick={() => setViewMode('masonry')} title={t(lang, 'view_masonry')}>
                   <LayoutGrid size={13} />
+                </button>
+                <button className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')} title={t(lang, 'view_grid')}>
+                  <Grid size={13} />
                 </button>
                 <button className={viewMode === 'filmstrip' ? 'active' : ''} onClick={() => setViewMode('filmstrip')} title={t(lang, 'view_filmstrip')}>
                   <Film size={13} />
@@ -667,16 +667,21 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                 </button>
               </div>
 
-              {(viewMode === 'grid' || viewMode === 'masonry') && (
-                <input
-                  type="range"
-                  min={140}
-                  max={320}
-                  value={tileSize}
-                  onChange={(e) => setTileSize(Number(e.target.value))}
-                  style={{ width: 64, accentColor: 'var(--accent)' }}
-                />
-              )}
+              <input
+                type="range"
+                min={140}
+                max={320}
+                value={tileSize}
+                onChange={(e) => setTileSize(Number(e.target.value))}
+                style={{
+                  width: 68,
+                  accentColor: 'var(--accent)',
+                  ...(viewMode === 'grid' || viewMode === 'masonry' ? {} : { visibility: 'hidden', pointerEvents: 'none' }),
+                }}
+                title={viewMode === 'grid' || viewMode === 'masonry' ? '缩放缩略图' : '缩放在当前视图模式下不适用'}
+                aria-hidden={viewMode === 'grid' || viewMode === 'masonry' ? undefined : 'true'}
+                tabIndex={viewMode === 'grid' || viewMode === 'masonry' ? undefined : -1}
+              />
             </div>
           </div>
         </div>

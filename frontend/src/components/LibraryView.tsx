@@ -1895,16 +1895,23 @@ export const LibraryView: React.FC<Props> = ({
 
       {/* CENTER STAGE */}
       <section className="dam-center">
-        {/* Clean Minimal Toolbar */}
-        <div className="dam-toolbar" style={{ padding: '7px 14px', justifyContent: 'space-between' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, rowGap: 6, flexWrap: 'wrap', flex: '1 1 auto', minWidth: 0 }}>
+        {/* Clean Unified 2-Row Toolbar (matches BridgeExplorerView geometry) */}
+        <div
+          className="dam-toolbar"
+          style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6, padding: '7px 12px', height: 'auto' }}
+        >
+          {/* Row 1: Left sidebar toggle + Search/Filters + Right sidebar toggle pinned far-right */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, width: '100%', minWidth: 0 }}>
             <button
               className="icon-btn"
+              style={{ flexShrink: 0 }}
               onClick={() => setShowLeftSidebar((v) => !v)}
               title={showLeftSidebar ? '收起左侧栏' : '展开左侧栏'}
             >
-              {showLeftSidebar ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
+              {showLeftSidebar ? <PanelLeftClose size={15} /> : <PanelLeftOpen size={15} />}
             </button>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0, flexWrap: 'wrap' }}>
 
             <div style={{ position: 'relative', flex: '1 1 220px', maxWidth: 320, minWidth: 180 }}>
               <Search size={13} style={{ position: 'absolute', left: 10, top: 8, color: 'var(--text-dim)' }} />
@@ -2139,35 +2146,67 @@ export const LibraryView: React.FC<Props> = ({
                 <Trash2 size={12} /> 移入待删除区
               </button>
             )}
+            </div>
+
+            <button
+              className="icon-btn"
+              style={{ flexShrink: 0 }}
+              onClick={() => setShowInspector((v) => !v)}
+              title={showInspector ? '收起右侧栏' : '展开右侧栏'}
+            >
+              {showInspector ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+            </button>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexShrink: 1 }}>
-            <span style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
-              {smartView === 'pending_deletes'
-                ? `${pendingDeletes.length} 项待审`
-                : loading
-                  ? '加载中...'
-                  : `${total} 项`}
-            </span>
-
-            {smartView === 'rejected' && (
-              <span
-                style={{
-                  fontSize: 11,
-                  color: 'var(--text-dim)',
-                  minWidth: 0,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  maxWidth: 280,
-                }}
-              >
-                标「废弃」只打标记、不删文件；要清掉请点上方「移入待删除区」
+          {/* Row 2: Count left + View switcher & zoom slider pinned far-right (matches BridgeExplorerView) */}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <span style={{ fontSize: 11.5, color: 'var(--text-dim)', whiteSpace: 'nowrap' }}>
+                {smartView === 'pending_deletes'
+                  ? `${pendingDeletes.length} 项待审`
+                  : loading
+                    ? '加载中...'
+                    : `${total} 项`}
               </span>
-            )}
 
+              {smartView === 'rejected' && (
+                <span
+                  style={{
+                    fontSize: 11,
+                    color: 'var(--text-dim)',
+                    minWidth: 0,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    maxWidth: 280,
+                  }}
+                >
+                  标「废弃」只打标记、不删文件；要清掉请点上方「移入待删除区」
+                </span>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
             {smartView !== 'pending_deletes' && (
               <>
+                <button
+                  className={`icon-btn ${showTileCaption ? 'active' : ''}`}
+                  onClick={() => setShowTileCaption((v) => !v)}
+                  title={
+                    layoutMode === 'list'
+                      ? '卡片文字开关在详细列表模式下不适用'
+                      : showTileCaption
+                        ? '隐藏卡片文字（文件名 / 比例 / 尺寸）'
+                        : '显示卡片文字（文件名 / 比例 / 尺寸）'
+                  }
+                  aria-label={layoutMode === 'list' ? '卡片文字开关（详细列表模式下不适用）' : showTileCaption ? '隐藏卡片文字' : '显示卡片文字'}
+                  aria-hidden={layoutMode === 'list' ? 'true' : undefined}
+                  tabIndex={layoutMode === 'list' ? -1 : undefined}
+                  style={layoutMode === 'list' ? { visibility: 'hidden', pointerEvents: 'none' } : undefined}
+                >
+                  <Type size={14} />
+                </button>
+
                 <div className="segmented">
                   <button
                     className={layoutMode === 'masonry' ? 'active' : ''}
@@ -2199,30 +2238,6 @@ export const LibraryView: React.FC<Props> = ({
                   </button>
                 </div>
 
-                {/* v1.13：卡片文字开关与缩放滑块「常驻占位」。
-                    这两个控件只在部分视图模式下有意义（列表模式没有卡片文字、胶片条模式没有缩放），
-                    旧写法是条件渲染 → 右组宽度随视图模式变化 → 整组在工具栏里的落点随宽度博弈漂移
-                    （切到详细列表模式时整组被挤到第一行最右端）。
-                    改为始终渲染、在不适用的模式下用 visibility:hidden 保留同样的占位宽度，
-                    右组宽度从此与视图模式无关，视图切换组的位置在 4 种模式、任意窗口宽度下完全一致。 */}
-                <button
-                  className={`icon-btn ${showTileCaption ? 'active' : ''}`}
-                  onClick={() => setShowTileCaption((v) => !v)}
-                  title={
-                    layoutMode === 'list'
-                      ? '卡片文字开关在详细列表模式下不适用'
-                      : showTileCaption
-                        ? '隐藏卡片文字（文件名 / 比例 / 尺寸）'
-                        : '显示卡片文字（文件名 / 比例 / 尺寸）'
-                  }
-                  aria-label={layoutMode === 'list' ? '卡片文字开关（详细列表模式下不适用）' : showTileCaption ? '隐藏卡片文字' : '显示卡片文字'}
-                  aria-hidden={layoutMode === 'list' ? 'true' : undefined}
-                  tabIndex={layoutMode === 'list' ? -1 : undefined}
-                  style={layoutMode === 'list' ? { visibility: 'hidden', pointerEvents: 'none' } : undefined}
-                >
-                  <Type size={15} />
-                </button>
-
                 <input
                   type="range"
                   min={150}
@@ -2240,14 +2255,7 @@ export const LibraryView: React.FC<Props> = ({
                 />
               </>
             )}
-
-            <button
-              className="icon-btn"
-              onClick={() => setShowInspector((v) => !v)}
-              title={showInspector ? '收起右侧栏' : '展开右侧栏'}
-            >
-              {showInspector ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
-            </button>
+            </div>
           </div>
         </div>
 

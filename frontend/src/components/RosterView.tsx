@@ -1,15 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  ChevronDown,
+  ChevronRight,
   Copy,
   GitBranch,
   Globe,
   Layers,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
   Search,
-  Sparkles,
   Trash2,
   Users,
 } from 'lucide-react';
@@ -58,6 +60,16 @@ export const RosterView: React.FC<Props> = ({
   const [charAssets, setCharAssets] = useState<AssetItem[]>([]);
   const [charWorldCtx, setCharWorldCtx] = useState<CharacterWorldContext | null>(null);
   const [loadingAssets, setLoadingAssets] = useState(false);
+
+  // Collapsible detail panels & action menu (default collapsed for clean gallery-first UI)
+  const [showProfilePanel, setShowProfilePanel] = useState(false);
+  const [showPalettePanel, setShowPalettePanel] = useState(false);
+  const [showPromptPanel, setShowPromptPanel] = useState(false);
+  const [showMoreMenu, setShowMoreMenu] = useState(false);
+
+  useEffect(() => {
+    setShowMoreMenu(false);
+  }, [selected?.id]);
 
   // Collapsible left sidebar state (persisted)
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(readSidebarOpen);
@@ -302,51 +314,233 @@ export const RosterView: React.FC<Props> = ({
     return (
       <div style={{ display: 'flex', height: '100%', minHeight: 0, overflow: 'hidden' }}>
         {renderSidebar()}
-        <div className="scroll-area" style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <div
+          className="scroll-area"
+          style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 14 }}
+          onClick={() => showMoreMenu && setShowMoreMenu(false)}
+        >
+          {/* Minimal Top Header */}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
               {renderExpandBtn()}
-              <button className="btn btn-sm" onClick={() => setSelected(null)}>
-                <ArrowLeft size={14} /> 返回全部主角
+              <button className="btn btn-sm" onClick={() => setSelected(null)} title="返回全部主角">
+                <ArrowLeft size={14} /> 返回
               </button>
-            <span className="chip chip-accent">#{selected.code}</span>
-            <h2 style={{ margin: 0, fontSize: 18 }}>
-              {selected.name_zh} <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>({selected.name_en})</span>
-            </h2>
-            <span style={{ color: 'var(--text-muted)' }}>{selected.archetype}</span>
-          </div>
-          {selected.canonical_asset_id && (
-            <button
-              className="btn btn-primary btn-sm"
-              onClick={() => onOpenLineage(selected.canonical_asset_id!)}
-            >
-              <GitBranch size={14} /> 查看演进树与对比
-            </button>
-          )}
-        </div>
+              <span className="mono" style={{ fontSize: 12, color: 'var(--accent)', fontWeight: 600 }}>
+                #{selected.code}
+              </span>
+              <h2 style={{ margin: 0, fontSize: 17, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {selected.name_zh}
+                <span style={{ color: 'var(--text-dim)', fontWeight: 400, fontSize: 13, marginLeft: 6 }}>
+                  {selected.name_en}
+                </span>
+              </h2>
+            </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(320px, 1.15fr) 1fr', gap: 16 }}>
-          <div className="card">
-            <div className="thumb-wrap" style={{ aspectRatio: '16 / 9' }}>
-              {selected.canonical_asset_id ? (
-                <img src={`/media/raw/${selected.canonical_asset_id}`} alt={selected.name_zh} />
-              ) : (
-                <div style={{ padding: 40, color: 'var(--text-dim)', textAlign: 'center' }}>暂无定妆设定表</div>
+            {/* Folded More Actions Menu */}
+            <div style={{ position: 'relative', flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+              <button
+                className="btn btn-sm"
+                onClick={() => setShowMoreMenu((v) => !v)}
+                title="更多操作"
+              >
+                <MoreHorizontal size={14} /> 更多
+              </button>
+              {showMoreMenu && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    top: 'calc(100% + 6px)',
+                    zIndex: 40,
+                    minWidth: 175,
+                    background: '#141926',
+                    border: '1px solid var(--border)',
+                    borderRadius: 10,
+                    padding: 6,
+                    boxShadow: '0 14px 36px rgba(0,0,0,0.55)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 2,
+                  }}
+                >
+                  {selected.canonical_asset_id && (
+                    <button
+                      className="btn btn-sm"
+                      style={{ justifyContent: 'flex-start', border: 'none', background: 'transparent' }}
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        onOpenLineage(selected.canonical_asset_id!);
+                      }}
+                    >
+                      <GitBranch size={13} /> 查看大图与演进对比
+                    </button>
+                  )}
+                  {sheets.length >= 2 && (
+                    <button
+                      className="btn btn-sm"
+                      style={{ justifyContent: 'flex-start', border: 'none', background: 'transparent' }}
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        onOpenLineage(sheets[sheets.length - 1].id, sheets[0].id);
+                      }}
+                    >
+                      <Layers size={13} /> 首版 vs 终版对比
+                    </button>
+                  )}
+                  {selected.canonical_path && (
+                    <button
+                      className="btn btn-sm"
+                      style={{ justifyContent: 'flex-start', border: 'none', background: 'transparent' }}
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        copyText(selected.canonical_path!, '定妆表路径');
+                      }}
+                    >
+                      <Copy size={13} /> 复制定妆路径
+                    </button>
+                  )}
+                  {selected.baseline_prompt && (
+                    <button
+                      className="btn btn-sm"
+                      style={{ justifyContent: 'flex-start', border: 'none', background: 'transparent' }}
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        copyText(selected.baseline_prompt, '基线 Prompt');
+                      }}
+                    >
+                      <Copy size={13} /> 复制基线 Prompt
+                    </button>
+                  )}
+                </div>
               )}
             </div>
-            <div className="card-body">
-              <div className="section-label">
-                <span>代表色卡（点击复制 Hex）</span>
-                {selected.canonical_path && (
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => copyText(selected.canonical_path!, '定妆表路径')}
-                  >
-                    <Copy size={12} /> 复制定妆路径
-                  </button>
+          </div>
+
+          {/* Hero Canonical Sheet (clean, full-bleed focus) */}
+          <div
+            className="card"
+            style={{
+              overflow: 'hidden',
+              cursor: selected.canonical_asset_id ? 'pointer' : 'default',
+              borderRadius: 12,
+            }}
+            onClick={() => selected.canonical_asset_id && onOpenLineage(selected.canonical_asset_id)}
+            title={selected.canonical_asset_id ? '点击查看大图预览' : undefined}
+          >
+            <div className="thumb-wrap" style={{ aspectRatio: '16 / 9', maxHeight: 460 }}>
+              {selected.canonical_asset_id ? (
+                <img
+                  src={`/media/raw/${selected.canonical_asset_id}`}
+                  alt={selected.name_zh}
+                  style={{ objectFit: 'contain', background: '#0b0f19' }}
+                />
+              ) : (
+                <div style={{ padding: 48, color: 'var(--text-dim)', textAlign: 'center' }}>暂无定妆设定表</div>
+              )}
+            </div>
+          </div>
+
+          {/* Collapsible Info Drawers (all collapsed by default) */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                className={`btn btn-sm ${showProfilePanel ? 'btn-primary' : ''}`}
+                onClick={() => setShowProfilePanel((v) => !v)}
+              >
+                {showProfilePanel ? <ChevronDown size={13} /> : <ChevronRight size={13} />} 设定档案与关系
+              </button>
+              {selected.palette.length > 0 && (
+                <button
+                  className={`btn btn-sm ${showPalettePanel ? 'btn-primary' : ''}`}
+                  onClick={() => setShowPalettePanel((v) => !v)}
+                >
+                  {showPalettePanel ? <ChevronDown size={13} /> : <ChevronRight size={13} />} 色卡 ({selected.palette.length})
+                </button>
+              )}
+              {selected.baseline_prompt && (
+                <button
+                  className={`btn btn-sm ${showPromptPanel ? 'btn-primary' : ''}`}
+                  onClick={() => setShowPromptPanel((v) => !v)}
+                >
+                  {showPromptPanel ? <ChevronDown size={13} /> : <ChevronRight size={13} />} 基线 Prompt
+                </button>
+              )}
+            </div>
+
+            {showProfilePanel && (
+              <div className="section-box" style={{ gap: 8, fontSize: 12.5, lineHeight: 1.6 }}>
+                {selected.archetype && (
+                  <div style={{ color: 'var(--text-muted)' }}>{selected.archetype}</div>
+                )}
+                {selected.visual_hooks && (
+                  <div>
+                    <b style={{ color: 'var(--accent)' }}>视觉：</b>
+                    {cleanMd(selected.visual_hooks)}
+                  </div>
+                )}
+                {selected.outfit && (
+                  <div>
+                    <b style={{ color: 'var(--accent-2)' }}>穿搭：</b>
+                    {cleanMd(selected.outfit)}
+                  </div>
+                )}
+                {selected.scene_fit && (
+                  <div>
+                    <b style={{ color: 'var(--final)' }}>场景：</b>
+                    {cleanMd(selected.scene_fit)}
+                  </div>
+                )}
+                {charWorldCtx && (charWorldCtx.worlds.length > 0 || charWorldCtx.relations.length > 0) && (
+                  <div style={{ marginTop: 4, paddingTop: 8, borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {charWorldCtx.worlds.length > 0 && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>作品：</span>
+                        {charWorldCtx.worlds.map((w) => (
+                          <button
+                            key={w.id}
+                            className="chip chip-accent"
+                            style={{ cursor: 'pointer', border: '1px solid var(--accent)' }}
+                            onClick={() => {
+                              setSelected(null);
+                              setViewMode('worlds');
+                              setActiveWorldId(w.id);
+                            }}
+                          >
+                            <Globe size={10} /> {w.name}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {charWorldCtx.relations.length > 0 && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>关系：</span>
+                        {charWorldCtx.relations.map((r) => {
+                          const otherId = r.from_character_id === selected.id ? r.to_character_id : r.from_character_id;
+                          const otherName = r.from_character_id === selected.id ? r.to_name : r.from_name;
+                          return (
+                            <button
+                              key={r.id}
+                              className="chip"
+                              style={{ cursor: 'pointer', borderColor: r.color }}
+                              onClick={() => {
+                                const target = characters.find((c) => c.id === otherId);
+                                if (target) setSelected(target);
+                              }}
+                            >
+                              {otherName} · {r.relation_label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            )}
+
+            {showPalettePanel && selected.palette.length > 0 && (
+              <div className="section-box" style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap', padding: '10px 12px' }}>
                 {selected.palette.map((hex) => (
                   <button
                     key={hex}
@@ -359,176 +553,73 @@ export const RosterView: React.FC<Props> = ({
                   </button>
                 ))}
               </div>
-            </div>
-          </div>
+            )}
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div className="section-box">
-              <div className="section-label">角色视觉档案</div>
-              {selected.visual_hooks && (
-                <div>
-                  <b style={{ color: 'var(--accent)' }}>视觉记忆点：</b>
-                  {cleanMd(selected.visual_hooks)}
-                </div>
-              )}
-              {selected.outfit && (
-                <div>
-                  <b style={{ color: 'var(--accent-2)' }}>常服穿搭：</b>
-                  {cleanMd(selected.outfit)}
-                </div>
-              )}
-              {selected.scene_fit && (
-                <div>
-                  <b style={{ color: 'var(--final)' }}>适配场景：</b>
-                  {cleanMd(selected.scene_fit)}
-                </div>
-              )}
-              {charWorldCtx && (charWorldCtx.worlds.length > 0 || charWorldCtx.relations.length > 0) && (
-                <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {charWorldCtx.worlds.length > 0 && (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <b style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>所属作品：</b>
-                      {charWorldCtx.worlds.map((w) => (
-                        <button
-                          key={w.id}
-                          className="chip chip-accent"
-                          style={{ cursor: 'pointer', border: '1px solid var(--accent)' }}
-                          onClick={() => {
-                            setSelected(null);
-                            setViewMode('worlds');
-                            setActiveWorldId(w.id);
-                          }}
-                        >
-                          <Globe size={10} /> {w.name}{w.era ? ` · ${w.era}` : ''}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  {charWorldCtx.relations.length > 0 && (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <b style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>同作品熟人：</b>
-                      {charWorldCtx.relations.map((r) => {
-                        const otherId = r.from_character_id === selected.id ? r.to_character_id : r.from_character_id;
-                        const otherName = r.from_character_id === selected.id ? r.to_name : r.from_name;
-                        return (
-                          <button
-                            key={r.id}
-                            className="chip"
-                            style={{ cursor: 'pointer', borderColor: r.color }}
-                            onClick={() => {
-                              const target = characters.find((c) => c.id === otherId);
-                              if (target) setSelected(target);
-                            }}
-                          >
-                            {otherName}（{r.relation_label}）
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div className="section-box" style={{ flex: 1 }}>
-              <div className="section-label">
-                <span>锁定基线 Prompt（生图参考）</span>
-                {selected.baseline_prompt && (
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => copyText(selected.baseline_prompt, '基线 Prompt')}
-                  >
-                    <Copy size={12} /> 复制 Prompt
+            {showPromptPanel && selected.baseline_prompt && (
+              <div className="section-box" style={{ gap: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>基线 Prompt</span>
+                  <button className="btn btn-sm" onClick={() => copyText(selected.baseline_prompt, '基线 Prompt')}>
+                    <Copy size={12} /> 复制
                   </button>
-                )}
+                </div>
+                <textarea className="textarea" rows={5} readOnly value={selected.baseline_prompt} />
               </div>
-              <textarea
-                className="textarea"
-                rows={7}
-                readOnly
-                value={selected.baseline_prompt || '（暂未在 final-protagonist-prompts.md 中收录独立基线词，可在演进工作台补充）'}
-              />
-            </div>
-          </div>
-        </div>
-
-        <div className="section-box">
-          <div className="section-label">
-            <span>定妆设定表迭代（{sheets.length} 稿）</span>
-            {sheets.length >= 2 && (
-              <button
-                className="btn btn-sm"
-                onClick={() => onOpenLineage(sheets[sheets.length - 1].id, sheets[0].id)}
-              >
-                <Layers size={12} /> 首版 vs 终版对比
-              </button>
             )}
           </div>
-          {loadingAssets ? (
-            <div style={{ color: 'var(--text-muted)' }}>加载中...</div>
-          ) : (
-            <div className="grid-cards">
-              {sheets.map((a) => (
-                <div key={a.id} className="card" onClick={() => onOpenLineage(a.id)} style={{ cursor: 'pointer' }}>
-                  <div className="thumb-wrap">
-                    <img src={a.thumb_url} alt={a.filename} loading="lazy" />
-                    <div className="thumb-badges">
-                      <div className="thumb-badges-group">
-                        {a.status === 'final' && <span className="chip chip-final">定稿</span>}
-                        <span className="chip chip-accent">V{a.version_num}</span>
-                      </div>
-                      <span className="chip">{a.engine}</span>
-                    </div>
-                  </div>
-                  <div className="card-body">
-                    <div className="card-title">{a.filename}</div>
-                    <div className="card-meta">
-                      <span>{a.width}×{a.height}</span>
-                      <span>{a.alias_count} 路径</span>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
 
-        <div className="section-box">
-          <div className="section-label">
-            <span>关联场景壁纸与画风实验（{scenes.length} 张）</span>
-          </div>
-          {scenes.length === 0 ? (
-            <div style={{ color: 'var(--text-dim)', padding: '12px 0' }}>
-              该角色暂未关联场景壁纸，可前往「归集与入库」批量关联或直接拖拽素材到此角色分组。
-            </div>
-          ) : (
-            <div className="grid-cards">
-              {scenes.map((a) => (
-                <div key={a.id} className="card" onClick={() => onOpenLineage(a.id)} style={{ cursor: 'pointer' }}>
-                  <div className="thumb-wrap">
-                    <img src={a.thumb_url} alt={a.filename} loading="lazy" />
-                    <div className="thumb-badges">
-                      <div className="thumb-badges-group">
-                        {a.status === 'final' && <span className="chip chip-final">定稿</span>}
-                        <span className="chip chip-violet">V{a.version_num}</span>
-                        {a.stack_count > 1 && <span className="chip">{a.stack_count}版</span>}
+          {/* Clean Sheet Iterations */}
+          {sheets.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-muted)' }}>
+                定妆设定表（{sheets.length}）
+              </div>
+              <div className="grid-cards">
+                {sheets.map((a) => (
+                  <div key={a.id} className="card" onClick={() => onOpenLineage(a.id)} style={{ cursor: 'pointer', overflow: 'hidden' }}>
+                    <div className="thumb-wrap">
+                      <img src={a.thumb_url} alt={a.filename} loading="lazy" />
+                      <div className="thumb-badges">
+                        <span className="chip chip-accent" style={{ background: 'rgba(10,12,18,0.75)', backdropFilter: 'blur(4px)' }}>
+                          V{a.version_num}
+                        </span>
                       </div>
-                      <span className="chip">{a.engine}</span>
                     </div>
                   </div>
-                  <div className="card-body">
-                    <div className="card-title">{a.filename}</div>
-                    <div className="card-meta">
-                      <span>{a.stack_key || a.folder_name}</span>
-                      <span>{a.has_prompt ? '含 Prompt' : '无 Prompt'}</span>
-                    </div>
-                  </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           )}
+
+          {/* Clean Related Scenes Gallery */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-muted)' }}>
+              关联壁纸与场景（{scenes.length}）
+            </div>
+            {loadingAssets ? (
+              <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>加载中…</div>
+            ) : scenes.length === 0 ? (
+              <div style={{ color: 'var(--text-dim)', fontSize: 12, padding: '8px 0' }}>暂无关联场景图</div>
+            ) : (
+              <div className="grid-cards">
+                {scenes.map((a) => (
+                  <div key={a.id} className="card" onClick={() => onOpenLineage(a.id)} style={{ cursor: 'pointer', overflow: 'hidden' }}>
+                    <div className="thumb-wrap">
+                      <img src={a.thumb_url} alt={a.filename} loading="lazy" />
+                      {a.version_num > 1 && (
+                        <div className="thumb-badges">
+                          <span className="chip chip-violet" style={{ background: 'rgba(10,12,18,0.75)', backdropFilter: 'blur(4px)' }}>
+                            V{a.version_num}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
-      </div>
       </div>
     );
   }
@@ -540,36 +631,29 @@ export const RosterView: React.FC<Props> = ({
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             {renderExpandBtn()}
-            <div>
-              <h2 style={{ margin: 0, fontSize: 17 }}>
-            {viewMode === 'worlds'
-              ? `作品与世界观设定（${worlds.length} 部）`
-              : `原创主角图鉴（${characters.length} 位）`}
-          </h2>
-          <div style={{ color: 'var(--text-muted)', fontSize: 12, marginTop: 2 }}>
-            {viewMode === 'worlds'
-              ? '按作品组织时代背景、生活环境地标、同作品角色群像并排对比与可视化人物关系网'
-              : '点击卡片查看角色视觉档案、所属作品关系网、定妆演进与全部入景壁纸'}
-            </div>
-          </div>
+            <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>
+              {viewMode === 'worlds'
+                ? `作品与世界观（${worlds.length}）`
+                : `角色图鉴（${characters.length}）`}
+            </h2>
           </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <div className="segmented">
-            <button className={viewMode === 'characters' ? 'active' : ''} onClick={() => setViewMode('characters')}>
-              <Users size={13} /> 全部角色 ({characters.length})
-            </button>
-            <button className={viewMode === 'worlds' ? 'active' : ''} onClick={() => setViewMode('worlds')}>
-              <Globe size={13} /> 作品 / 世界观 ({worlds.length})
-            </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div className="segmented">
+              <button className={viewMode === 'characters' ? 'active' : ''} onClick={() => setViewMode('characters')}>
+                <Users size={13} /> 角色
+              </button>
+              <button className={viewMode === 'worlds' ? 'active' : ''} onClick={() => setViewMode('worlds')}>
+                <Globe size={13} /> 世界观
+              </button>
+            </div>
+            {viewMode === 'worlds' && (
+              <button className="btn btn-primary btn-sm" onClick={() => setShowNewWorld((v) => !v)}>
+                <Plus size={13} /> 新建
+              </button>
+            )}
           </div>
-          {viewMode === 'worlds' && (
-            <button className="btn btn-primary btn-sm" onClick={() => setShowNewWorld((v) => !v)}>
-              <Plus size={13} /> 新建作品世界观
-            </button>
-          )}
         </div>
-      </div>
 
       {viewMode === 'worlds' ? (
         <>
@@ -663,58 +747,50 @@ export const RosterView: React.FC<Props> = ({
       ) : (
         <div className="grid-cards">
         {characters.map((c) => (
-          <div key={c.id} className="card" onClick={() => setSelected(c)} style={{ cursor: 'pointer' }}>
+          <div
+            key={c.id}
+            className="card"
+            onClick={() => setSelected(c)}
+            style={{ cursor: 'pointer', overflow: 'hidden' }}
+          >
             <div className="thumb-wrap">
               {c.canonical_thumb ? (
                 <img src={c.canonical_thumb} alt={c.name_zh} loading="lazy" />
               ) : (
-                <div style={{ padding: 36, textAlign: 'center', color: 'var(--text-dim)' }}>待绑定定妆表</div>
+                <div style={{ padding: 36, textAlign: 'center', color: 'var(--text-dim)', fontSize: 12 }}>待绑定</div>
               )}
               <div className="thumb-badges">
-                <span className="chip chip-accent" style={{ background: 'rgba(10,12,18,0.82)', color: '#67e8f9', borderColor: 'rgba(103,232,249,0.45)', backdropFilter: 'blur(4px)' }}>
+                <span
+                  className="mono"
+                  style={{
+                    padding: '2px 6px',
+                    borderRadius: 6,
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    background: 'rgba(10,12,18,0.72)',
+                    color: '#67e8f9',
+                    backdropFilter: 'blur(4px)',
+                  }}
+                >
                   #{c.code}
                 </span>
-                <div className="thumb-badges-group">
-                  <span className="chip" style={{ background: 'rgba(10,12,18,0.82)', color: '#e2e8f0', borderColor: 'rgba(255,255,255,0.2)', backdropFilter: 'blur(4px)' }}>
-                    定妆 {c.sheet_count}
-                  </span>
-                  <span className="chip chip-violet" style={{ background: 'rgba(10,12,18,0.82)', color: '#c4b5fd', borderColor: 'rgba(167,139,250,0.45)', backdropFilter: 'blur(4px)' }}>
-                    场景 {c.wallpaper_count}
-                  </span>
-                </div>
               </div>
             </div>
-            <div className="card-body">
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <div className="card-title">
-                  {c.name_zh} <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>{c.name_en}</span>
-                </div>
-                {c.baseline_prompt && (
-                  <span className="chip chip-final" title="已收录完整基线 Prompt">
-                    <Sparkles size={10} /> Prompt
-                  </span>
-                )}
-              </div>
-              <div style={{ fontSize: 11, color: 'var(--text-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                {c.archetype}
-              </div>
-              <div className="card-meta" style={{ marginTop: 2 }}>
-                <div className="swatch-row">
-                  {c.palette.slice(0, 5).map((hex) => (
-                    <span
-                      key={hex}
-                      className="swatch"
-                      style={{ background: hex }}
-                      title={hex}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        copyText(hex, `色值 ${hex}`);
-                      }}
-                    />
-                  ))}
-                </div>
-                <span>共 {c.total_assets} 图</span>
-              </div>
+            <div
+              style={{
+                padding: '8px 10px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 6,
+              }}
+            >
+              <span style={{ fontSize: 12.5, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {c.name_zh}
+              </span>
+              <span className="mono" style={{ fontSize: 11, color: 'var(--text-dim)', flexShrink: 0 }}>
+                {c.total_assets} 图
+              </span>
             </div>
           </div>
         ))}

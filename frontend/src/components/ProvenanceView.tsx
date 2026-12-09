@@ -6,13 +6,16 @@ import {
   Copy,
   Download,
   FileCheck2,
+  FolderPlus,
   GitBranch,
   Layers,
+  Pencil,
   Search,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
 import { api } from '../api';
+import { ProcessAttachModal } from './ProcessAttachModal';
 import type {
   ProvenanceCharacterDetail,
   ProvenanceCharacterSummary,
@@ -122,8 +125,14 @@ export const ProvenanceView: React.FC<Props> = ({ onOpenLineage, onNotify }) => 
   const [detail, setDetail] = useState<ProvenanceCharacterDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [openPromptIds, setOpenPromptIds] = useState<Record<number, boolean>>({});
+  const [showAttachModal, setShowAttachModal] = useState(false);
+  const [editingAssetId, setEditingAssetId] = useState<number | null>(null);
+  const [editVer, setEditVer] = useState<number>(1);
+  const [editStage, setEditStage] = useState<string>('explore');
+  const [editNote, setEditNote] = useState<string>('');
+  const [savingEdit, setSavingEdit] = useState(false);
 
-  useEffect(() => {
+  const reloadAll = () => {
     setLoading(true);
     setErrorMsg(null);
     Promise.all([
@@ -140,23 +149,58 @@ export const ProvenanceView: React.FC<Props> = ({ onOpenLineage, onNotify }) => 
         setErrorMsg(e.message || '当前后端尚未合入 /api/provenance 数据层接口');
       })
       .finally(() => setLoading(false));
-  }, []);
+  };
 
-  useEffect(() => {
-    if (selectedCharId === null) {
-      setDetail(null);
-      return;
-    }
+  const reloadDetail = (cid: number) => {
     setLoadingDetail(true);
     api
-      .getProvenanceCharacterDetail(selectedCharId)
+      .getProvenanceCharacterDetail(cid)
       .then((d) => {
         setDetail(d);
         setOpenPromptIds({});
       })
       .catch((e: any) => onNotify(`加载角色过程档案失败: ${e.message}`))
       .finally(() => setLoadingDetail(false));
+  };
+
+  useEffect(() => {
+    reloadAll();
+  }, []);
+
+  useEffect(() => {
+    if (selectedCharId === null) {
+      setDetail(null);
+      setEditingAssetId(null);
+      return;
+    }
+    reloadDetail(selectedCharId);
   }, [selectedCharId]);
+
+  const startEditEntry = (e: { asset_id: number; version_num: number; stage: string; iteration_note: string }) => {
+    setEditingAssetId(e.asset_id);
+    setEditVer(e.version_num || 1);
+    setEditStage(e.stage || 'explore');
+    setEditNote(e.iteration_note || '');
+  };
+
+  const saveEditEntry = async (assetId: number) => {
+    setSavingEdit(true);
+    try {
+      await api.updateProvenanceEntry(assetId, {
+        version_num: Math.max(1, Number(editVer) || 1),
+        stage: editStage,
+        iteration_note: editNote,
+      });
+      setEditingAssetId(null);
+      onNotify(`已更新资产 #${assetId} 为 V${Math.max(1, Number(editVer) || 1)}`);
+      if (selectedCharId !== null) reloadDetail(selectedCharId);
+      reloadAll();
+    } catch (err: any) {
+      onNotify(`保存失败: ${err.message}`);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
 
   const copyText = (text: string, label: string) => {
     navigator.clipboard?.writeText(text);
@@ -231,15 +275,38 @@ export const ProvenanceView: React.FC<Props> = ({ onOpenLineage, onNotify }) => 
               </>
             )}
           </div>
-          <a
-            href={`/api/provenance/characters/${selectedCharId}/export`}
-            download
-            className="btn btn-primary btn-sm"
-            style={{ textDecoration: 'none' }}
-          >
-            <Download size={13} /> 导出本角色证明档案 (HTML)
-          </a>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button
+              className="btn btn-sm"
+              style={{ borderColor: 'rgba(103, 232, 249, 0.5)', color: 'var(--accent)' }}
+              onClick={() => setShowAttachModal(true)}
+            >
+              <FolderPlus size={13} /> 拖入 / 添加过程稿
+            </button>
+            <a
+              href={`/api/provenance/characters/${selectedCharId}/export`}
+              download
+              className="btn btn-primary btn-sm"
+              style={{ textDecoration: 'none' }}
+            >
+              <Download size={13} /> 导出本角色证明档案 (HTML)
+            </a>
+          </div>
         </div>
+
+        {showAttachModal && detail && (
+          <ProcessAttachModal
+            characterId={selectedCharId}
+            characterLabel={`#${detail.summary.code} ${detail.summary.name_zh}`}
+            canonicalAssetId={detail.summary.canonical_asset_id}
+            onClose={() => setShowAttachModal(false)}
+            onAttached={() => {
+              reloadDetail(selectedCharId);
+              reloadAll();
+            }}
+            onNotify={onNotify}
+          />
+        )}
 
         {loadingDetail || !detail ? (
           <div style={{ color: 'var(--text-muted)' }}>加载角色明细中…</div>
@@ -387,8 +454,18 @@ export const ProvenanceView: React.FC<Props> = ({ onOpenLineage, onNotify }) => 
                             </td>
                             <td style={{ padding: '8px' }}>
                               <div>{e.session_title || e.folder_name}</div>
-                              <div style={{ fontSize: 10.5, color: 'var(--text-dim)', marginTop: 2 }}>
-                                {e.asset_type} · {e.engine} · V{e.version_num}
+                              <div style={{ fontSize: 10.5, color: 'var(--text-dim)', marginTop: 2, display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <span>{e.asset_type} · {e.engine} · <b style={{ color: 'var(--accent)' }}>V{e.version_num}</b></span>
+                                <button
+                                  className="icon-btn"
+                                  style={{ width: 18, height: 18 }}
+                                  title="修改第几版 / 阶段 / 过程备注"
+                                  onClick={() =>
+                                    editingAssetId === e.asset_id ? setEditingAssetId(null) : startEditEntry(e)
+                                  }
+                                >
+                                  <Pencil size={10} />
+                                </button>
                               </div>
                             </td>
                             <td style={{ padding: '8px' }}>
@@ -456,6 +533,62 @@ export const ProvenanceView: React.FC<Props> = ({ onOpenLineage, onNotify }) => 
                               </div>
                             </td>
                           </tr>
+                          {editingAssetId === e.asset_id && (
+                            <tr style={{ background: 'rgba(103, 232, 249, 0.06)', borderBottom: '1px solid var(--border)' }}>
+                              <td colSpan={6} style={{ padding: '8px 12px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5 }}>
+                                  <span style={{ color: 'var(--accent)', fontWeight: 600 }}>编辑过程稿 #{e.asset_id}：</span>
+                                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                    第几版 V
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      className="input mono"
+                                      value={editVer}
+                                      onChange={(ev) => setEditVer(Math.max(1, parseInt(ev.target.value, 10) || 1))}
+                                      style={{ width: 52, padding: '2px 6px', fontSize: 11.5 }}
+                                    />
+                                  </label>
+                                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                    阶段
+                                    <select
+                                      className="select"
+                                      value={editStage}
+                                      onChange={(ev) => setEditStage(ev.target.value)}
+                                      style={{ padding: '2px 6px', fontSize: 11.5 }}
+                                    >
+                                      <option value="explore">探索稿</option>
+                                      <option value="candidate">候选稿</option>
+                                      <option value="selected">入选稿</option>
+                                      <option value="discarded">淘汰稿</option>
+                                    </select>
+                                  </label>
+                                  <input
+                                    className="input"
+                                    placeholder="真实过程备注（留空则显示上游未提供）"
+                                    value={editNote}
+                                    onChange={(ev) => setEditNote(ev.target.value)}
+                                    style={{ flex: 1, minWidth: 200, padding: '2px 8px', fontSize: 11.5 }}
+                                  />
+                                  <button
+                                    className="btn btn-primary btn-sm"
+                                    style={{ padding: '2px 10px', fontSize: 11 }}
+                                    disabled={savingEdit}
+                                    onClick={() => saveEditEntry(e.asset_id)}
+                                  >
+                                    {savingEdit ? '保存中…' : '保存'}
+                                  </button>
+                                  <button
+                                    className="btn btn-sm"
+                                    style={{ padding: '2px 8px', fontSize: 11 }}
+                                    onClick={() => setEditingAssetId(null)}
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
                           {isOpen && e.prompts.length > 0 && (
                             <tr style={{ background: 'rgba(103,232,249,0.04)' }}>
                               <td colSpan={6} style={{ padding: '8px 14px' }}>
@@ -585,15 +718,32 @@ export const ProvenanceView: React.FC<Props> = ({ onOpenLineage, onNotify }) => 
             所有统计均来自库内可查证字段（提示词记录、谱系边、文件时间戳与 SHA-256 指纹），生成时间：{overview.generated_at}
           </div>
         </div>
-        <a
-          href="/api/provenance/export"
-          download
-          className="btn btn-primary btn-sm"
-          style={{ textDecoration: 'none' }}
-        >
-          <Download size={13} /> 导出全库证明档案 (HTML)
-        </a>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button
+            className="btn btn-sm"
+            style={{ borderColor: 'rgba(103, 232, 249, 0.5)', color: 'var(--accent)' }}
+            onClick={() => setShowAttachModal(true)}
+          >
+            <FolderPlus size={13} /> 拖入 / 添加过程稿
+          </button>
+          <a
+            href="/api/provenance/export"
+            download
+            className="btn btn-primary btn-sm"
+            style={{ textDecoration: 'none' }}
+          >
+            <Download size={13} /> 导出全库证明档案 (HTML)
+          </a>
+        </div>
       </div>
+
+      {showAttachModal && selectedCharId === null && (
+        <ProcessAttachModal
+          onClose={() => setShowAttachModal(false)}
+          onAttached={() => reloadAll()}
+          onNotify={onNotify}
+        />
+      )}
 
       {/* Top 4 KPI Cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 12 }}>

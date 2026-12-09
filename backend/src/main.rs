@@ -220,6 +220,35 @@ async fn api_provenance_backfill() -> Response {
     }
 }
 
+async fn api_provenance_attach(Json(req): Json<provenance::AttachProcessReq>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        provenance::attach_process_entries(&conn, &req)
+    })
+    .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_provenance_update_entry(
+    AxumPath(asset_id): AxumPath<i64>,
+    Json(req): Json<provenance::UpdateProcessEntryReq>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        provenance::update_process_entry(&conn, asset_id, &req)
+    })
+    .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct AssetsQuery {
     q: Option<String>,
@@ -2481,6 +2510,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/provenance/export", get(api_provenance_export))
         .route("/api/provenance/backfill", post(api_provenance_backfill))
+        .route("/api/provenance/attach", post(api_provenance_attach))
+        .route("/api/provenance/entries/{id}", patch(api_provenance_update_entry))
         .route("/media/thumb/{name}", get(media_thumb))
         .route("/media/raw/{id}", get(media_raw))
         .layer(middleware::from_fn(local_origin_guard))

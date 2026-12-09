@@ -76,6 +76,50 @@ export const api = {
   getProvenanceSessions: () => request<ProvenanceSession[]>('/api/provenance/sessions'),
   getProvenanceCharacters: () => request<ProvenanceCharacterSummary[]>('/api/provenance/characters'),
   getProvenanceCharacterDetail: (id: number) => request<ProvenanceCharacterDetail>(`/api/provenance/characters/${id}`),
+  attachProvenanceEntries: (body: {
+    character_id?: number;
+    stack_key?: string;
+    target_asset_id?: number;
+    auto_chain_lineage?: boolean;
+    items: Array<{
+      asset_id?: number;
+      path?: string;
+      version_num?: number;
+      stage?: string;
+      iteration_note?: string;
+      prompt_text?: string;
+      model_name?: string;
+    }>;
+  }) =>
+    request<{
+      attached_count: number;
+      lineage_created: number;
+      stack_key: string;
+      asset_ids: number[];
+      warnings: string[];
+    }>('/api/provenance/attach', { method: 'POST', body: JSON.stringify(body) }),
+  updateProvenanceEntry: (
+    assetId: number,
+    body: {
+      version_num?: number;
+      stack_key?: string;
+      stage?: string;
+      iteration_note?: string;
+      prompt_text?: string;
+      model_name?: string;
+    }
+  ) =>
+    request<{
+      ok: boolean;
+      asset_id: number;
+      version_num: number;
+      stage: string;
+      stage_label: string;
+      evidence: string;
+      evidence_label: string;
+      iteration_note: string;
+      selected_reason: string;
+    }>(`/api/provenance/entries/${assetId}`, { method: 'PATCH', body: JSON.stringify(body) }),
   getTags: () => request<TagItem[]>('/api/tags'),
   createTag: (name: string, color?: string, group_name?: string) =>
     request<{ ok: boolean; id: number; name: string }>('/api/tags', {

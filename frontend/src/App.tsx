@@ -150,6 +150,13 @@ export default function App() {
       async (paths) => {
         const list = paths.filter((p) => typeof p === 'string' && p.trim().length > 0);
         if (!list.length) return;
+        // 允许当前打开的子视图（如过程稿拖拽归档弹窗）优先接管原生拖入路径
+        const dropEv = new CustomEvent('studio:native-drop', {
+          detail: { paths: list },
+          cancelable: true,
+        });
+        window.dispatchEvent(dropEv);
+        if (dropEv.defaultPrevented) return;
         try {
           const res = await api.importFiles(list);
           const parts: string[] = [];

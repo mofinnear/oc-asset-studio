@@ -1185,3 +1185,485 @@ pub fn library_overview(conn: &Connection) -> Result<serde_json::Value> {
         "generated_at": now_iso(),
     }))
 }
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AttachProcessItem {
+    pub asset_id: Option<i64>,
+    pub path: Option<String>,
+    pub version_num: Option<i64>,
+    pub stage: Option<String>,
+    pub iteration_note: Option<String>,
+    pub prompt_text: Option<String>,
+    pub model_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AttachProcessReq {
+    pub character_id: Option<i64>,
+    pub stack_key: Option<String>,
+    pub target_asset_id: Option<i64>,
+    pub auto_chain_lineage: Option<bool>,
+    pub items: Vec<AttachProcessItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AttachProcessResult {
+    pub attached_count: usize,
+    pub lineage_created: usize,
+    pub stack_key: String,
+    pub asset_ids: Vec<i64>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateProcessEntryReq {
+    pub version_num: Option<i64>,
+    pub stack_key: Option<String>,
+    pub stage: Option<String>,
+    pub iteration_note: Option<String>,
+    pub prompt_text: Option<String>,
+    pub model_name: Option<String>,
+}
+
+fn normalize_stage(raw: Option<&str>) -> &'static str {
+    match raw.unwrap_or("").trim().to_lowercase().as_str() {
+        "selected" | "final" => STAGE_SELECTED,
+        "candidate" => STAGE_CANDIDATE,
+        "discarded" | "rejected" => STAGE_DISCARDED,
+        _ => STAGE_EXPLORE,
+    }
+}
+
+fn recompute_evidence_level(conn: &Connection, asset_id: i64, iteration_note: &str) -> &'static str {
+    let (sha, version_num): (String, i64) = conn
+        .query_row(
+            "SELECT COALESCE(sha256,''), COALESCE(version_num,1) FROM assets WHERE id = ?1",
+            [asset_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or_else(|_| (String::new(), 1));
+    let pcount: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM prompt_records WHERE asset_id = ?1",
+            [asset_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let lcount: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM lineage_edges WHERE parent_asset_id = ?1 OR child_asset_id = ?1",
+            [asset_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if pcount > 0 && lcount > 0 && !sha.trim().is_empty() && version_num >= 1 {
+        EVIDENCE_FULL
+    } else if pcount > 0 || lcount > 0 || version_num > 1 || !iteration_note.trim().is_empty() {
+        EVIDENCE_PARTIAL
+    } else {
+        EVIDENCE_NONE
+    }
+}
+
+/// 人工拖拽 / 选择过程稿并设置版本号、阶段、备注，自动串联 V1→V2→V3 演进链。
+pub fn attach_process_entries(
+    conn: &Connection,
+    req: &AttachProcessReq,
+) -> Result<AttachProcessResult> {
+    ensure_schema(conn)?;
+    if req.items.is_empty() {
+        return Err(anyhow::anyhow!("请至少提供 1 张过程稿"));
+    }
+
+    let now = now_iso();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 1. 若部分条目传了本地磁盘路径（非 asset_id），先走 drag_import::import_paths 幂等入库
+    let mut path_to_id: HashMap<String, i64> = HashMap::new();
+    let raw_paths: Vec<String> = req
+        .items
+        .iter()
+        .filter(|it| it.asset_id.is_none())
+        .filter_map(|it| it.path.as_ref().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !raw_paths.is_empty() {
+        let summary = crate::drag_import::import_paths(&raw_paths)?;
+        for item in &summary.items {
+            if let Some(aid) = item.asset_id {
+                path_to_id.insert(item.path.clone(), aid);
+                if let Ok(canon) = std::fs::canonicalize(&item.path) {
+                    path_to_id.insert(canon.to_string_lossy().to_string(), aid);
+                }
+            } else if !item.reason.is_empty() {
+                warnings.push(format!("{}: {}", item.path, item.reason));
+            }
+        }
+    }
+
+    // 2. 决定本组过程稿的统一 stack_key
+    let stack_key = if let Some(ref sk) = req.stack_key {
+        let trimmed = sk.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            format!("manual-process-{}", chrono::Utc::now().timestamp())
+        }
+    } else if let Some(tid) = req.target_asset_id {
+        let existing_sk: String = conn
+            .query_row("SELECT COALESCE(stack_key,'') FROM assets WHERE id = ?1", [tid], |r| r.get(0))
+            .unwrap_or_default();
+        if !existing_sk.trim().is_empty() {
+            existing_sk
+        } else {
+            format!("manual-stack-asset-{}", tid)
+        }
+    } else if let Some(cid) = req.character_id {
+        format!("manual-stack-char-{}-{}", cid, chrono::Utc::now().format("%Y%m%d%H%M%S"))
+    } else {
+        format!("manual-stack-{}", chrono::Utc::now().format("%Y%m%d%H%M%S"))
+    };
+
+    // 3. 确保存在一个“人工过程稿归档”批次 session（方便批次时间线展示）
+    let manual_slug = "manual-process-archive";
+    conn.execute(
+        "INSERT OR IGNORE INTO creation_sessions (slug, title, batch_dir, world_line_code, scope, tool_chain, started_at, ended_at, notes, created_at)
+         VALUES (?1, '人工拖拽与版本归档', '手工登记（保留原文件绝对路径）', '', '人工归档过程稿', 'manual-ui', ?2, ?2, '用户在 OC Asset Studio 中手动拖入并标注版本号/阶段的过程稿记录。', ?2)",
+        params![manual_slug, now],
+    )?;
+    let manual_session_id: i64 = conn.query_row(
+        "SELECT id FROM creation_sessions WHERE slug = ?1",
+        params![manual_slug],
+        |r| r.get(0),
+    )?;
+
+    // 4. 逐条写入 assets(version_num/stack_key)、asset_characters、prompt_records、asset_process
+    let mut resolved: Vec<(i64, i64, String, String)> = Vec::new(); // (asset_id, version_num, stage, note)
+    for (idx, it) in req.items.iter().enumerate() {
+        let aid = if let Some(id) = it.asset_id {
+            let exists: bool = conn
+                .query_row("SELECT 1 FROM assets WHERE id = ?1", [id], |_| Ok(true))
+                .unwrap_or(false);
+            if !exists {
+                warnings.push(format!("资产 #{} 不存在，已跳过", id));
+                continue;
+            }
+            id
+        } else if let Some(ref p) = it.path {
+            let p_trim = p.trim();
+            if let Some(&id) = path_to_id.get(p_trim) {
+                id
+            } else if let Ok(canon) = std::fs::canonicalize(p_trim) {
+                if let Some(&id) = path_to_id.get(&canon.to_string_lossy().to_string()) {
+                    id
+                } else {
+                    warnings.push(format!("路径未能入库: {}", p_trim));
+                    continue;
+                }
+            } else {
+                warnings.push(format!("路径未能入库: {}", p_trim));
+                continue;
+            }
+        } else {
+            continue;
+        };
+
+        let ver = it.version_num.unwrap_or((idx as i64) + 1).max(1);
+        let stage = normalize_stage(it.stage.as_deref()).to_string();
+        let note = it.iteration_note.as_deref().unwrap_or("").trim().to_string();
+
+        conn.execute(
+            "UPDATE assets SET version_num = ?1, stack_key = ?2, manual_locked = 1, updated_at = ?3 WHERE id = ?4",
+            params![ver, stack_key, now, aid],
+        )?;
+
+        if let Some(cid) = req.character_id {
+            conn.execute(
+                "INSERT OR IGNORE INTO asset_characters (asset_id, character_id, role) VALUES (?1, ?2, 'protagonist')",
+                params![aid, cid],
+            )?;
+        }
+
+        if let Some(ref pt) = it.prompt_text {
+            let pt_trim = pt.trim();
+            if !pt_trim.is_empty() {
+                let model = it.model_name.as_deref().unwrap_or("").trim();
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT 1 FROM prompt_records WHERE asset_id = ?1 AND prompt_text = ?2",
+                        params![aid, pt_trim],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false);
+                if !exists {
+                    conn.execute(
+                        "INSERT INTO prompt_records (asset_id, prompt_text, negative_prompt, model_name, seed, params_json, source_doc, created_at)
+                         VALUES (?1, ?2, '', ?3, '', '{}', 'manual-ui', ?4)",
+                        params![aid, pt_trim, model, now],
+                    )?;
+                }
+            }
+        }
+
+        resolved.push((aid, ver, stage, note));
+    }
+
+    // 5. 自动串联 V1 -> V2 -> V3 演进谱系边（若启用）
+    let mut lineage_created = 0usize;
+    if req.auto_chain_lineage.unwrap_or(true) && !resolved.is_empty() {
+        let mut chain: Vec<(i64, i64)> = resolved.iter().map(|(id, ver, _, _)| (*ver, *id)).collect();
+        chain.sort_by_key(|(ver, id)| (*ver, *id));
+        chain.dedup_by_key(|(_, id)| *id);
+        for w in chain.windows(2) {
+            let (v_prev, p_id) = w[0];
+            let (v_next, c_id) = w[1];
+            if p_id != c_id {
+                let edge_note = format!("人工过程稿版本链 V{} → V{}", v_prev, v_next);
+                lineage_created += conn.execute(
+                    "INSERT OR IGNORE INTO lineage_edges (parent_asset_id, child_asset_id, relation_type, note, created_at)
+                     VALUES (?1, ?2, 'evolved_from', ?3, ?4)",
+                    params![p_id, c_id, edge_note, now],
+                )?;
+            }
+        }
+        // 若指定了目标定稿资产且不在本批内，将本批最高版本连到目标定稿
+        if let Some(tid) = req.target_asset_id {
+            if !chain.iter().any(|(_, id)| *id == tid) {
+                if let Some(&(v_last, last_id)) = chain.last() {
+                    if last_id != tid {
+                        let edge_note = format!("过程稿 V{} 演进至定稿", v_last);
+                        lineage_created += conn.execute(
+                            "INSERT OR IGNORE INTO lineage_edges (parent_asset_id, child_asset_id, relation_type, note, created_at)
+                             VALUES (?1, ?2, 'evolved_from', ?3, ?4)",
+                            params![last_id, tid, edge_note, now],
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. 写入/更新 asset_process 并按真实可查证字段重算证据等级
+    let mut asset_ids = Vec::with_capacity(resolved.len());
+    for (aid, ver, stage, note) in &resolved {
+        let evidence = recompute_evidence_level(conn, *aid, note);
+        let reason = format!("人工归档过程稿（V{} · {}）", ver, stage_label(stage));
+        conn.execute(
+            "INSERT INTO asset_process (asset_id, session_id, stage, evidence, iteration_note, selected_reason, recorded_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(asset_id) DO UPDATE SET
+               session_id = COALESCE(asset_process.session_id, excluded.session_id),
+               stage = excluded.stage,
+               evidence = excluded.evidence,
+               iteration_note = excluded.iteration_note,
+               selected_reason = excluded.selected_reason,
+               updated_at = excluded.updated_at",
+            params![aid, manual_session_id, stage, evidence, note, reason, now],
+        )?;
+        asset_ids.push(*aid);
+    }
+
+    Ok(AttachProcessResult {
+        attached_count: asset_ids.len(),
+        lineage_created,
+        stack_key,
+        asset_ids,
+        warnings,
+    })
+}
+
+/// 在过程稿明细表里内联修改单条资产的版本号（第几版）、阶段与过程备注，并重算证据等级。
+pub fn update_process_entry(
+    conn: &Connection,
+    asset_id: i64,
+    req: &UpdateProcessEntryReq,
+) -> Result<serde_json::Value> {
+    ensure_schema(conn)?;
+    let exists: bool = conn
+        .query_row("SELECT 1 FROM assets WHERE id = ?1", [asset_id], |_| Ok(true))
+        .unwrap_or(false);
+    if !exists {
+        return Err(anyhow::anyhow!("资产 #{} 不存在", asset_id));
+    }
+
+    let now = now_iso();
+    if let Some(v) = req.version_num {
+        conn.execute(
+            "UPDATE assets SET version_num = ?1, manual_locked = 1, updated_at = ?2 WHERE id = ?3",
+            params![v.max(1), now, asset_id],
+        )?;
+    }
+    if let Some(ref sk) = req.stack_key {
+        let trimmed = sk.trim();
+        if !trimmed.is_empty() {
+            conn.execute(
+                "UPDATE assets SET stack_key = ?1, manual_locked = 1, updated_at = ?2 WHERE id = ?3",
+                params![trimmed, now, asset_id],
+            )?;
+        }
+    }
+    if let Some(ref pt) = req.prompt_text {
+        let pt_trim = pt.trim();
+        if !pt_trim.is_empty() {
+            let model = req.model_name.as_deref().unwrap_or("").trim();
+            let p_exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM prompt_records WHERE asset_id = ?1 AND prompt_text = ?2",
+                    params![asset_id, pt_trim],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            if !p_exists {
+                conn.execute(
+                    "INSERT INTO prompt_records (asset_id, prompt_text, negative_prompt, model_name, seed, params_json, source_doc, created_at)
+                     VALUES (?1, ?2, '', ?3, '', '{}', 'manual-ui', ?4)",
+                    params![asset_id, pt_trim, model, now],
+                )?;
+            }
+        }
+    }
+
+    let (cur_stage, cur_note, cur_reason): (String, String, String) = conn
+        .query_row(
+            "SELECT stage, iteration_note, selected_reason FROM asset_process WHERE asset_id = ?1",
+            [asset_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap_or_else(|_| (STAGE_EXPLORE.to_string(), String::new(), String::new()));
+
+    let new_stage = match req.stage.as_deref() {
+        Some(s) => normalize_stage(Some(s)).to_string(),
+        None => cur_stage,
+    };
+    let new_note = match req.iteration_note.as_deref() {
+        Some(n) => n.trim().to_string(),
+        None => cur_note,
+    };
+    let cur_ver: i64 = conn
+        .query_row("SELECT COALESCE(version_num, 1) FROM assets WHERE id = ?1", [asset_id], |r| r.get(0))
+        .unwrap_or(1);
+    let new_reason = if req.stage.is_some() || req.version_num.is_some() {
+        format!("人工调整版本/阶段（V{} · {}）", cur_ver, stage_label(&new_stage))
+    } else if !cur_reason.is_empty() {
+        cur_reason
+    } else {
+        format!("人工归档过程稿（V{} · {}）", cur_ver, stage_label(&new_stage))
+    };
+    let evidence = recompute_evidence_level(conn, asset_id, &new_note);
+
+    conn.execute(
+        "INSERT INTO asset_process (asset_id, session_id, stage, evidence, iteration_note, selected_reason, recorded_at, updated_at)
+         VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?6)
+         ON CONFLICT(asset_id) DO UPDATE SET
+           stage = excluded.stage,
+           evidence = excluded.evidence,
+           iteration_note = excluded.iteration_note,
+           selected_reason = excluded.selected_reason,
+           updated_at = excluded.updated_at",
+        params![asset_id, new_stage, evidence, new_note, new_reason, now],
+    )?;
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "asset_id": asset_id,
+        "version_num": cur_ver,
+        "stage": new_stage,
+        "stage_label": stage_label(&new_stage),
+        "evidence": evidence,
+        "evidence_label": evidence_label(evidence),
+        "iteration_note": new_note,
+        "selected_reason": new_reason,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_attach_and_update_process_entries_and_chain_lineage() {
+        let conn = Connection::open_in_memory().expect("open mem db");
+        crate::db::init_db_on_conn(&conn).expect("init db");
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO characters (id, code, slug, name_zh, name_en, created_at, updated_at)
+             VALUES (1, '01', 'nagi', '苍井 凪', 'Nagi', ?1, ?1)",
+            params![now],
+        ).unwrap();
+        for i in 1..=3 {
+            conn.execute(
+                "INSERT INTO assets (id, sha256, primary_path, filename, folder_name, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'drafts', ?5, ?5)",
+                params![i, format!("sha_{:060}", i), format!("/tmp/draft_v{}.png", i), format!("draft_v{}.png", i), now],
+            ).unwrap();
+        }
+
+        let res = attach_process_entries(
+            &conn,
+            &AttachProcessReq {
+                character_id: Some(1),
+                stack_key: Some("nagi-seaside".to_string()),
+                target_asset_id: None,
+                auto_chain_lineage: Some(true),
+                items: vec![
+                    AttachProcessItem {
+                        asset_id: Some(1),
+                        path: None,
+                        version_num: Some(1),
+                        stage: Some("explore".to_string()),
+                        iteration_note: Some("初版构图".to_string()),
+                        prompt_text: Some("seaside girl v1".to_string()),
+                        model_name: Some("niji-6".to_string()),
+                    },
+                    AttachProcessItem {
+                        asset_id: Some(2),
+                        path: None,
+                        version_num: Some(2),
+                        stage: Some("candidate".to_string()),
+                        iteration_note: None,
+                        prompt_text: None,
+                        model_name: None,
+                    },
+                    AttachProcessItem {
+                        asset_id: Some(3),
+                        path: None,
+                        version_num: Some(3),
+                        stage: Some("selected".to_string()),
+                        iteration_note: Some("最终定稿".to_string()),
+                        prompt_text: None,
+                        model_name: None,
+                    },
+                ],
+            },
+        )
+        .expect("attach");
+
+        assert_eq!(res.attached_count, 3);
+        assert_eq!(res.lineage_created, 2);
+
+        // V1 has prompt + lineage + sha256 + version_num >= 1 => evidence == full
+        let ev1: String = conn.query_row("SELECT evidence FROM asset_process WHERE asset_id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(ev1, "full");
+        // V2 has lineage + version_num=2 (no prompt) => evidence == partial
+        let ev2: String = conn.query_row("SELECT evidence FROM asset_process WHERE asset_id = 2", [], |r| r.get(0)).unwrap();
+        assert_eq!(ev2, "partial");
+
+        // Update V2 -> V4 with note
+        let upd = update_process_entry(
+            &conn,
+            2,
+            &UpdateProcessEntryReq {
+                version_num: Some(4),
+                stack_key: None,
+                stage: Some("selected".to_string()),
+                iteration_note: Some("二次精修".to_string()),
+                prompt_text: None,
+                model_name: None,
+            },
+        )
+        .expect("update");
+        assert_eq!(upd["version_num"], 4);
+        assert_eq!(upd["stage"], "selected");
+        assert_eq!(upd["iteration_note"], "二次精修");
+    }
+}

@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Columns,
   Copy,
+  FolderPlus,
   Image as ImageIcon,
   Link2,
   PanelRightClose,
@@ -20,6 +21,7 @@ import {
 import { api } from '../api';
 import { notifyAssetsChanged } from '../dragdrop';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu';
+import { ProcessAttachModal } from './ProcessAttachModal';
 import type { AssetDetail, AssetItem, LineageGraph } from '../types';
 
 const COMPARE_STORAGE_KEY = 'studio.lineage.compareEnabled';
@@ -139,6 +141,7 @@ export const LineageWorkbench: React.FC<Props> = ({
   });
   const [showAddLink, setShowAddLink] = useState(false);
   const [showAddPrompt, setShowAddPrompt] = useState(false);
+  const [showVersionModal, setShowVersionModal] = useState(false);
 
   const toggleInspector = (next: boolean) => {
     setInspectorOpen(next);
@@ -432,80 +435,10 @@ export const LineageWorkbench: React.FC<Props> = ({
     pointerEvents: 'none' as const,
   };
 
-  const sheetNodes = (graph?.nodes || []).filter((n) => n.asset_type === 'sheet');
-  const otherNodes = (graph?.nodes || []).filter((n) => n.asset_type !== 'sheet');
-
   return (
     <div className="workbench-layout">
       <div className="workbench-main">
-        {/* Top Lineage DAG Strip (only shown in A/B compare mode) */}
-        {compareEnabled && (
-        <div className="lineage-strip">
-          <div className="section-label" style={{ marginBottom: 8 }}>
-            <span>
-              演进血缘图谱（共 {graph?.nodes.length || 1} 节点 · {graph?.edges.length || 0} 条边 · 点击节点设为 A/B 对比）
-            </span>
-            <span className="mono" style={{ color: 'var(--accent)' }}>
-              当前焦点 #{detail.asset.id} · {detail.asset.stack_key || detail.asset.filename}
-            </span>
-          </div>
-
-          <div className="dag-flow">
-            {[...sheetNodes, ...otherNodes].map((node) => {
-              const isFocus = node.id === focusAssetId;
-              const isA = node.id === leftId;
-              const isB = node.id === rightId;
-              return (
-                <div key={node.id} className={`dag-node ${isFocus ? 'focus' : ''}`}>
-                  <img
-                    src={node.thumb_url}
-                    alt={node.filename}
-                    onClick={() => onSelectFocus(node.id)}
-                    style={{ cursor: 'pointer' }}
-                  />
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div
-                      style={{
-                        fontSize: 11,
-                        fontWeight: 600,
-                        whiteSpace: 'nowrap',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        cursor: 'pointer',
-                      }}
-                      title={node.filename}
-                      onClick={() => onSelectFocus(node.id)}
-                    >
-                      {node.filename}
-                    </div>
-                    <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center' }}>
-                      <span className="chip" style={{ padding: '1px 5px', fontSize: 10 }}>
-                        {node.asset_type === 'sheet' ? '定妆' : `V${node.version_num}`}
-                      </span>
-                      <button
-                        className={`btn btn-sm ${isA ? 'btn-primary' : ''}`}
-                        style={{ padding: '1px 5px', fontSize: 10 }}
-                        onClick={() => setLeftId(node.id)}
-                      >
-                        A
-                      </button>
-                      <button
-                        className={`btn btn-sm ${isB ? 'btn-primary' : ''}`}
-                        style={{ padding: '1px 5px', fontSize: 10 }}
-                        onClick={() => setRightId(node.id)}
-                      >
-                        B
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-        )}
-
-        {/* Compare Viewport */}
+        {/* Compare Viewport (full height without top lineage strip) */}
         <div className="compare-stage">
           <div className="compare-toolbar">
             <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -671,6 +604,14 @@ export const LineageWorkbench: React.FC<Props> = ({
       {/* Right Inspector (collapsible, plain Chinese labels) */}
       {inspectorOpen && (
       <aside className="inspector-pane">
+        <button
+          className="btn btn-primary"
+          onClick={() => setShowVersionModal(true)}
+          title="打开专属拖拽窗口，批量拖入过程稿并设置 V1/V2/V3 版本号"
+        >
+          <FolderPlus size={14} /> 拖入过程稿并设置版本（V1/V2…）
+        </button>
+
         <div className="section-box">
           <div className="section-label">
             <span>参考图与上一版（{detail.parents.length}）</span>
@@ -852,6 +793,22 @@ export const LineageWorkbench: React.FC<Props> = ({
           <Copy size={13} /> 复制上下文给 AI 继续改图
         </button>
       </aside>
+      )}
+      {showVersionModal && detail && (
+        <ProcessAttachModal
+          characterId={detail.asset.characters?.[0]?.id}
+          characterLabel={
+            detail.asset.characters?.[0]
+              ? `#${detail.asset.characters[0].code} ${detail.asset.characters[0].name_zh}`
+              : detail.asset.filename
+          }
+          canonicalAssetId={detail.asset.id}
+          onClose={() => setShowVersionModal(false)}
+          onAttached={() => {
+            if (focusAssetId) loadAll(focusAssetId);
+          }}
+          onNotify={onNotify}
+        />
       )}
       {ctxMenu && (
         <ContextMenu

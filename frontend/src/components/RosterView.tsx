@@ -285,7 +285,7 @@ export const RosterView: React.FC<Props> = ({
 
   if (activeWorldId !== null && !selected) {
     return (
-      <div style={{ display: 'flex', height: '100%', minHeight: 0, overflow: 'hidden' }}>
+      <div style={{ display: 'flex', flex: 1, width: '100%', minWidth: 0, height: '100%', minHeight: 0, overflow: 'hidden' }}>
         {renderSidebar()}
         <div style={{ flex: 1, minWidth: 0, height: '100%', overflow: 'hidden' }}>
           <WorldDetailView
@@ -312,7 +312,7 @@ export const RosterView: React.FC<Props> = ({
     const scenes = uniqueAssets.filter((a) => a.asset_type !== 'sheet');
 
     return (
-      <div style={{ display: 'flex', height: '100%', minHeight: 0, overflow: 'hidden' }}>
+      <div style={{ display: 'flex', flex: 1, width: '100%', minWidth: 0, height: '100%', minHeight: 0, overflow: 'hidden' }}>
         {renderSidebar()}
         <div
           className="scroll-area"
@@ -625,7 +625,7 @@ export const RosterView: React.FC<Props> = ({
   }
 
   return (
-    <div style={{ display: 'flex', height: '100%', minHeight: 0, overflow: 'hidden' }}>
+    <div style={{ display: 'flex', flex: 1, width: '100%', minWidth: 0, height: '100%', minHeight: 0, overflow: 'hidden' }}>
       {renderSidebar()}
       <div className="scroll-area" style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>

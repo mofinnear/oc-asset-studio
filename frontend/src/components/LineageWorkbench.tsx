@@ -14,6 +14,8 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api } from '../api';
+import { notifyAssetsChanged } from '../dragdrop';
+import { ContextMenu, type ContextMenuItem } from './ContextMenu';
 import type { AssetDetail, AssetItem, LineageGraph } from '../types';
 
 const COMPARE_STORAGE_KEY = 'studio.lineage.compareEnabled';
@@ -122,6 +124,19 @@ export const LineageWorkbench: React.FC<Props> = ({
   const [edgeTargetId, setEdgeTargetId] = useState('');
   const [edgeRel, setEdgeRel] = useState('evolved_from');
   const [edgeNote, setEdgeNote] = useState('');
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; asset: AssetItem } | null>(null);
+
+  useEffect(() => {
+    const clearDrag = () => {
+      dragging.current = false;
+    };
+    window.addEventListener('blur', clearDrag);
+    window.addEventListener('mouseup', clearDrag);
+    return () => {
+      window.removeEventListener('blur', clearDrag);
+      window.removeEventListener('mouseup', clearDrag);
+    };
+  }, []);
 
   const loadAll = async (id: number) => {
     try {
@@ -172,18 +187,144 @@ export const LineageWorkbench: React.FC<Props> = ({
   };
 
   const onMouseDown = (e: React.MouseEvent) => {
+    // 仅允许鼠标左键拖拽，且右键菜单打开时忽略左键（防止取消菜单时误粘连拖拽）
+    if (e.button !== 0 || ctxMenu) return;
     dragging.current = true;
     dragOrigin.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
   };
 
   const onMouseMove = (e: React.MouseEvent) => {
     if (!dragging.current) return;
+    if (!(e.buttons & 1)) {
+      dragging.current = false;
+      return;
+    }
     setPan({ x: e.clientX - dragOrigin.current.x, y: e.clientY - dragOrigin.current.y });
   };
 
   const onMouseUp = () => {
     dragging.current = false;
   };
+
+  const openAssetContextMenu = (e: React.MouseEvent, asset: AssetItem | null | undefined) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragging.current = false;
+    if (!asset) return;
+    setCtxMenu({ x: e.clientX, y: e.clientY, asset });
+  };
+
+  const buildContextMenuItems = (asset: AssetItem): ContextMenuItem[] => [
+    {
+      id: 'reveal',
+      label: '在访达中显示',
+      icon: '📂',
+      onClick: async () => {
+        try {
+          await api.revealInFinder(asset.id);
+        } catch (err: any) {
+          onNotify(`打开访达失败: ${err.message}`);
+        }
+      },
+    },
+    {
+      id: 'copy-path',
+      label: '复制文件绝对路径',
+      icon: '📋',
+      onClick: () => {
+        navigator.clipboard?.writeText(asset.primary_path);
+        onNotify('已复制文件路径');
+      },
+    },
+    {
+      id: 'copy-name',
+      label: '复制文件名',
+      icon: '🏷️',
+      onClick: () => {
+        navigator.clipboard?.writeText(asset.filename);
+        onNotify('已复制文件名');
+      },
+    },
+    {
+      id: 'copy-sha',
+      label: '复制 SHA-256 指纹',
+      icon: '🔑',
+      onClick: () => {
+        navigator.clipboard?.writeText(asset.sha256);
+        onNotify('已复制 SHA-256');
+      },
+    },
+    {
+      id: 'duplicate',
+      label: '复制原图副本（同目录）',
+      icon: '📄',
+      dividerBefore: true,
+      onClick: async () => {
+        try {
+          const res = await api.duplicateFs(asset.primary_path);
+          notifyAssetsChanged();
+          onNotify(`已创建副本：${res.new_name}`);
+        } catch (err: any) {
+          onNotify(`复制副本失败: ${err.message}`);
+        }
+      },
+    },
+    {
+      id: 'rename',
+      label: '重命名文件…',
+      icon: '✏️',
+      onClick: async () => {
+        const nextName = window.prompt('输入新文件名（含扩展名）：', asset.filename);
+        if (!nextName || !nextName.trim() || nextName.trim() === asset.filename) return;
+        try {
+          const res = await api.renameFs(asset.primary_path, nextName.trim());
+          notifyAssetsChanged();
+          onNotify(`已重命名为 ${res.new_name}`);
+          if (focusAssetId) loadAll(focusAssetId);
+        } catch (err: any) {
+          onNotify(`重命名失败: ${err.message}`);
+        }
+      },
+    },
+    {
+      id: 'toggle-compare',
+      label: compareEnabled ? '切回单图预览' : '开启并排同步缩放对比',
+      icon: compareEnabled ? '🖼️' : '⚖️',
+      dividerBefore: true,
+      onClick: () => {
+        if (compareEnabled) {
+          toggleCompareEnabled(false);
+        } else {
+          toggleCompareEnabled(true);
+          setCompareMode('side');
+        }
+      },
+    },
+    {
+      id: 'reset-view',
+      label: '重置缩放与位置',
+      icon: '🔄',
+      onClick: resetView,
+    },
+    {
+      id: 'safe-remove',
+      label: '移入待删除区（safe-rm）',
+      icon: '🗑️',
+      danger: true,
+      dividerBefore: true,
+      onClick: async () => {
+        if (!window.confirm(`确认将「${asset.filename}」移入待删除区？可在待删除区随时还原。`)) return;
+        try {
+          await api.safeRemoveAsset(asset.id, '单图预览右键移入待删除区');
+          notifyAssetsChanged();
+          onNotify(`已移入待删除区：${asset.filename}`);
+          if (onBack) onBack();
+        } catch (err: any) {
+          onNotify(`移入待删除区失败: ${err.message}`);
+        }
+      },
+    },
+  ];
 
   const resetView = () => {
     setZoom(1);
@@ -424,7 +565,11 @@ export const LineageWorkbench: React.FC<Props> = ({
             onMouseLeave={onMouseUp}
           >
             {!compareEnabled ? (
-              <div className="compare-cell" style={{ width: '100%', height: '100%' }}>
+              <div
+                className="compare-cell"
+                style={{ width: '100%', height: '100%' }}
+                onContextMenu={(e) => openAssetContextMenu(e, rightAsset)}
+              >
                 {rightAsset && (
                   <>
                     <div className="compare-label">
@@ -436,7 +581,7 @@ export const LineageWorkbench: React.FC<Props> = ({
               </div>
             ) : compareMode === 'side' ? (
               <div className="side-by-side">
-                <div className="compare-cell">
+                <div className="compare-cell" onContextMenu={(e) => openAssetContextMenu(e, leftAsset)}>
                   {leftAsset && (
                     <>
                       <div className="compare-label">
@@ -446,7 +591,7 @@ export const LineageWorkbench: React.FC<Props> = ({
                     </>
                   )}
                 </div>
-                <div className="compare-cell">
+                <div className="compare-cell" onContextMenu={(e) => openAssetContextMenu(e, rightAsset)}>
                   {rightAsset && (
                     <>
                       <div className="compare-label">
@@ -458,7 +603,7 @@ export const LineageWorkbench: React.FC<Props> = ({
                 </div>
               </div>
             ) : (
-              <div className="curtain-stage">
+              <div className="curtain-stage" onContextMenu={(e) => openAssetContextMenu(e, rightAsset)}>
                 {rightAsset && (
                   <div className="curtain-layer">
                     <SafeAssetImage asset={rightAsset} style={imgTransform} />
@@ -643,6 +788,44 @@ export const LineageWorkbench: React.FC<Props> = ({
           </button>
         </div>
       </aside>
+      {ctxMenu && (
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          header={`${ctxMenu.asset.filename} (V${ctxMenu.asset.version_num})`}
+          ratingBar={{
+            current: ctxMenu.asset.rating || 0,
+            onRate: async (rating) => {
+              try {
+                await api.updateAsset(ctxMenu.asset.id, { rating });
+                notifyAssetsChanged();
+                onNotify(rating > 0 ? `已评 ${rating} 星` : '已清除星级');
+                if (focusAssetId) loadAll(focusAssetId);
+              } catch (err: any) {
+                onNotify(`评分失败: ${err.message}`);
+              }
+            },
+          }}
+          colorLabelBar={{
+            current: ctxMenu.asset.color_label || '',
+            onSelect: async (color_label) => {
+              try {
+                await api.updateAsset(ctxMenu.asset.id, { color_label });
+                notifyAssetsChanged();
+                onNotify(color_label ? '已更新色标' : '已清除色标');
+                if (focusAssetId) loadAll(focusAssetId);
+              } catch (err: any) {
+                onNotify(`设置色标失败: ${err.message}`);
+              }
+            },
+          }}
+          items={buildContextMenuItems(ctxMenu.asset)}
+          onClose={() => {
+            dragging.current = false;
+            setCtxMenu(null);
+          }}
+        />
+      )}
     </div>
   );
 };

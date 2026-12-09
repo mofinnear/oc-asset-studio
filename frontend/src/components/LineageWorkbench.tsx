@@ -2,10 +2,14 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowLeftRight,
+  ChevronDown,
+  ChevronRight,
   Columns,
   Copy,
   Image as ImageIcon,
   Link2,
+  PanelRightClose,
+  PanelRightOpen,
   Plus,
   RotateCcw,
   SlidersHorizontal,
@@ -125,6 +129,25 @@ export const LineageWorkbench: React.FC<Props> = ({
   const [edgeRel, setEdgeRel] = useState('evolved_from');
   const [edgeNote, setEdgeNote] = useState('');
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; asset: AssetItem } | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(() => {
+    try {
+      const v = localStorage.getItem('studio.lineage.inspectorOpen');
+      return v === null ? true : v === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [showAddLink, setShowAddLink] = useState(false);
+  const [showAddPrompt, setShowAddPrompt] = useState(false);
+
+  const toggleInspector = (next: boolean) => {
+    setInspectorOpen(next);
+    try {
+      localStorage.setItem('studio.lineage.inspectorOpen', next ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   useEffect(() => {
     const clearDrag = () => {
@@ -548,6 +571,13 @@ export const LineageWorkbench: React.FC<Props> = ({
               <button className="btn btn-sm" onClick={resetView}>
                 <RotateCcw size={13} /> 重置视角
               </button>
+              <button
+                className="btn btn-sm"
+                onClick={() => toggleInspector(!inspectorOpen)}
+                title={inspectorOpen ? '收起右侧信息栏' : '展开右侧信息栏'}
+              >
+                {inspectorOpen ? <PanelRightClose size={13} /> : <PanelRightOpen size={13} />}
+              </button>
             </div>
           </div>
 
@@ -638,18 +668,15 @@ export const LineageWorkbench: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Right Inspector */}
+      {/* Right Inspector (collapsible, plain Chinese labels) */}
+      {inspectorOpen && (
       <aside className="inspector-pane">
-        <button className="btn btn-primary" onClick={copyCodexHandoff}>
-          <Copy size={14} /> 一键复制 Codex 续写指令
-        </button>
-
         <div className="section-box">
           <div className="section-label">
-            <span>上游参考图 / 父版本（{detail.parents.length}）</span>
+            <span>参考图与上一版（{detail.parents.length}）</span>
           </div>
           {detail.parents.length === 0 ? (
-            <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>无上游记录</div>
+            <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>暂无关联的参考图或上一版</div>
           ) : (
             detail.parents.map((p) => (
               <div
@@ -668,58 +695,80 @@ export const LineageWorkbench: React.FC<Props> = ({
                   src={p.asset.thumb_url}
                   style={{ width: 52, height: 32, objectFit: 'cover', borderRadius: 4, cursor: 'pointer' }}
                   onClick={() => onSelectFocus(p.asset.id)}
+                  title="点击切换到此图"
                 />
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontSize: 11, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {p.asset.filename}
                   </div>
                   <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-                    {p.relation_type === 'ref_character' ? '定妆参考图' : '迭代父稿'} · {p.note}
+                    {p.relation_type === 'ref_character' ? '角色定妆参考' : p.relation_type === 'style_branch' ? '不同画风尝试' : '上一版改图'}
+                    {p.note ? ` · ${p.note}` : ''}
                   </div>
                 </div>
-                <button className="btn btn-sm" onClick={() => setLeftId(p.asset.id)} title="设为左侧 A 对比">
-                  设A
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setLeftId(p.asset.id);
+                    toggleCompareEnabled(true);
+                    setCompareMode('side');
+                  }}
+                  title="与当前图并排对比"
+                >
+                  对比
                 </button>
-                <button className="btn btn-danger btn-sm" onClick={() => handleDeleteEdge(p.edge_id)} title="移除此边">
+                <button className="btn btn-danger btn-sm" onClick={() => handleDeleteEdge(p.edge_id)} title="取消关联">
                   <Trash2 size={11} />
                 </button>
               </div>
             ))
           )}
 
-          <div style={{ display: 'grid', gridTemplateColumns: '80px 1fr', gap: 6, marginTop: 4 }}>
-            <input
-              className="input"
-              placeholder="父资产ID"
-              value={edgeTargetId}
-              onChange={(e) => setEdgeTargetId(e.target.value)}
-            />
-            <select className="select" value={edgeRel} onChange={(e) => setEdgeRel(e.target.value)}>
-              <option value="evolved_from">迭代父稿 (evolved_from)</option>
-              <option value="ref_character">参考图 (ref_character)</option>
-              <option value="style_branch">画风分叉 (style_branch)</option>
-            </select>
-          </div>
-          <div style={{ display: 'flex', gap: 6 }}>
-            <input
-              className="input"
-              style={{ flex: 1 }}
-              placeholder="边备注（如 V3 去杂背景）"
-              value={edgeNote}
-              onChange={(e) => setEdgeNote(e.target.value)}
-            />
-            <button className="btn btn-sm" onClick={handleAddEdge}>
-              <Link2 size={12} /> 关联
-            </button>
-          </div>
+          <button
+            className="btn btn-sm"
+            style={{ justifyContent: 'flex-start', marginTop: 2 }}
+            onClick={() => setShowAddLink((v) => !v)}
+          >
+            {showAddLink ? <ChevronDown size={12} /> : <ChevronRight size={12} />} 手动关联参考图 / 上一版
+          </button>
+
+          {showAddLink && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 2 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '86px 1fr', gap: 6 }}>
+                <input
+                  className="input"
+                  placeholder="图片编号"
+                  value={edgeTargetId}
+                  onChange={(e) => setEdgeTargetId(e.target.value)}
+                />
+                <select className="select" value={edgeRel} onChange={(e) => setEdgeRel(e.target.value)}>
+                  <option value="evolved_from">上一版改图</option>
+                  <option value="ref_character">角色定妆参考</option>
+                  <option value="style_branch">不同画风尝试</option>
+                </select>
+              </div>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <input
+                  className="input"
+                  style={{ flex: 1 }}
+                  placeholder="改动说明（如：去杂背景）"
+                  value={edgeNote}
+                  onChange={(e) => setEdgeNote(e.target.value)}
+                />
+                <button className="btn btn-sm" onClick={handleAddEdge}>
+                  <Link2 size={12} /> 关联
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="section-box">
           <div className="section-label">
-            <span>下游衍生稿（{detail.children.length}）</span>
+            <span>后续版本（{detail.children.length}）</span>
           </div>
           {detail.children.length === 0 ? (
-            <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>当前为叶节点（最新终版）</div>
+            <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>当前已是最新版本</div>
           ) : (
             detail.children.map((c) => (
               <div
@@ -741,7 +790,9 @@ export const LineageWorkbench: React.FC<Props> = ({
                   <div style={{ fontSize: 11, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {c.asset.filename}
                   </div>
-                  <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{c.note || c.relation_type}</div>
+                  <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                    {c.note || (c.relation_type === 'evolved_from' ? '下一版改图' : '衍生图')}
+                  </div>
                 </div>
               </div>
             ))
@@ -750,17 +801,20 @@ export const LineageWorkbench: React.FC<Props> = ({
 
         <div className="section-box">
           <div className="section-label">
-            <span>Prompt 记录（{detail.prompts.length}）</span>
+            <span>生成提示词（{detail.prompts.length}）</span>
           </div>
+          {detail.prompts.length === 0 && !showAddPrompt && (
+            <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>暂无提示词记录</div>
+          )}
           {detail.prompts.map((p) => (
             <div key={p.id} style={{ background: 'var(--bg)', padding: 8, borderRadius: 6, border: '1px solid var(--border)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, fontSize: 11, color: 'var(--text-muted)' }}>
-                <span>{p.model_name || 'prompt'}</span>
+                <span>{p.model_name || '提示词'}</span>
                 <button
                   className="btn btn-sm"
                   onClick={() => {
                     navigator.clipboard.writeText(p.prompt_text);
-                    onNotify('已复制 Prompt');
+                    onNotify('已复制提示词');
                   }}
                 >
                   <Copy size={11} /> 复制
@@ -771,18 +825,34 @@ export const LineageWorkbench: React.FC<Props> = ({
               </div>
             </div>
           ))}
-          <textarea
-            className="textarea"
-            rows={3}
-            placeholder="为当前焦点图补录 Prompt..."
-            value={newPrompt}
-            onChange={(e) => setNewPrompt(e.target.value)}
-          />
-          <button className="btn btn-sm" onClick={handleAddPrompt} disabled={!newPrompt.trim()}>
-            <Plus size={12} /> 写入 Prompt
+          <button
+            className="btn btn-sm"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => setShowAddPrompt((v) => !v)}
+          >
+            {showAddPrompt ? <ChevronDown size={12} /> : <ChevronRight size={12} />} 补充提示词
           </button>
+          {showAddPrompt && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <textarea
+                className="textarea"
+                rows={3}
+                placeholder="贴入这张图的生成提示词…"
+                value={newPrompt}
+                onChange={(e) => setNewPrompt(e.target.value)}
+              />
+              <button className="btn btn-sm" onClick={handleAddPrompt} disabled={!newPrompt.trim()}>
+                <Plus size={12} /> 保存提示词
+              </button>
+            </div>
+          )}
         </div>
+
+        <button className="btn btn-sm" onClick={copyCodexHandoff} title="复制当前图路径、参考图与提示词，方便发给 AI 继续修改">
+          <Copy size={13} /> 复制上下文给 AI 继续改图
+        </button>
       </aside>
+      )}
       {ctxMenu && (
         <ContextMenu
           x={ctxMenu.x}

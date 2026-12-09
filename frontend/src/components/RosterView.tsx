@@ -1,8 +1,32 @@
-import React, { useEffect, useState } from 'react';
-import { Copy, GitBranch, Layers, Sparkles, ArrowLeft, Globe, Plus, Trash2, Users } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  Copy,
+  GitBranch,
+  Globe,
+  Layers,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+  Users,
+} from 'lucide-react';
 import { api } from '../api';
 import type { AssetItem, CharacterItem, CharacterWorldContext, WorldSummary } from '../types';
 import { WorldDetailView } from './WorldDetailView';
+
+const ROSTER_SIDEBAR_KEY = 'studio.roster.sidebarOpen';
+
+function readSidebarOpen(): boolean {
+  try {
+    const v = localStorage.getItem(ROSTER_SIDEBAR_KEY);
+    return v === null ? true : v === '1';
+  } catch {
+    return true;
+  }
+}
 
 interface Props {
   characters: CharacterItem[];
@@ -34,6 +58,29 @@ export const RosterView: React.FC<Props> = ({
   const [charAssets, setCharAssets] = useState<AssetItem[]>([]);
   const [charWorldCtx, setCharWorldCtx] = useState<CharacterWorldContext | null>(null);
   const [loadingAssets, setLoadingAssets] = useState(false);
+
+  // Collapsible left sidebar state (persisted)
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(readSidebarOpen);
+  const [sidebarQuery, setSidebarQuery] = useState<string>('');
+  const toggleSidebar = (next: boolean) => {
+    setSidebarOpen(next);
+    try {
+      localStorage.setItem(ROSTER_SIDEBAR_KEY, next ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  };
+  const filteredSidebarChars = useMemo(() => {
+    const kw = sidebarQuery.trim().toLowerCase();
+    if (!kw) return characters;
+    return characters.filter(
+      (c) =>
+        c.code.toLowerCase().includes(kw) ||
+        c.name_zh.toLowerCase().includes(kw) ||
+        c.name_en.toLowerCase().includes(kw) ||
+        c.archetype.toLowerCase().includes(kw)
+    );
+  }, [characters, sidebarQuery]);
 
   // World / Series view state
   const [viewMode, setViewMode] = useState<'characters' | 'worlds'>('characters');
@@ -74,20 +121,175 @@ export const RosterView: React.FC<Props> = ({
 
   const cleanMd = (s: string) => s.replace(/\*\*(.+?)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
 
+  const renderSidebar = () => {
+    if (!sidebarOpen) return null;
+    return (
+      <aside
+        style={{
+          width: 248,
+          flexShrink: 0,
+          borderRight: '1px solid var(--border)',
+          background: 'var(--panel)',
+          display: 'flex',
+          flexDirection: 'column',
+          height: '100%',
+          minHeight: 0,
+        }}
+      >
+        <div
+          style={{
+            padding: '10px 12px',
+            borderBottom: '1px solid var(--border)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 6,
+          }}
+        >
+          <span style={{ fontSize: 12.5, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Users size={13} color="var(--accent)" /> 角色导航（{characters.length}）
+          </span>
+          <button
+            className="icon-btn"
+            style={{ width: 24, height: 24 }}
+            title="收起左侧栏"
+            onClick={() => toggleSidebar(false)}
+          >
+            <PanelLeftClose size={14} />
+          </button>
+        </div>
+
+        <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ position: 'relative' }}>
+            <Search
+              size={12}
+              style={{ position: 'absolute', left: 8, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }}
+            />
+            <input
+              className="input"
+              placeholder="搜编号 / 中文名 / 英文名…"
+              value={sidebarQuery}
+              onChange={(e) => setSidebarQuery(e.target.value)}
+              style={{ width: '100%', padding: '4px 8px 4px 26px', fontSize: 11.5 }}
+            />
+          </div>
+          <div style={{ display: 'flex', gap: 4 }}>
+            <button
+              className={`btn btn-sm ${!selected && viewMode === 'characters' ? 'btn-primary' : ''}`}
+              style={{ flex: 1, fontSize: 11, padding: '3px 6px' }}
+              onClick={() => {
+                setSelected(null);
+                setActiveWorldId(null);
+                setViewMode('characters');
+              }}
+            >
+              全部主角
+            </button>
+            <button
+              className={`btn btn-sm ${!selected && viewMode === 'worlds' ? 'btn-primary' : ''}`}
+              style={{ flex: 1, fontSize: 11, padding: '3px 6px' }}
+              onClick={() => {
+                setSelected(null);
+                setActiveWorldId(null);
+                setViewMode('worlds');
+              }}
+            >
+              世界观 ({worlds.length})
+            </button>
+          </div>
+        </div>
+
+        <div style={{ flex: 1, overflowY: 'auto', padding: '6px 6px' }}>
+          {filteredSidebarChars.map((c) => {
+            const isActive = selected?.id === c.id;
+            return (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => {
+                  setActiveWorldId(null);
+                  setSelected(c);
+                }}
+                style={{
+                  width: '100%',
+                  textAlign: 'left',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '5px 8px',
+                  marginBottom: 2,
+                  borderRadius: 7,
+                  border: isActive ? '1px solid rgba(103, 232, 249, 0.5)' : '1px solid transparent',
+                  background: isActive ? 'rgba(103, 232, 249, 0.12)' : 'transparent',
+                  color: 'var(--text)',
+                  cursor: 'pointer',
+                }}
+              >
+                {c.canonical_thumb ? (
+                  <img
+                    src={c.canonical_thumb}
+                    alt=""
+                    loading="lazy"
+                    style={{ width: 30, height: 22, objectFit: 'cover', borderRadius: 4, flexShrink: 0 }}
+                  />
+                ) : (
+                  <div
+                    style={{
+                      width: 30,
+                      height: 22,
+                      borderRadius: 4,
+                      background: 'var(--bg)',
+                      flexShrink: 0,
+                    }}
+                  />
+                )}
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: 11.5, fontWeight: isActive ? 600 : 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    <span className="mono" style={{ color: 'var(--accent)', marginRight: 4 }}>#{c.code}</span>
+                    {c.name_zh}
+                  </div>
+                </div>
+                <span className="mono" style={{ fontSize: 10, color: 'var(--text-dim)', flexShrink: 0 }}>
+                  {c.total_assets}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </aside>
+    );
+  };
+
+  const renderExpandBtn = () =>
+    !sidebarOpen ? (
+      <button
+        className="btn btn-sm"
+        title="展开左侧角色栏"
+        onClick={() => toggleSidebar(true)}
+      >
+        <PanelLeftOpen size={14} /> 展开侧栏
+      </button>
+    ) : null;
+
   if (activeWorldId !== null && !selected) {
     return (
-      <WorldDetailView
-        worldId={activeWorldId}
-        allCharacters={characters}
-        onBack={() => setActiveWorldId(null)}
-        onSelectCharacter={(cid) => {
-          const found = characters.find((c) => c.id === cid);
-          if (found) setSelected(found);
-        }}
-        onOpenLineage={(aid) => onOpenLineage(aid)}
-        onNotify={onNotify}
-        onWorldsChanged={loadWorlds}
-      />
+      <div style={{ display: 'flex', height: '100%', minHeight: 0, overflow: 'hidden' }}>
+        {renderSidebar()}
+        <div style={{ flex: 1, minWidth: 0, height: '100%', overflow: 'hidden' }}>
+          <WorldDetailView
+            worldId={activeWorldId}
+            allCharacters={characters}
+            onBack={() => setActiveWorldId(null)}
+            onSelectCharacter={(cid) => {
+              const found = characters.find((c) => c.id === cid);
+              if (found) setSelected(found);
+            }}
+            onOpenLineage={(aid) => onOpenLineage(aid)}
+            onNotify={onNotify}
+            onWorldsChanged={loadWorlds}
+          />
+        </div>
+      </div>
     );
   }
 
@@ -98,12 +300,15 @@ export const RosterView: React.FC<Props> = ({
     const scenes = uniqueAssets.filter((a) => a.asset_type !== 'sheet');
 
     return (
-      <div className="scroll-area" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <button className="btn btn-sm" onClick={() => setSelected(null)}>
-              <ArrowLeft size={14} /> 返回全部主角
-            </button>
+      <div style={{ display: 'flex', height: '100%', minHeight: 0, overflow: 'hidden' }}>
+        {renderSidebar()}
+        <div className="scroll-area" style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              {renderExpandBtn()}
+              <button className="btn btn-sm" onClick={() => setSelected(null)}>
+                <ArrowLeft size={14} /> 返回全部主角
+              </button>
             <span className="chip chip-accent">#{selected.code}</span>
             <h2 style={{ margin: 0, fontSize: 18 }}>
               {selected.name_zh} <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>({selected.name_en})</span>
@@ -324,14 +529,19 @@ export const RosterView: React.FC<Props> = ({
           )}
         </div>
       </div>
+      </div>
     );
   }
 
   return (
-    <div className="scroll-area" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-        <div>
-          <h2 style={{ margin: 0, fontSize: 17 }}>
+    <div style={{ display: 'flex', height: '100%', minHeight: 0, overflow: 'hidden' }}>
+      {renderSidebar()}
+      <div className="scroll-area" style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            {renderExpandBtn()}
+            <div>
+              <h2 style={{ margin: 0, fontSize: 17 }}>
             {viewMode === 'worlds'
               ? `作品与世界观设定（${worlds.length} 部）`
               : `原创主角图鉴（${characters.length} 位）`}
@@ -340,8 +550,9 @@ export const RosterView: React.FC<Props> = ({
             {viewMode === 'worlds'
               ? '按作品组织时代背景、生活环境地标、同作品角色群像并排对比与可视化人物关系网'
               : '点击卡片查看角色视觉档案、所属作品关系网、定妆演进与全部入景壁纸'}
+            </div>
           </div>
-        </div>
+          </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <div className="segmented">
@@ -509,6 +720,7 @@ export const RosterView: React.FC<Props> = ({
         ))}
         </div>
       )}
+      </div>
     </div>
   );
 };

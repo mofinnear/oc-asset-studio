@@ -249,6 +249,50 @@ async fn api_provenance_update_entry(
     }
 }
 
+async fn api_copy_asset_image(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        let path: String = conn.query_row("SELECT primary_path FROM assets WHERE id = ?1", [id], |r| r.get(0))?;
+        let p = std::path::Path::new(&path);
+        if !p.exists() {
+            return Err(anyhow::anyhow!("原图文件不存在: {}", path));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            let (png_path, temp_created) = if ext == "png" {
+                (path.clone(), false)
+            } else {
+                let img = image::open(p)?;
+                let tmp = std::env::temp_dir().join(format!("oc-clip-{}-{}.png", id, chrono::Utc::now().timestamp_millis()));
+                img.save_with_format(&tmp, image::ImageFormat::Png)?;
+                (tmp.to_string_lossy().to_string(), true)
+            };
+            let escaped = png_path.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!("set the clipboard to (read (POSIX file \"{}\") as «class PNGf»)", escaped);
+            let out = std::process::Command::new("osascript").args(["-e", &script]).output()?;
+            if temp_created {
+                let _ = std::fs::remove_file(&png_path);
+            }
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(anyhow::anyhow!("写入剪贴板失败: {}", stderr.trim()));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(anyhow::anyhow!("当前系统暂不支持后端直接复制位图到剪贴板"))
+        }
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(serde_json::json!({"ok": true})).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct AssetsQuery {
     q: Option<String>,
@@ -2452,6 +2496,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/assets/{id}/prompts", post(api_add_prompt))
         .route("/api/assets/{id}/safe-remove", post(api_safe_remove))
         .route("/api/assets/{id}/reveal", post(api_reveal_in_finder))
+        .route("/api/assets/{id}/copy-image", post(api_copy_asset_image))
         .route("/api/agent/providers", get(api_list_agent_providers))
         .route("/api/agent/providers", post(api_save_agent_provider))
         .route("/api/agent/providers/{id}", delete(api_delete_agent_provider))

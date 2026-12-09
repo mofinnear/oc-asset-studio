@@ -216,6 +216,28 @@ export const LineageWorkbench: React.FC<Props> = ({
 
   const buildContextMenuItems = (asset: AssetItem): ContextMenuItem[] => [
     {
+      id: 'copy-image',
+      label: '复制图片',
+      icon: '🖼️',
+      onClick: async () => {
+        try {
+          await api.copyAssetImage(asset.id);
+          onNotify('已复制图片到剪贴板，可直接粘贴');
+        } catch (err: any) {
+          onNotify(`复制图片失败: ${err.message}`);
+        }
+      },
+    },
+    {
+      id: 'copy-path',
+      label: '复制地址',
+      icon: '📋',
+      onClick: () => {
+        navigator.clipboard?.writeText(asset.primary_path);
+        onNotify('已复制文件地址');
+      },
+    },
+    {
       id: 'reveal',
       label: '在访达中显示',
       icon: '📂',
@@ -228,35 +250,8 @@ export const LineageWorkbench: React.FC<Props> = ({
       },
     },
     {
-      id: 'copy-path',
-      label: '复制文件绝对路径',
-      icon: '📋',
-      onClick: () => {
-        navigator.clipboard?.writeText(asset.primary_path);
-        onNotify('已复制文件路径');
-      },
-    },
-    {
-      id: 'copy-name',
-      label: '复制文件名',
-      icon: '🏷️',
-      onClick: () => {
-        navigator.clipboard?.writeText(asset.filename);
-        onNotify('已复制文件名');
-      },
-    },
-    {
-      id: 'copy-sha',
-      label: '复制 SHA-256 指纹',
-      icon: '🔑',
-      onClick: () => {
-        navigator.clipboard?.writeText(asset.sha256);
-        onNotify('已复制 SHA-256');
-      },
-    },
-    {
       id: 'duplicate',
-      label: '复制原图副本（同目录）',
+      label: '创建副本（同目录）',
       icon: '📄',
       dividerBefore: true,
       onClick: async () => {

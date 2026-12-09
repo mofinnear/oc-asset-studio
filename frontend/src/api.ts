@@ -168,6 +168,8 @@ export const api = {
     }),
   revealInFinder: (id: number) =>
     request<{ ok: boolean; path: string }>(`/api/assets/${id}/reveal`, { method: 'POST' }),
+  copyAssetImage: (id: number) =>
+    request<{ ok: boolean }>(`/api/assets/${id}/copy-image`, { method: 'POST' }),
   getAgentProviders: () => request<AgentProvider[]>('/api/agent/providers'),
   saveAgentProvider: (body: Record<string, unknown>) =>
     request<{ ok: boolean; id: number }>('/api/agent/providers', {

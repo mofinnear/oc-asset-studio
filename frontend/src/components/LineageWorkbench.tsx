@@ -279,7 +279,8 @@ export const LineageWorkbench: React.FC<Props> = ({
   return (
     <div className="workbench-layout">
       <div className="workbench-main">
-        {/* Top Lineage DAG Strip */}
+        {/* Top Lineage DAG Strip (only shown in A/B compare mode) */}
+        {compareEnabled && (
         <div className="lineage-strip">
           <div className="section-label" style={{ marginBottom: 8 }}>
             <span>
@@ -343,6 +344,7 @@ export const LineageWorkbench: React.FC<Props> = ({
             })}
           </div>
         </div>
+        )}
 
         {/* Compare Viewport */}
         <div className="compare-stage">

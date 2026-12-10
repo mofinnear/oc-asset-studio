@@ -176,7 +176,7 @@ export const ProcessAttachModal: React.FC<Props> = ({
       style={{
         position: 'fixed',
         inset: 0,
-        zIndex: 90,
+        zIndex: 500,
         background: 'rgba(6, 9, 18, 0.78)',
         backdropFilter: 'blur(6px)',
         display: 'flex',
@@ -349,16 +349,18 @@ export const ProcessAttachModal: React.FC<Props> = ({
                 border: '1px solid var(--border)',
               }}
             >
-              暂无待归档图片，请拖入、粘贴路径或从右侧素材库检索加入。
+              暂无待归档图片，请拖入本地图片、粘贴路径或从上方「从素材库搜索」加入。
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {queue.map((it, idx) => (
+              {queue.map((it, idx) => {
+                const thumbSrc = it.thumb_url || (it.path ? `/api/fs/thumb?path=${encodeURIComponent(it.path)}` : '');
+                return (
                 <div
                   key={it.key}
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: '68px 1.2fr 100px 1.1fr 1fr 74px',
+                    gridTemplateColumns: '48px 66px 1.2fr 92px 1.1fr 1fr 74px',
                     gap: 8,
                     alignItems: 'center',
                     padding: '7px 10px',
@@ -367,6 +369,33 @@ export const ProcessAttachModal: React.FC<Props> = ({
                     border: '1px solid var(--border)',
                   }}
                 >
+                  <div
+                    style={{
+                      width: 48,
+                      height: 36,
+                      borderRadius: 5,
+                      overflow: 'hidden',
+                      background: 'var(--canvas-tile-bg, #151821)',
+                      border: '1px solid var(--border)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {thumbSrc ? (
+                      <img
+                        src={thumbSrc}
+                        alt={it.label}
+                        style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                        onError={(e) => {
+                          e.currentTarget.style.display = 'none';
+                        }}
+                      />
+                    ) : (
+                      <span style={{ fontSize: 10, color: 'var(--text-dim)' }}>图</span>
+                    )}
+                  </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
                     <span className="mono" style={{ fontSize: 11, color: 'var(--accent)', fontWeight: 700 }}>V</span>
                     <input
@@ -401,14 +430,14 @@ export const ProcessAttachModal: React.FC<Props> = ({
                     }
                     style={{ padding: '3px 6px', fontSize: 11 }}
                   >
-                    <option value="explore">探索稿</option>
-                    <option value="candidate">候选稿</option>
-                    <option value="selected">入选稿</option>
-                    <option value="discarded">淘汰稿</option>
+                    <option value="explore">草稿</option>
+                    <option value="candidate">候选</option>
+                    <option value="selected">定稿</option>
+                    <option value="discarded">废弃</option>
                   </select>
                   <input
                     className="input"
-                    placeholder="过程备注（可留空）"
+                    placeholder="改动说明（可留空）"
                     value={it.iteration_note}
                     onChange={(e) =>
                       setQueue((prev) => prev.map((x, i) => (i === idx ? { ...x, iteration_note: e.target.value } : x)))
@@ -441,7 +470,8 @@ export const ProcessAttachModal: React.FC<Props> = ({
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -461,20 +491,20 @@ export const ProcessAttachModal: React.FC<Props> = ({
           <div style={{ display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap', fontSize: 11.5 }}>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
               <input type="checkbox" checked={autoChain} onChange={(e) => setAutoChain(e.target.checked)} />
-              自动按 V1 → V2 → V3 串联演进链
+              自动按 V1 → V2 → V3 顺序关联版本
             </label>
             {canonicalAssetId && (
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
                 <input type="checkbox" checked={linkToCanonical} onChange={(e) => setLinkToCanonical(e.target.checked)} />
-                末尾连到定稿资产 (#{canonicalAssetId})
+                末尾自动关联到当前定稿
               </label>
             )}
             <input
-              className="input mono"
-              placeholder="版本堆名 stack_key（可选，默认自动生成）"
+              className="input"
+              placeholder="版本组名（可选，留空自动归组）"
               value={stackKey}
               onChange={(e) => setStackKey(e.target.value)}
-              style={{ width: 220, padding: '3px 7px', fontSize: 11 }}
+              style={{ width: 240, padding: '3px 8px', fontSize: 11.5 }}
             />
           </div>
           <div style={{ display: 'flex', gap: 8 }}>

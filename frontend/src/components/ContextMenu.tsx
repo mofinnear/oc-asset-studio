@@ -95,48 +95,73 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   }, [x, y, items.length]);
 
   useEffect(() => {
-    const onDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        onClose();
-      }
-    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
-    const onScroll = () => onClose();
-    window.addEventListener('mousedown', onDown, true);
+    const onScroll = (e: Event) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+        return;
+      }
+      onClose();
+    };
     window.addEventListener('keydown', onKey);
     window.addEventListener('scroll', onScroll, true);
     return () => {
-      window.removeEventListener('mousedown', onDown, true);
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('scroll', onScroll, true);
     };
   }, [onClose]);
 
+  const flipSubmenuLeft = typeof window !== 'undefined' && pos.left + 290 + 200 > window.innerWidth;
+
   return (
-    <div
-      ref={menuRef}
-      data-testid="bridge-context-menu"
-      onContextMenu={(e) => e.preventDefault()}
-      style={{
-        position: 'fixed',
-        left: pos.left,
-        top: pos.top,
-        zIndex: 1200,
-        minWidth: 236,
-        maxWidth: 290,
-        borderRadius: 12,
-        border: '1px solid rgba(255,255,255,0.14)',
-        background: 'rgba(20, 23, 33, 0.96)',
-        backdropFilter: 'blur(16px)',
-        boxShadow: '0 18px 48px rgba(0,0,0,0.72)',
-        padding: '6px 0',
-        fontSize: 12.5,
-        color: '#e2e8f0',
-        userSelect: 'none',
-      }}
-    >
+    <>
+      <div
+        onMouseDown={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onClose();
+        }}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onClose();
+        }}
+        style={{
+          position: 'fixed',
+          inset: 0,
+          zIndex: 699,
+          background: 'transparent',
+        }}
+      />
+      <div
+        ref={menuRef}
+        data-testid="bridge-context-menu"
+        onContextMenu={(e) => e.preventDefault()}
+        style={{
+          position: 'fixed',
+          left: pos.left,
+          top: pos.top,
+          zIndex: 700,
+          minWidth: 236,
+          maxWidth: 290,
+          maxHeight: 'calc(100vh - 24px)',
+          overflowY: 'auto',
+          borderRadius: 12,
+          border: '1px solid rgba(255,255,255,0.14)',
+          background: 'rgba(20, 23, 33, 0.96)',
+          backdropFilter: 'blur(16px)',
+          boxShadow: '0 18px 48px rgba(0,0,0,0.72)',
+          padding: '6px 0',
+          fontSize: 12.5,
+          color: '#e2e8f0',
+          userSelect: 'none',
+        }}
+      >
       {header && (
         <div
           style={{
@@ -348,9 +373,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 <div
                   style={{
                     position: 'absolute',
-                    left: '100%',
+                    ...(flipSubmenuLeft
+                      ? { right: '100%', marginRight: 4 }
+                      : { left: '100%', marginLeft: 4 }),
                     top: 0,
-                    marginLeft: 4,
                     minWidth: 184,
                     maxHeight: 260,
                     overflowY: 'auto',
@@ -359,7 +385,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                     background: 'rgba(20, 23, 33, 0.98)',
                     boxShadow: '0 16px 40px rgba(0,0,0,0.72)',
                     padding: '5px 0',
-                    zIndex: 1250,
+                    zIndex: 710,
                   }}
                 >
                   {item.submenu.length === 0 ? (
@@ -410,7 +436,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           </React.Fragment>
         );
       })}
-    </div>
+      </div>
+    </>
   );
 };
 

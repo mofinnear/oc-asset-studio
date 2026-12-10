@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FolderPlus,
   GitBranch,
   Globe,
   Layers,
@@ -17,6 +18,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { AssetItem, CharacterItem, CharacterWorldContext, WorldSummary } from '../types';
+import { ProcessAttachModal } from './ProcessAttachModal';
 import { WorldDetailView } from './WorldDetailView';
 
 const ROSTER_SIDEBAR_KEY = 'studio.roster.sidebarOpen';
@@ -103,6 +105,7 @@ export const RosterView: React.FC<Props> = ({
   const [wEra, setWEra] = useState('');
   const [wEnv, setWEnv] = useState('');
   const [wArt, setWArt] = useState('');
+  const [showAttachModal, setShowAttachModal] = useState(false);
 
   const loadWorlds = () => {
     api.getWorlds().then(setWorlds).catch(() => {});
@@ -114,16 +117,33 @@ export const RosterView: React.FC<Props> = ({
 
   useEffect(() => {
     if (!selected) {
+      setCharAssets([]);
       setCharWorldCtx(null);
       return;
     }
+    let cancelled = false;
+    setCharAssets([]);
     setLoadingAssets(true);
     api
       .getAssets({ character_id: selected.id, limit: 200 })
-      .then((res) => setCharAssets(res.items))
-      .catch((e) => onNotify(`加载角色资产失败: ${e.message}`))
-      .finally(() => setLoadingAssets(false));
-    api.getCharacterWorldContext(selected.id).then(setCharWorldCtx).catch(() => {});
+      .then((res) => {
+        if (!cancelled) setCharAssets(res.items);
+      })
+      .catch((e) => {
+        if (!cancelled) onNotify(`加载角色资产失败: ${e.message}`);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingAssets(false);
+      });
+    api
+      .getCharacterWorldContext(selected.id)
+      .then((ctx) => {
+        if (!cancelled) setCharWorldCtx(ctx);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [selected?.id]);
 
   const copyText = (text: string, label: string) => {
@@ -141,7 +161,7 @@ export const RosterView: React.FC<Props> = ({
           width: 248,
           flexShrink: 0,
           borderRight: '1px solid var(--border)',
-          background: 'var(--panel)',
+          background: 'var(--sidebar-bg, #101218)',
           display: 'flex',
           flexDirection: 'column',
           height: '100%',
@@ -337,8 +357,16 @@ export const RosterView: React.FC<Props> = ({
               </h2>
             </div>
 
-            {/* Folded More Actions Menu */}
-            <div style={{ position: 'relative', flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+            {/* Actions: Direct Process Draft Drop + Folded More Menu */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+              <button
+                className="btn btn-sm"
+                onClick={() => setShowAttachModal(true)}
+                title="拖入该角色的过程稿并设置 V1/V2/V3 版本"
+              >
+                <FolderPlus size={13} /> 拖入过程稿
+              </button>
+              <div style={{ position: 'relative' }}>
               <button
                 className="btn btn-sm"
                 onClick={() => setShowMoreMenu((v) => !v)}
@@ -414,6 +442,7 @@ export const RosterView: React.FC<Props> = ({
                   )}
                 </div>
               )}
+              </div>
             </div>
           </div>
 
@@ -429,12 +458,30 @@ export const RosterView: React.FC<Props> = ({
             onClick={() => selected.canonical_asset_id && onOpenLineage(selected.canonical_asset_id)}
             title={selected.canonical_asset_id ? '点击查看大图预览' : undefined}
           >
-            <div className="thumb-wrap" style={{ aspectRatio: '16 / 9', maxHeight: 460 }}>
+            <div
+              className="thumb-wrap"
+              style={{
+                aspectRatio: '16 / 9',
+                maxHeight: 460,
+                width: '100%',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                background: 'var(--canvas-tile-bg, #151821)',
+              }}
+            >
               {selected.canonical_asset_id ? (
                 <img
                   src={`/media/raw/${selected.canonical_asset_id}`}
                   alt={selected.name_zh}
-                  style={{ objectFit: 'contain', background: '#0b0f19' }}
+                  style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block', margin: '0 auto' }}
+                  onError={(e) => {
+                    const img = e.currentTarget;
+                    if (!img.dataset.fallback && selected.canonical_thumb) {
+                      img.dataset.fallback = '1';
+                      img.src = selected.canonical_thumb;
+                    }
+                  }}
                 />
               ) : (
                 <div style={{ padding: 48, color: 'var(--text-dim)', textAlign: 'center' }}>暂无定妆设定表</div>
@@ -621,6 +668,21 @@ export const RosterView: React.FC<Props> = ({
             )}
           </div>
         </div>
+        {showAttachModal && (
+          <ProcessAttachModal
+            characterId={selected.id}
+            characterLabel={`#${selected.code} ${selected.name_zh}`}
+            canonicalAssetId={selected.canonical_asset_id}
+            onClose={() => setShowAttachModal(false)}
+            onAttached={() => {
+              api
+                .getAssets({ character_id: selected.id, limit: 200 })
+                .then((res) => setCharAssets(res.items))
+                .catch(() => {});
+            }}
+            onNotify={onNotify}
+          />
+        )}
       </div>
     );
   }
@@ -640,14 +702,16 @@ export const RosterView: React.FC<Props> = ({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <div className="segmented">
-              <button className={viewMode === 'characters' ? 'active' : ''} onClick={() => setViewMode('characters')}>
-                <Users size={13} /> 角色
-              </button>
-              <button className={viewMode === 'worlds' ? 'active' : ''} onClick={() => setViewMode('worlds')}>
-                <Globe size={13} /> 世界观
-              </button>
-            </div>
+            {!sidebarOpen && (
+              <div className="segmented">
+                <button className={viewMode === 'characters' ? 'active' : ''} onClick={() => setViewMode('characters')}>
+                  <Users size={13} /> 角色
+                </button>
+                <button className={viewMode === 'worlds' ? 'active' : ''} onClick={() => setViewMode('worlds')}>
+                  <Globe size={13} /> 世界观
+                </button>
+              </div>
+            )}
             {viewMode === 'worlds' && (
               <button className="btn btn-primary btn-sm" onClick={() => setShowNewWorld((v) => !v)}>
                 <Plus size={13} /> 新建

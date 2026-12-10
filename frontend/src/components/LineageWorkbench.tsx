@@ -57,7 +57,7 @@ const SafeAssetImage: React.FC<{
         <div
           style={{
             position: 'absolute',
-            bottom: 10,
+            top: 44,
             left: '50%',
             transform: 'translateX(-50%)',
             padding: '3px 10px',

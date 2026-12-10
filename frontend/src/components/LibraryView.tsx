@@ -392,8 +392,12 @@ export const LibraryView: React.FC<Props> = ({
     offset,
   });
 
+  const assetsSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+
   const loadAssets = async (append = false) => {
     if (smartView === 'pending_deletes') return;
+    const seq = ++assetsSeqRef.current;
     if (append) setLoadingMore(true);
     else setLoading(true);
     // 追加游标用「服务端已消费的行数」，而不是本地 items.length：
@@ -401,6 +405,7 @@ export const LibraryView: React.FC<Props> = ({
     const nextOffset = append ? loadedServerCountRef.current : 0;
     try {
       const res = await api.getAssets(buildAssetQuery(100, nextOffset));
+      if (seq !== assetsSeqRef.current) return;
       if (append) {
         // 删除会让服务端行序整体位移，去重避免同一张图出现两次
         const seen = new Set(itemsRef.current.map((i) => i.id));
@@ -425,10 +430,12 @@ export const LibraryView: React.FC<Props> = ({
       totalRef.current = res.total;
       setTotal(res.total);
     } catch (e: any) {
-      onNotify(`加载素材失败: ${e.message}`);
+      if (seq === assetsSeqRef.current) onNotify(`加载素材失败: ${e.message}`);
     } finally {
-      setLoading(false);
-      setLoadingMore(false);
+      if (seq === assetsSeqRef.current) {
+        setLoading(false);
+        setLoadingMore(false);
+      }
     }
   };
 
@@ -498,6 +505,13 @@ export const LibraryView: React.FC<Props> = ({
     loadedServerCountRef.current = Math.max(0, loadedServerCountRef.current - rowsRemoved);
     setItemsSafe(preList.filter((i) => !idSet.has(i.id)));
     setCheckedIds((prev) => prev.filter((id) => !idSet.has(id)));
+    if (activeId !== null && idSet.has(activeId)) {
+      setActiveId(null);
+      setDetail(null);
+    }
+    if (lightboxId !== null && idSet.has(lightboxId)) {
+      setLightboxId(null);
+    }
     idSet.forEach((id) => masonryAssignRef.current.delete(id));
     pendingRemovalRef.current = { ids, preList, info };
   };
@@ -633,25 +647,28 @@ export const LibraryView: React.FC<Props> = ({
   ]);
 
   const loadDetail = async (id: number) => {
+    const seq = ++detailSeqRef.current;
     setActiveId(id);
     try {
       const d = await api.getAssetDetail(id);
+      if (seq !== detailSeqRef.current) return;
       setDetail(d);
       setNoteInput(d.asset.iteration_note || '');
     } catch (e: any) {
-      onNotify(`读取详情失败: ${e.message}`);
+      if (seq === detailSeqRef.current) onNotify(`读取详情失败: ${e.message}`);
     }
   };
 
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // v1.8：逐张审阅面板打开时，素材库的全局快捷键整体让位给面板自己处理
-      if (reviewOpen) return;
-      // v1.12：路径设置面板打开时也一样让位，Esc 只由面板自己逐层处理
-      if (showPathSettings) return;
-      const tag = (e.target as HTMLElement)?.tagName;
-      const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+      // 任意全屏/操作弹窗或右键菜单打开时，素材库全局快捷键整体让位，避免误操作底层素材
+      if (reviewOpen || showPathSettings || compareAssets || renameTarget || batchRenameAssets || transferModal || ctxMenu) {
+        return;
+      }
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName;
+      const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el?.isContentEditable);
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -666,6 +683,27 @@ export const LibraryView: React.FC<Props> = ({
         else if (checkedIds.length > 0) setCheckedIds([]);
         return;
       }
+
+      if ((activeId || checkedIds.length > 0) && (e.key === 'Delete' || (e.key === 'Backspace' && (e.metaKey || e.ctrlKey)))) {
+        e.preventDefault();
+        const ids = checkedIds.length > 0 ? checkedIds : activeId ? [activeId] : [];
+        if (ids.length > 0 && window.confirm(`确认将选中的 ${ids.length} 个文件安全移入回收站（待删除区）？\n（不会直接真删除，可在待删区一键还原）`)) {
+          api
+            .stagePendingDelete(ids, '快捷键移入待删除区', 'user')
+            .then(() => {
+              setCheckedIds([]);
+              applyLocalRemoval(ids);
+              void reconcileAfterDelete();
+              onRefreshAll();
+              onNotify(`已将 ${ids.length} 个文件安全移入待删除区`);
+            })
+            .catch((err: any) => onNotify(`移入待删除区失败: ${err?.message || err}`));
+        }
+        return;
+      }
+
+      // 以下均为无修饰键单键快捷键，若按下 Cmd/Ctrl/Alt 则不拦截（避免 Cmd+F / Cmd+1 / Cmd+0 误改资产）
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (e.code === 'Space' && activeId) {
         e.preventDefault();
@@ -691,11 +729,14 @@ export const LibraryView: React.FC<Props> = ({
 
       if (activeId && ['1', '2', '3', '4', '5'].includes(e.key)) {
         const rating = Number(e.key);
-        api.updateAsset(activeId, { rating }).then((d) => {
-          setDetail(d);
-          loadAssets();
-          onNotify(`已评 ${rating} ★`);
-        });
+        api
+          .updateAsset(activeId, { rating })
+          .then((d) => {
+            setDetail(d);
+            loadAssets();
+            onNotify(`已评 ${rating} ★`);
+          })
+          .catch((err: any) => onNotify(`打星失败: ${err?.message || err}`));
         return;
       }
 
@@ -708,22 +749,28 @@ export const LibraryView: React.FC<Props> = ({
           '0': { key: '', label: '已清除颜色标签' },
         };
         const chosen = map[e.key];
-        api.updateAsset(activeId, { color_label: chosen.key }).then((d) => {
-          setDetail(d);
-          loadAssets();
-          onNotify(chosen.key ? `已标色：${chosen.label}` : chosen.label);
-        });
+        api
+          .updateAsset(activeId, { color_label: chosen.key })
+          .then((d) => {
+            setDetail(d);
+            loadAssets();
+            onNotify(chosen.key ? `已标色：${chosen.label}` : chosen.label);
+          })
+          .catch((err: any) => onNotify(`标色失败: ${err?.message || err}`));
         return;
       }
 
       if (activeId && e.key.toLowerCase() === 'f') {
         const nextStatus = detail?.asset.status === 'final' ? 'draft' : 'final';
-        api.updateAsset(activeId, { status: nextStatus }).then((d) => {
-          setDetail(d);
-          loadAssets();
-          onRefreshAll();
-          onNotify(nextStatus === 'final' ? '已标记为精选定稿 ★' : '已取消定稿标记');
-        });
+        api
+          .updateAsset(activeId, { status: nextStatus })
+          .then((d) => {
+            setDetail(d);
+            loadAssets();
+            onRefreshAll();
+            onNotify(nextStatus === 'final' ? '已标记为精选定稿 ★' : '已取消定稿标记');
+          })
+          .catch((err: any) => onNotify(`切换定稿失败: ${err?.message || err}`));
         return;
       }
 
@@ -731,12 +778,15 @@ export const LibraryView: React.FC<Props> = ({
         const target = items.find((i) => i.id === lightboxId) || detail?.asset;
         if (!target) return;
         e.preventDefault();
-        api.updateAsset(target.id, { status: 'rejected', reviewed: 1 }).then((d) => {
-          setDetail(d);
-          loadAssets();
-          onRefreshAll();
-          onNotify('已标为废弃（文件未删除）');
-        });
+        api
+          .updateAsset(target.id, { status: 'rejected', reviewed: 1 })
+          .then((d) => {
+            setDetail(d);
+            loadAssets();
+            onRefreshAll();
+            onNotify('已标为废弃（文件未删除）');
+          })
+          .catch((err: any) => onNotify(`标记废弃失败: ${err?.message || err}`));
         return;
       }
 
@@ -746,24 +796,10 @@ export const LibraryView: React.FC<Props> = ({
         if (target) setRenameTarget(target);
         return;
       }
-
-      if ((activeId || checkedIds.length > 0) && (e.key === 'Delete' || (e.key === 'Backspace' && (e.metaKey || e.ctrlKey)))) {
-        e.preventDefault();
-        const ids = checkedIds.length > 0 ? checkedIds : activeId ? [activeId] : [];
-        if (ids.length > 0 && window.confirm(`确认将选中的 ${ids.length} 个文件安全移入待删除区（99_待删除）？\n（不会直接真删除，可在待删区一键还原）`)) {
-          api.stagePendingDelete(ids, '快捷键移入待删除区', 'user').then(() => {
-            setCheckedIds([]);
-            applyLocalRemoval(ids);
-            void reconcileAfterDelete();
-            onRefreshAll();
-            onNotify(`已将 ${ids.length} 个文件安全移入待删除区`);
-          });
-        }
-      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeId, lightboxId, items, checkedIds, detail, showFilterPopover, reviewOpen, showPathSettings]);
+  }, [activeId, lightboxId, items, checkedIds, detail, showFilterPopover, reviewOpen, showPathSettings, compareAssets, renameTarget, batchRenameAssets, transferModal, ctxMenu]);
 
   const handleAssetContextMenu = (a: AssetItem, e: React.MouseEvent) => {
     e.preventDefault();
@@ -1043,6 +1079,9 @@ export const LibraryView: React.FC<Props> = ({
         setCheckedIds(items.slice(s, en + 1).map((x) => x.id));
         return;
       }
+    }
+    if (checkedIds.length > 0) {
+      setCheckedIds([]);
     }
     loadDetail(item.id);
   };
@@ -2001,18 +2040,8 @@ export const LibraryView: React.FC<Props> = ({
                       <option value="1:1">1:1</option>
                     </select>
                   </div>
-                  <div className="popover-row">
-                    <span>排序方式</span>
-                    <select className="select" value={sort} onChange={(e) => setSort(e.target.value)}>
-                      <option value="default">定稿优先</option>
-                      <option value="newest">最新创建</option>
-                      <option value="rating">评分最高</option>
-                      <option value="name">文件名</option>
-                      <option value="resolution">最高分辨率</option>
-                    </select>
-                  </div>
                   <label className="popover-row" style={{ cursor: 'pointer' }}>
-                    <span>折叠 V1→V5 版本堆叠</span>
+                    <span>折叠同组版本（V1→V5）</span>
                     <input
                       type="checkbox"
                       checked={collapseStacks}
@@ -2405,10 +2434,10 @@ export const LibraryView: React.FC<Props> = ({
                 <tr style={{ background: 'var(--surface)', borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--text-dim)' }}>
                   <th style={{ padding: '8px 14px' }}>名称</th>
                   <th style={{ padding: '8px 10px', width: 95 }}>尺寸</th>
-                  <th style={{ padding: '8px 10px', width: 75 }}>格式</th>
-                  <th style={{ padding: '8px 10px', width: 75 }}>状态</th>
-                  <th style={{ padding: '8px 10px', width: 80 }}>星级</th>
-                  <th style={{ padding: '8px 10px' }}>标签</th>
+                  <th style={{ padding: '8px 10px', width: 75, whiteSpace: 'nowrap' }}>格式</th>
+                  <th style={{ padding: '8px 10px', width: 118, whiteSpace: 'nowrap' }}>状态</th>
+                  <th style={{ padding: '8px 10px', width: 84, whiteSpace: 'nowrap' }}>星级</th>
+                  <th style={{ padding: '8px 10px', minWidth: 110, whiteSpace: 'nowrap' }}>标签</th>
                 </tr>
               </thead>
               <tbody>
@@ -2463,13 +2492,13 @@ export const LibraryView: React.FC<Props> = ({
                     <td style={{ padding: '6px 10px', color: 'var(--text-dim)' }}>
                       {({ image: '图片', video: '视频', audio: '音频', document: '文档', vector: '矢量', model3d: '3D', cad: 'CAD' } as Record<string, string>)[a.media_kind] || a.media_kind}
                     </td>
-                    <td style={{ padding: '6px 10px', color: statusColor(a.status) }}>
+                    <td style={{ padding: '6px 10px', color: statusColor(a.status), whiteSpace: 'nowrap' }}>
                       {statusLabel(a.status)}
                       {a.reviewed ? (
-                        <span style={{ marginLeft: 6, color: 'var(--text-dim)' }}>·已判定</span>
+                        <span style={{ marginLeft: 6, color: 'var(--text-dim)' }}>· 已审阅</span>
                       ) : null}
                       {pendingAssetIds.has(a.id) ? (
-                        <span style={{ marginLeft: 6, color: 'var(--warn)' }}>·已移入待删除</span>
+                        <span style={{ marginLeft: 6, color: 'var(--warn)' }}>· 待删除</span>
                       ) : null}
                     </td>
                     <td style={{ padding: '6px 10px', color: 'var(--warn)' }}>{a.rating > 0 ? '★'.repeat(a.rating) : '-'}</td>

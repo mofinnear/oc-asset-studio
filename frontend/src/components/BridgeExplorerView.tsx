@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -137,48 +137,51 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
     });
   }, [files, filterText, sortBy]);
 
+  const shiftAnchorRef = useRef<string | null>(null);
+  const navSeqRef = useRef(0);
+
   const handleFileClick = (f: FsEntry, e: React.MouseEvent) => {
     setSelected(f);
     if (e.metaKey || e.ctrlKey) {
+      shiftAnchorRef.current = f.path;
       setSelectedPaths((prev) => (prev.includes(f.path) ? prev.filter((p) => p !== f.path) : [...prev, f.path]));
-    } else if (e.shiftKey && selected) {
-      const i1 = visibleFiles.findIndex((x) => x.path === selected.path);
+    } else if (e.shiftKey && (shiftAnchorRef.current || selected)) {
+      const anchorPath = shiftAnchorRef.current || selected?.path;
+      const i1 = visibleFiles.findIndex((x) => x.path === anchorPath);
       const i2 = visibleFiles.findIndex((x) => x.path === f.path);
       if (i1 >= 0 && i2 >= 0) {
         const [s, en] = i1 < i2 ? [i1, i2] : [i2, i1];
         setSelectedPaths(visibleFiles.slice(s, en + 1).map((x) => x.path));
       }
     } else {
+      shiftAnchorRef.current = f.path;
       setSelectedPaths([f.path]);
     }
   };
 
   useEffect(() => {
     setSelectedPaths([]);
+    shiftAnchorRef.current = null;
   }, [currentPath]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      // 双栏模式或弹窗/右键菜单打开时，单栏全局快捷键整体让位，杜绝幽灵误删
+      if (dualPane || renameTarget || batchRenameEntries || transferModal || ctxMenu) return;
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
         e.preventDefault();
         setSelectedPaths(visibleFiles.map((f) => f.path));
         return;
       }
       if (!selected && selectedPaths.length === 0) return;
-      if (e.key === 'F2' && selected) {
-        e.preventDefault();
-        if (selectedPaths.length > 1) {
-          setBatchRenameEntries(visibleFiles.filter((f) => selectedPaths.includes(f.path)));
-        } else {
-          setRenameTarget(selected);
-        }
-      } else if (e.key === 'Delete' || (e.key === 'Backspace' && (e.metaKey || e.ctrlKey))) {
+      if (e.key === 'Delete' || (e.key === 'Backspace' && (e.metaKey || e.ctrlKey))) {
         e.preventDefault();
         const targets = selectedPaths.length > 0 ? selectedPaths : selected ? [selected.path] : [];
         if (targets.length === 0) return;
-        if (window.confirm(`确认将选中的 ${targets.length} 项安全移入待删除区（99_待删除）？\n（不会直接真删除，随时可还原）`)) {
+        if (window.confirm(`确认将选中的 ${targets.length} 项安全移入回收站（待删除区）？\n（不会直接真删除，随时可还原）`)) {
           Promise.all(targets.map((p) => api.stageDeleteFs(p, 'Bridge 快捷键移入待删')))
             .then(() => {
               setSelected(null);
@@ -189,11 +192,62 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
             })
             .catch((err) => onNotify(`移入待删除区失败: ${err}`));
         }
+        return;
+      }
+
+      // 无修饰键快捷键（与素材库对齐：←/→ 切图、Space 打开、1-5 打星、F 定稿、F2 重命名）
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === 'F2' && selected) {
+        e.preventDefault();
+        if (selectedPaths.length > 1) {
+          setBatchRenameEntries(visibleFiles.filter((f) => selectedPaths.includes(f.path)));
+        } else {
+          setRenameTarget(selected);
+        }
+        return;
+      }
+
+      if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && visibleFiles.length > 0) {
+        const idx = selected ? visibleFiles.findIndex((x) => x.path === selected.path) : -1;
+        e.preventDefault();
+        const nextIdx =
+          idx < 0
+            ? 0
+            : e.key === 'ArrowRight'
+              ? Math.min(visibleFiles.length - 1, idx + 1)
+              : Math.max(0, idx - 1);
+        const next = visibleFiles[nextIdx];
+        if (next) {
+          setSelected(next);
+          setSelectedPaths([next.path]);
+          shiftAnchorRef.current = next.path;
+        }
+        return;
+      }
+
+      if (e.code === 'Space' && selected) {
+        e.preventDefault();
+        api.openFsFile(selected.path).catch((err) => onNotify(`打开预览失败: ${err}`));
+        return;
+      }
+
+      if (selected && ['1', '2', '3', '4', '5'].includes(e.key)) {
+        e.preventDefault();
+        void handleAnnotate({ rating: Number(e.key) });
+        return;
+      }
+
+      if (selected && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        const nextStatus = selected.status === 'final' ? 'draft' : 'final';
+        void handleAnnotate({ status: nextStatus });
+        return;
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selected, selectedPaths, visibleFiles, currentPath]);
+  }, [selected, selectedPaths, visibleFiles, currentPath, dualPane, renameTarget, batchRenameEntries, transferModal, ctxMenu]);
 
   const openFileCtx = (f: FsEntry, e: React.MouseEvent) => {
     e.preventDefault();
@@ -254,10 +308,12 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
     }
   };
 
-  const navigateTo = async (targetPath: string, pushHistory = true) => {
+  const navigateTo = async (targetPath: string, pushHistory = true): Promise<boolean> => {
+    const seq = ++navSeqRef.current;
     setLoading(true);
     try {
       const res = await api.browseFs(targetPath);
+      if (seq !== navSeqRef.current) return false;
       setCurrentPath(res.current_path);
       setPathInput(res.current_path);
       setBreadcrumbs(res.breadcrumbs);
@@ -267,29 +323,34 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
       setFiles(res.files);
       setSelected(res.files[0] ?? null);
       if (pushHistory) {
-        const nextHist = history.slice(0, histIdx + 1);
-        nextHist.push(res.current_path);
-        setHistory(nextHist);
-        setHistIdx(nextHist.length - 1);
+        setHistory((prev) => {
+          const nextHist = prev.slice(0, histIdx + 1);
+          nextHist.push(res.current_path);
+          setHistIdx(nextHist.length - 1);
+          return nextHist;
+        });
       }
+      return true;
     } catch (e: any) {
-      onNotify(`无法打开目录: ${e.message}`);
+      if (seq === navSeqRef.current) onNotify(`无法打开目录: ${e.message}`);
+      return false;
     } finally {
-      setLoading(false);
+      if (seq === navSeqRef.current) setLoading(false);
     }
   };
 
   useEffect(() => {
-    api.getFsRoots().then((r) => {
+    api.getFsRoots().then(async (r) => {
       setRoots(r);
       const start =
         PINNED_DEFAULTS[0]?.path ||
         r.find((x) => x.kind === 'volume')?.path ||
         r[0]?.path;
       if (start) {
-        navigateTo(start).catch(() => {
-          if (r[0]?.path) navigateTo(r[0].path);
-        });
+        const ok = await navigateTo(start);
+        if (!ok && r[0]?.path && r[0].path !== start) {
+          await navigateTo(r[0].path);
+        }
       }
     });
   }, []);
@@ -433,7 +494,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
         <DualPaneView
           onNotify={onNotify}
           onRefreshLibrary={onRefreshLibrary}
-          initialPaths={dualParam || undefined}
+          initialPaths={dualParam || (currentPath ? { a: currentPath, b: currentPath } : undefined)}
           onExit={() => setDualPane(false)}
         />
       </div>
@@ -597,7 +658,13 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
               </div>
             )}
 
-            <button className="icon-btn" onClick={() => setShowRight((v) => !v)} style={{ flexShrink: 0 }}>
+            <button
+              className="icon-btn"
+              onClick={() => setShowRight((v) => !v)}
+              style={{ flexShrink: 0 }}
+              title={showRight ? '收起右侧栏' : '展开右侧栏'}
+              aria-label={showRight ? '收起右侧栏' : '展开右侧栏'}
+            >
               {showRight ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
             </button>
           </div>
@@ -806,7 +873,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
             <div style={{ fontSize: 11.5, color: 'var(--text-dim)', marginBottom: 10 }}>
               {loading ? '读取中...' : `${visibleFolders.length} ${t(lang, 'folders_count')} · ${visibleFiles.length} ${t(lang, 'files_count')}`}
               {selectedPaths.length > 1 && ` · 已多选 ${selectedPaths.length} 项`}
-              {hasManifest && ' · ✓ 已含 .studio-index.md'}
+              {hasManifest && ' · ✓ 已含目录笔记'}
             </div>
 
             {visibleFolders.length > 0 && (
@@ -834,15 +901,8 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
               </div>
             )}
 
-            <div
-              className={viewMode === 'masonry' ? 'dam-masonry' : 'dam-grid'}
-              style={
-                viewMode === 'masonry'
-                  ? { columnCount: Math.max(2, Math.floor(1100 / tileSize)) }
-                  : { gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))` }
-              }
-            >
-              {visibleFiles.map((f) => (
+            {(() => {
+              const renderBridgeTile = (f: FsEntry) => (
                 <div
                   key={f.path}
                   className={`dam-tile ${selected?.path === f.path ? 'active' : ''} ${selectedPaths.includes(f.path) ? 'checked' : ''}`}
@@ -871,8 +931,34 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                     </div>
                   </div>
                 </div>
-              ))}
-            </div>
+              );
+
+              if (viewMode === 'masonry') {
+                const colCount = Math.max(2, Math.floor(1100 / Math.max(140, tileSize)));
+                const cols: FsEntry[][] = Array.from({ length: colCount }, () => []);
+                visibleFiles.forEach((f, idx) => {
+                  cols[idx % colCount].push(f);
+                });
+                return (
+                  <div className="dam-masonry">
+                    {cols.map((col, idx) => (
+                      <div key={idx} className="dam-masonry-col">
+                        {col.map(renderBridgeTile)}
+                      </div>
+                    ))}
+                  </div>
+                );
+              }
+
+              return (
+                <div
+                  className="dam-grid"
+                  style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))` }}
+                >
+                  {visibleFiles.map(renderBridgeTile)}
+                </div>
+              );
+            })()}
           </div>
         )}
       </section>
@@ -910,7 +996,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                   className="icon-btn"
                   style={{ color: 'var(--danger)' }}
                   onClick={handleStageDeleteSelected}
-                  title="安全移入 99_待删除（绝不真删）"
+                  title="安全移入回收站（待删除区，绝不真删）"
                 >
                   <Trash2 size={15} />
                 </button>

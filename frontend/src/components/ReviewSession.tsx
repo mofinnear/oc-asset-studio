@@ -271,7 +271,7 @@ export function ReviewSession({ onClose, onNotify, onRefreshAll, onReviewed }: P
       style={{
         position: 'fixed',
         inset: 0,
-        zIndex: 200,
+        zIndex: 500,
         background: 'rgba(6,7,10,0.97)',
         display: 'flex',
         flexDirection: 'column',

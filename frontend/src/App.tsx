@@ -40,8 +40,8 @@ const TOPBAR_KEYS = [
 /** 模块页签（角色图鉴 / 场景库 / 自定义模块）各自单独一个 key，slug 决定 */
 const modTopbarKey = (slug: string) => `nav_mod_${slug}`;
 
-/** 默认只显示「文件浏览 + 素材库」，其余先隐藏 */
-const TOPBAR_DEFAULT_KEYS: string[] = ['nav_bridge', 'nav_library'];
+/** 默认显示「文件浏览 + 素材库 + 角色图鉴」，其余可按需在顶栏设置中开关 */
+const TOPBAR_DEFAULT_KEYS: string[] = ['nav_bridge', 'nav_library', 'nav_mod_anime_oc'];
 
 const TOPBAR_STORE_KEY = 'studio_topbar_items';
 
@@ -143,7 +143,24 @@ export default function App() {
 
   useEffect(() => {
     refreshCore();
+    const onAssetsChanged = () => {
+      void refreshCore();
+    };
+    window.addEventListener('studio:assets-changed', onAssetsChanged);
+    return () => window.removeEventListener('studio:assets-changed', onAssetsChanged);
   }, []);
+
+  useEffect(() => {
+    if (!topbarOpen && !modulesOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setTopbarOpen(false);
+        setModulesOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [topbarOpen, modulesOpen]);
 
   // v1.6：原生壳把访达拖进来的真实磁盘路径交给页面 → 调导入接口 → 刷新素材库
   useEffect(() => {
@@ -386,26 +403,31 @@ export default function App() {
           )}
 
           {showTop('btn_modules') && modulesOpen && (
-            <div
-              style={{
-                position: 'fixed',
-                top: 50,
-                right: 16,
-                width: 340,
-                maxHeight: '75vh',
-                overflowY: 'auto',
-                zIndex: 1100,
-                borderRadius: 12,
-                border: '1px solid rgba(255,255,255,0.14)',
-                background: 'rgba(18, 21, 31, 0.98)',
-                backdropFilter: 'blur(16px)',
-                boxShadow: '0 20px 52px rgba(0,0,0,0.72)',
-                padding: 14,
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 10,
-              }}
-            >
+            <>
+              <div
+                onClick={() => setModulesOpen(false)}
+                style={{ position: 'fixed', inset: 0, zIndex: 299, background: 'transparent' }}
+              />
+              <div
+                style={{
+                  position: 'fixed',
+                  top: 50,
+                  right: 16,
+                  width: 340,
+                  maxHeight: 'calc(100vh - 68px)',
+                  overflowY: 'auto',
+                  zIndex: 300,
+                  borderRadius: 12,
+                  border: '1px solid rgba(255,255,255,0.14)',
+                  background: 'rgba(18, 21, 31, 0.98)',
+                  backdropFilter: 'blur(16px)',
+                  boxShadow: '0 20px 52px rgba(0,0,0,0.72)',
+                  padding: 14,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                }}
+              >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <div>
                   <div style={{ fontSize: 13, fontWeight: 600, color: '#fff' }}>🧩 热插拔模块插槽</div>
@@ -463,10 +485,11 @@ export default function App() {
                 </div>
               ) : (
                 <button className="btn btn-sm" onClick={() => setCreatingMod(true)} style={{ justifyContent: 'center' }}>
-                  <Plus size={12} /> 自建自定义模块（自制“U盘”）
+                  <Plus size={12} /> 新建自定义模块
                 </button>
               )}
-            </div>
+              </div>
+            </>
           )}
 
           {showTop('btn_agent') && (
@@ -511,26 +534,31 @@ export default function App() {
           </button>
 
           {topbarOpen && (
-            <div
-              style={{
-                position: 'fixed',
-                top: 50,
-                right: 16,
-                width: 340,
-                maxHeight: '75vh',
-                overflow: 'hidden',
-                zIndex: 1100,
-                borderRadius: 12,
-                border: '1px solid rgba(255,255,255,0.14)',
-                background: 'rgba(18, 21, 31, 0.98)',
-                backdropFilter: 'blur(16px)',
-                boxShadow: '0 20px 52px rgba(0,0,0,0.72)',
-                padding: 14,
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 10,
-              }}
-            >
+            <>
+              <div
+                onClick={() => setTopbarOpen(false)}
+                style={{ position: 'fixed', inset: 0, zIndex: 299, background: 'transparent' }}
+              />
+              <div
+                style={{
+                  position: 'fixed',
+                  top: 50,
+                  right: 16,
+                  width: 340,
+                  maxHeight: 'calc(100vh - 68px)',
+                  overflow: 'hidden',
+                  zIndex: 300,
+                  borderRadius: 12,
+                  border: '1px solid rgba(255,255,255,0.14)',
+                  background: 'rgba(18, 21, 31, 0.98)',
+                  backdropFilter: 'blur(16px)',
+                  boxShadow: '0 20px 52px rgba(0,0,0,0.72)',
+                  padding: 14,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                }}
+              >
               <div
                 style={{
                   display: 'flex',
@@ -625,7 +653,8 @@ export default function App() {
                   全部显示
                 </button>
               </div>
-            </div>
+              </div>
+            </>
           )}
         </div>
       </header>

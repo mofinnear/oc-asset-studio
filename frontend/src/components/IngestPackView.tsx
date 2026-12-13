@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FolderPlus, Package, RefreshCw, CheckSquare, ShieldCheck, CloudUpload, CloudDownload, Trash2 } from 'lucide-react';
+import { FolderPlus, Package, RefreshCw, CheckSquare, ShieldCheck, CloudUpload, CloudDownload, Trash2, HardDrive, Clock, Play } from 'lucide-react';
 import { api } from '../api';
 import type { AssetItem, CharacterItem, PackRecord, ScanRoot, ScanStats } from '../types';
 
@@ -41,6 +41,54 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
   const [syncPassphrase, setSyncPassphrase] = useState('');
   const [syncBusy, setSyncBusy] = useState(false);
 
+  // Local NAS Scheduled Backup state
+  const [nasTarget, setNasTarget] = useState('/Volumes/NAS_4TB/OC-Asset-Studio-Backup');
+  const [nasSchedule, setNasSchedule] = useState<'off' | 'hourly' | 'daily' | 'weekly'>('daily');
+  const [nasHour, setNasHour] = useState(3);
+  const [nasMinute, setNasMinute] = useState(0);
+  const [nasWeekday, setNasWeekday] = useState(0);
+  const [nasIncludeImages, setNasIncludeImages] = useState(true);
+  const [nasIncludeDb, setNasIncludeDb] = useState(true);
+  const [nasMountInfo, setNasMountInfo] = useState<{
+    mounted: boolean;
+    volume_name: string;
+    avail_gb: number;
+    total_gb: number;
+    volumes: string[];
+  } | null>(null);
+  const [nasStatus, setNasStatus] = useState<{
+    ok: boolean;
+    status: string;
+    last_run_at: string;
+    copied_files: number;
+    skipped_files: number;
+    failed_files: number;
+    copied_bytes: number;
+    db_backed_up: boolean;
+    duration_ms: number;
+    message: string;
+  } | null>(null);
+  const [nasLaunchdLoaded, setNasLaunchdLoaded] = useState(false);
+  const [nasBusy, setNasBusy] = useState(false);
+
+  const loadNasState = async () => {
+    try {
+      const nas = await api.getNasBackup();
+      setNasTarget(nas.config.target_dir || '/Volumes/NAS_4TB/OC-Asset-Studio-Backup');
+      setNasSchedule(nas.config.enabled ? nas.config.schedule_kind : 'off');
+      setNasHour(nas.config.hour ?? 3);
+      setNasMinute(nas.config.minute ?? 0);
+      setNasWeekday(nas.config.weekday ?? 0);
+      setNasIncludeImages(nas.config.include_images ?? true);
+      setNasIncludeDb(nas.config.include_db ?? true);
+      setNasMountInfo(nas.mount_info);
+      setNasStatus(nas.status);
+      setNasLaunchdLoaded(nas.launchd_loaded);
+    } catch {
+      // ignore on older backend
+    }
+  };
+
   const loadData = async () => {
     try {
       const [r, u, w, p, sp] = await Promise.all([
@@ -55,6 +103,7 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
       setFinalWallpapers(w.items);
       setPacks(p);
       setSyncProfiles(sp);
+      await loadNasState();
       if (!packMasterId && w.items.length > 0) {
         setPackMasterId(String(w.items[0].id));
       }
@@ -184,6 +233,198 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
             </span>
           ))}
         </div>
+      </div>
+
+      {/* Local NAS Scheduled Backup Card */}
+      <div className="section-box" style={{ gap: 10 }}>
+        <div className="section-label">
+          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <HardDrive size={14} color="var(--accent)" />
+            本地 NAS 定时增量备份（原图 + 数据库热备）
+          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {nasMountInfo && (
+              <span
+                className="chip"
+                style={{
+                  color: nasMountInfo.mounted ? '#34d399' : '#f87171',
+                  borderColor: nasMountInfo.mounted ? 'rgba(52,211,153,0.4)' : 'rgba(248,113,113,0.4)',
+                }}
+              >
+                {nasMountInfo.mounted
+                  ? `● ${nasMountInfo.volume_name || '目标卷'} 已挂载（可用 ${nasMountInfo.avail_gb >= 1024 ? `${(nasMountInfo.avail_gb / 1024).toFixed(2)} TB` : `${nasMountInfo.avail_gb.toFixed(1)} GB`}）`
+                  : `○ ${nasMountInfo.volume_name || 'NAS'} 未挂载（离线自动安全跳过）`}
+              </span>
+            )}
+            {nasLaunchdLoaded && (
+              <span className="chip chip-accent" title="已注册 macOS LaunchAgent，关闭软件后仍会按时静默备份">
+                <Clock size={11} /> 后台定时已启用
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: '1.8fr 150px auto', gap: 8, alignItems: 'center' }}>
+          <input
+            className="input mono"
+            placeholder="/Volumes/NAS_4TB/OC-Asset-Studio-Backup"
+            value={nasTarget}
+            onChange={(e) => setNasTarget(e.target.value)}
+            title="本地已挂载 NAS 的备份目标目录"
+          />
+          <select
+            className="select"
+            value={nasSchedule}
+            onChange={(e) => setNasSchedule(e.target.value as 'off' | 'hourly' | 'daily' | 'weekly')}
+          >
+            <option value="off">关闭定时（仅手动）</option>
+            <option value="hourly">每小时自动备份</option>
+            <option value="daily">每天定时备份</option>
+            <option value="weekly">每周定时备份</option>
+          </select>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {nasSchedule === 'weekly' && (
+              <select
+                className="select"
+                style={{ width: 84 }}
+                value={nasWeekday}
+                onChange={(e) => setNasWeekday(Number(e.target.value))}
+              >
+                <option value={0}>周日</option>
+                <option value={1}>周一</option>
+                <option value={2}>周二</option>
+                <option value={3}>周三</option>
+                <option value={4}>周四</option>
+                <option value={5}>周五</option>
+                <option value={6}>周六</option>
+              </select>
+            )}
+            {(nasSchedule === 'daily' || nasSchedule === 'weekly') && (
+              <select
+                className="select"
+                style={{ width: 74 }}
+                value={nasHour}
+                onChange={(e) => setNasHour(Number(e.target.value))}
+                title="小时"
+              >
+                {Array.from({ length: 24 }, (_, h) => (
+                  <option key={h} value={h}>
+                    {String(h).padStart(2, '0')} 时
+                  </option>
+                ))}
+              </select>
+            )}
+            {nasSchedule !== 'off' && (
+              <select
+                className="select"
+                style={{ width: 74 }}
+                value={nasMinute}
+                onChange={(e) => setNasMinute(Number(e.target.value))}
+                title="分钟"
+              >
+                {[0, 15, 30, 45].map((m) => (
+                  <option key={m} value={m}>
+                    {String(m).padStart(2, '0')} 分
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 14, fontSize: 12, color: 'var(--text-muted)' }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={nasIncludeImages}
+                onChange={(e) => setNasIncludeImages(e.target.checked)}
+              />
+              增量备份全部已入库原图（只增不删，防止本地误删连带清空 NAS）
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={nasIncludeDb}
+                onChange={(e) => setNasIncludeDb(e.target.checked)}
+              />
+              热备份数据库与 V1→Vn 创作记录
+            </label>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <button
+              className="btn btn-sm"
+              disabled={nasBusy}
+              onClick={async () => {
+                setNasBusy(true);
+                try {
+                  const enabled = nasSchedule !== 'off';
+                  await api.saveNasBackup({
+                    enabled,
+                    target_dir: nasTarget.trim(),
+                    schedule_kind: nasSchedule,
+                    hour: nasHour,
+                    minute: nasMinute,
+                    weekday: nasWeekday,
+                    include_images: nasIncludeImages,
+                    include_db: nasIncludeDb,
+                  });
+                  await loadNasState();
+                  onNotify(
+                    enabled
+                      ? '已保存并启用 macOS 后台定时备份（关闭软件也会按时执行）'
+                      : '已保存 NAS 备份配置（已关闭后台定时）'
+                  );
+                } catch (e: any) {
+                  onNotify(`保存 NAS 备份配置失败: ${e.message}`);
+                } finally {
+                  setNasBusy(false);
+                }
+              }}
+            >
+              <Clock size={12} /> {nasSchedule === 'off' ? '保存配置' : '保存并启用定时'}
+            </button>
+            <button
+              className="btn btn-primary btn-sm"
+              disabled={nasBusy}
+              onClick={async () => {
+                setNasBusy(true);
+                try {
+                  const res = await api.runNasBackupNow(nasTarget.trim());
+                  await loadNasState();
+                  onNotify(res.message);
+                } catch (e: any) {
+                  onNotify(`立即备份失败: ${e.message}`);
+                } finally {
+                  setNasBusy(false);
+                }
+              }}
+            >
+              <Play size={12} /> {nasBusy ? '备份中…' : '立即备份到 NAS'}
+            </button>
+          </div>
+        </div>
+
+        {nasStatus && (
+          <div
+            style={{
+              fontSize: 11.5,
+              padding: '6px 10px',
+              borderRadius: 6,
+              background: 'var(--bg)',
+              border: '1px solid var(--border)',
+              color: nasStatus.ok ? 'var(--text-muted)' : '#fca5a5',
+              display: 'flex',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+            }}
+          >
+            <span>最近备份（{nasStatus.last_run_at}）：{nasStatus.message}</span>
+            <span style={{ color: 'var(--text-dim)' }}>耗时 {(nasStatus.duration_ms / 1000).toFixed(1)}s</span>
+          </div>
+        )}
       </div>
 
       {/* E2EE Cloud Sync Card */}

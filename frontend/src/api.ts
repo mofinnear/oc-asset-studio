@@ -304,6 +304,71 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ profile_id, passphrase }),
     }),
+  getNasBackup: () =>
+    request<{
+      config: {
+        enabled: boolean;
+        target_dir: string;
+        schedule_kind: 'off' | 'hourly' | 'daily' | 'weekly';
+        hour: number;
+        minute: number;
+        weekday: number;
+        include_images: boolean;
+        include_db: boolean;
+      };
+      status: {
+        ok: boolean;
+        status: string;
+        last_run_at: string;
+        target_dir: string;
+        copied_files: number;
+        skipped_files: number;
+        failed_files: number;
+        copied_bytes: number;
+        db_backed_up: boolean;
+        duration_ms: number;
+        message: string;
+      } | null;
+      mount_info: {
+        mounted: boolean;
+        volume_name: string;
+        avail_gb: number;
+        total_gb: number;
+        volumes: string[];
+      };
+      launchd_loaded: boolean;
+      plist_path: string;
+    }>('/api/nas-backup/config'),
+  saveNasBackup: (config: {
+    enabled: boolean;
+    target_dir: string;
+    schedule_kind: 'off' | 'hourly' | 'daily' | 'weekly';
+    hour: number;
+    minute: number;
+    weekday: number;
+    include_images: boolean;
+    include_db: boolean;
+  }) =>
+    request<{ ok: boolean; launchd_loaded: boolean }>('/api/nas-backup/config', {
+      method: 'POST',
+      body: JSON.stringify(config),
+    }),
+  runNasBackupNow: (target_dir?: string) =>
+    request<{
+      ok: boolean;
+      status: string;
+      last_run_at: string;
+      copied_files: number;
+      skipped_files: number;
+      failed_files: number;
+      copied_bytes: number;
+      db_backed_up: boolean;
+      duration_ms: number;
+      message: string;
+    }>('/api/nas-backup/run', {
+      method: 'POST',
+      body: JSON.stringify(target_dir ? { target_dir } : {}),
+    }),
   getPendingDeletes: () => request<PendingDeleteItem[]>('/api/pending-deletes'),
   stagePendingDelete: (asset_ids: number[], reason: string, requested_by = 'user') =>
     request<{ ok: boolean; staged_count: number; errors?: string[]; notice?: string }>('/api/pending-deletes/stage', {

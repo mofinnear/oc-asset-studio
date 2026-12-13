@@ -43,8 +43,9 @@ use oc_asset_studio::reconcile::{
 };
 use oc_asset_studio::scanner::{auto_classify_character_assets, run_scan};
 use oc_asset_studio::sync::{
-    delete_sync_profile, list_sync_profiles, pull_encrypted_sync, push_encrypted_sync,
-    save_sync_profile, RunSyncReq, SaveSyncProfileReq,
+    delete_sync_profile, get_nas_backup_state, list_sync_profiles, pull_encrypted_sync,
+    push_encrypted_sync, run_nas_backup_now, save_nas_backup_config, save_sync_profile,
+    NasBackupConfig, RunSyncReq, SaveSyncProfileReq,
 };
 use oc_asset_studio::worlds::{
     add_character_relation, add_world_location, delete_character_relation, delete_world,
@@ -3043,6 +3044,36 @@ async fn api_sync_pull(Json(req): Json<RunSyncReq>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct RunNasBackupReq {
+    target_dir: Option<String>,
+}
+
+async fn api_get_nas_backup() -> Response {
+    match tokio::task::spawn_blocking(get_nas_backup_state).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_save_nas_backup(Json(cfg): Json<NasBackupConfig>) -> Response {
+    match tokio::task::spawn_blocking(move || save_nas_backup_config(cfg)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_run_nas_backup(body: Option<Json<RunNasBackupReq>>) -> Response {
+    let target = body.and_then(|Json(r)| r.target_dir);
+    match tokio::task::spawn_blocking(move || run_nas_backup_now(target)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 async fn api_list_ai_tags() -> Response {
     match tokio::task::spawn_blocking(|| {
         let conn = open_conn()?;
@@ -3484,6 +3515,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/sync/profiles/{id}", delete(api_delete_sync_profile))
         .route("/api/sync/push", post(api_sync_push))
         .route("/api/sync/pull", post(api_sync_pull))
+        .route("/api/nas-backup/config", get(api_get_nas_backup))
+        .route("/api/nas-backup/config", post(api_save_nas_backup))
+        .route("/api/nas-backup/run", post(api_run_nas_backup))
         .route("/api/provenance/overview", get(api_provenance_overview))
         .route("/api/provenance/sessions", get(api_provenance_sessions))
         .route("/api/provenance/characters", get(api_provenance_characters))

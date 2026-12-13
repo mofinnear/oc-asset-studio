@@ -86,6 +86,7 @@ export default function App() {
   const [collections, setCollections] = useState<CollectionItem[]>([]);
   const [focusAssetId, setFocusAssetId] = useState<number | null>(null);
   const [compareAssetId, setCompareAssetId] = useState<number | null>(null);
+  const [lineageNavIds, setLineageNavIds] = useState<number[]>([]);
   const [lineageReturnTab, setLineageReturnTab] = useState<Tab | null>(null);
   const [rosterCharId, setRosterCharId] = useState<number | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -267,12 +268,13 @@ export default function App() {
     }
   };
 
-  const openLineage = (assetId: number, compareId?: number) => {
+  const openLineage = (assetId: number, compareId?: number, navIds?: number[]) => {
     if (tab !== 'lineage') {
       setLineageReturnTab(tab);
     }
     setFocusAssetId(assetId);
     setCompareAssetId(compareId ?? null);
+    setLineageNavIds(navIds ?? []);
     setTab('lineage');
   };
 
@@ -710,6 +712,7 @@ export default function App() {
           <LineageWorkbench
             focusAssetId={focusAssetId}
             initialCompareId={compareAssetId}
+            navAssetIds={lineageNavIds}
             returnLabel={lineageBackLabel}
             onBack={() => setTab(lineageReturnTab || 'hub')}
             onSelectFocus={(id) => {

@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Columns,
   Copy,
@@ -81,6 +82,7 @@ const SafeAssetImage: React.FC<{
 interface Props {
   focusAssetId: number | null;
   initialCompareId?: number | null;
+  navAssetIds?: number[];
   returnLabel?: string;
   onBack?: () => void;
   onSelectFocus: (id: number) => void;
@@ -90,6 +92,7 @@ interface Props {
 export const LineageWorkbench: React.FC<Props> = ({
   focusAssetId,
   initialCompareId,
+  navAssetIds,
   returnLabel,
   onBack,
   onSelectFocus,
@@ -151,6 +154,43 @@ export const LineageWorkbench: React.FC<Props> = ({
       // ignore storage errors
     }
   };
+
+  const navList =
+    navAssetIds && navAssetIds.length > 1
+      ? navAssetIds
+      : graph?.nodes && graph.nodes.length > 1
+        ? graph.nodes.map((n) => n.id)
+        : [];
+  const curNavIdx = focusAssetId !== null ? navList.indexOf(focusAssetId) : -1;
+  const prevAssetId = curNavIdx > 0 ? navList[curNavIdx - 1] : null;
+  const nextAssetId = curNavIdx >= 0 && curNavIdx < navList.length - 1 ? navList[curNavIdx + 1] : null;
+
+  const goNav = (id: number | null) => {
+    if (id === null) return;
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    onSelectFocus(id);
+  };
+
+  useEffect(() => {
+    if (navList.length <= 1) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (showVersionModal || ctxMenu) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
+      if (e.key === 'ArrowLeft' && prevAssetId !== null) {
+        e.preventDefault();
+        goNav(prevAssetId);
+      } else if (e.key === 'ArrowRight' && nextAssetId !== null) {
+        e.preventDefault();
+        goNav(nextAssetId);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [prevAssetId, nextAssetId, navList.length, showVersionModal, ctxMenu]);
 
   useEffect(() => {
     const clearDrag = () => {
@@ -451,6 +491,33 @@ export const LineageWorkbench: React.FC<Props> = ({
                   <ArrowLeft size={13} /> {returnLabel || '返回上一页'}
                 </button>
               )}
+              {navList.length > 1 && curNavIdx >= 0 && (
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <button
+                    className="btn btn-sm"
+                    disabled={prevAssetId === null}
+                    onClick={() => goNav(prevAssetId)}
+                    title="上一张图片（←）"
+                    aria-label="上一张图片"
+                    style={{ padding: '4px 7px' }}
+                  >
+                    <ChevronLeft size={14} />
+                  </button>
+                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', minWidth: 44, textAlign: 'center' }}>
+                    {curNavIdx + 1} / {navList.length}
+                  </span>
+                  <button
+                    className="btn btn-sm"
+                    disabled={nextAssetId === null}
+                    onClick={() => goNav(nextAssetId)}
+                    title="下一张图片（→）"
+                    aria-label="下一张图片"
+                    style={{ padding: '4px 7px' }}
+                  >
+                    <ChevronRight size={14} />
+                  </button>
+                </div>
+              )}
               <button
                 className={`btn btn-sm ${!compareEnabled ? 'btn-primary' : ''}`}
                 onClick={() => toggleCompareEnabled(false)}
@@ -534,6 +601,70 @@ export const LineageWorkbench: React.FC<Props> = ({
                       <b style={{ color: 'var(--accent)' }}>单图预览</b> · {rightAsset.filename} (V{rightAsset.version_num})
                     </div>
                     <SafeAssetImage asset={rightAsset} style={imgTransform} />
+                    {prevAssetId !== null && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          goNav(prevAssetId);
+                        }}
+                        title="上一张图片（←）"
+                        aria-label="上一张图片"
+                        style={{
+                          position: 'absolute',
+                          left: 14,
+                          top: '50%',
+                          transform: 'translateY(-50%)',
+                          zIndex: 8,
+                          width: 38,
+                          height: 38,
+                          borderRadius: '50%',
+                          border: '1px solid rgba(255,255,255,0.18)',
+                          background: 'rgba(15, 18, 28, 0.72)',
+                          backdropFilter: 'blur(8px)',
+                          color: '#eef1f8',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <ChevronLeft size={20} />
+                      </button>
+                    )}
+                    {nextAssetId !== null && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          goNav(nextAssetId);
+                        }}
+                        title="下一张图片（→）"
+                        aria-label="下一张图片"
+                        style={{
+                          position: 'absolute',
+                          right: 14,
+                          top: '50%',
+                          transform: 'translateY(-50%)',
+                          zIndex: 8,
+                          width: 38,
+                          height: 38,
+                          borderRadius: '50%',
+                          border: '1px solid rgba(255,255,255,0.18)',
+                          background: 'rgba(15, 18, 28, 0.72)',
+                          backdropFilter: 'blur(8px)',
+                          color: '#eef1f8',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <ChevronRight size={20} />
+                      </button>
+                    )}
                   </>
                 )}
               </div>

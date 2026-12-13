@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Copy,
   FolderPlus,
@@ -60,7 +61,7 @@ interface Props {
   characters: CharacterItem[];
   selectedCharId?: number | null;
   onSelectCharId?: (id: number | null) => void;
-  onOpenLineage: (assetId: number, compareId?: number) => void;
+  onOpenLineage: (assetId: number, compareId?: number, navIds?: number[]) => void;
   onRefresh?: () => Promise<void> | void;
   refreshing?: boolean;
   onNotify: (msg: string) => void;
@@ -440,11 +441,44 @@ export const RosterView: React.FC<Props> = ({
     );
   }
 
+  const selectedCharIdx = selected ? characters.findIndex((c) => c.id === selected.id) : -1;
+  const prevChar = selectedCharIdx > 0 ? characters[selectedCharIdx - 1] : null;
+  const nextChar =
+    selectedCharIdx >= 0 && selectedCharIdx < characters.length - 1
+      ? characters[selectedCharIdx + 1]
+      : null;
+
+  useEffect(() => {
+    if (!selected || showAttachModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
+      if (e.key === 'ArrowLeft' && prevChar) {
+        e.preventDefault();
+        setSelected(prevChar);
+      } else if (e.key === 'ArrowRight' && nextChar) {
+        e.preventDefault();
+        setSelected(nextChar);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selected?.id, prevChar?.id, nextChar?.id, showAttachModal]);
+
   if (selected) {
     // Deduplicate by asset id so cards never appear twice
     const uniqueAssets = Array.from(new Map(charAssets.map((a) => [a.id, a])).values());
     const sheets = uniqueAssets.filter((a) => a.asset_type === 'sheet').sort((a, b) => a.version_num - b.version_num);
     const scenes = uniqueAssets.filter((a) => a.asset_type !== 'sheet');
+    const orderedAssetIds = Array.from(
+      new Set([
+        ...(selected.canonical_asset_id ? [selected.canonical_asset_id] : []),
+        ...sheets.map((a) => a.id),
+        ...scenes.map((a) => a.id),
+      ])
+    );
 
     return (
       <div style={{ display: 'flex', flex: 1, width: '100%', minWidth: 0, height: '100%', minHeight: 0, overflow: 'hidden' }}>
@@ -462,6 +496,28 @@ export const RosterView: React.FC<Props> = ({
               <button className="btn btn-sm" onClick={() => setSelected(null)} title="返回全部主角">
                 <ArrowLeft size={14} /> 返回
               </button>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                <button
+                  className="btn btn-sm"
+                  disabled={!prevChar}
+                  onClick={() => prevChar && setSelected(prevChar)}
+                  title={prevChar ? `上一位：#${prevChar.code} ${prevChar.name_zh}（←）` : '已是第一位角色'}
+                  aria-label="上一位角色"
+                  style={{ padding: '4px 6px' }}
+                >
+                  <ChevronLeft size={14} />
+                </button>
+                <button
+                  className="btn btn-sm"
+                  disabled={!nextChar}
+                  onClick={() => nextChar && setSelected(nextChar)}
+                  title={nextChar ? `下一位：#${nextChar.code} ${nextChar.name_zh}（→）` : '已是最后一位角色'}
+                  aria-label="下一位角色"
+                  style={{ padding: '4px 6px' }}
+                >
+                  <ChevronRight size={14} />
+                </button>
+              </div>
               <span className="mono" style={{ fontSize: 12, color: 'var(--accent)', fontWeight: 600 }}>
                 #{selected.code}
               </span>
@@ -572,7 +628,7 @@ export const RosterView: React.FC<Props> = ({
               cursor: selected.canonical_asset_id ? 'pointer' : 'default',
               borderRadius: 12,
             }}
-            onClick={() => selected.canonical_asset_id && onOpenLineage(selected.canonical_asset_id)}
+            onClick={() => selected.canonical_asset_id && onOpenLineage(selected.canonical_asset_id, undefined, orderedAssetIds)}
             title={selected.canonical_asset_id ? '点击查看大图预览' : undefined}
           >
             <div
@@ -739,7 +795,7 @@ export const RosterView: React.FC<Props> = ({
               <div
                 key={a.id}
                 className="dam-tile"
-                onClick={() => onOpenLineage(a.id)}
+                onClick={() => onOpenLineage(a.id, undefined, orderedAssetIds)}
                 style={{ cursor: 'pointer', overflow: 'hidden' }}
               >
                 <div className="dam-tile-media">
@@ -793,7 +849,7 @@ export const RosterView: React.FC<Props> = ({
                 <div
                   key={a.id}
                   className="dam-tile"
-                  onClick={() => onOpenLineage(a.id)}
+                  onClick={() => onOpenLineage(a.id, undefined, orderedAssetIds)}
                   style={{ cursor: 'pointer', overflow: 'hidden' }}
                 >
                   <div className="dam-tile-media">

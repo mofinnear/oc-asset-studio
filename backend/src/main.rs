@@ -41,7 +41,7 @@ use oc_asset_studio::provenance_html;
 use oc_asset_studio::reconcile::{
     reconcile_disk_state, spawn_startup_reconcile, DEFAULT_TIMEOUT, SCAN_HOOK_TIMEOUT,
 };
-use oc_asset_studio::scanner::run_scan;
+use oc_asset_studio::scanner::{auto_classify_character_assets, run_scan};
 use oc_asset_studio::sync::{
     delete_sync_profile, list_sync_profiles, pull_encrypted_sync, push_encrypted_sync,
     save_sync_profile, RunSyncReq, SaveSyncProfileReq,
@@ -86,6 +86,16 @@ async fn api_characters() -> Response {
     .await
     {
         Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_auto_classify_character(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || auto_classify_character_assets(id)).await {
+        Ok(Ok((checked, updated))) => {
+            Json(json!({ "ok": true, "checked": checked, "updated": updated })).into_response()
+        }
         Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -2450,6 +2460,7 @@ async fn main() -> anyhow::Result<()> {
     let mut app = Router::new()
         .route("/api/summary", get(api_summary))
         .route("/api/characters", get(api_characters))
+        .route("/api/characters/{id}/auto-classify", post(api_auto_classify_character))
         .route("/api/characters/{id}/world-context", get(api_character_world_context))
         .route("/api/worlds", get(api_list_worlds))
         .route("/api/worlds", post(api_save_world))

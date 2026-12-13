@@ -173,13 +173,18 @@ export const LineageWorkbench: React.FC<Props> = ({
   };
 
   useEffect(() => {
-    if (navList.length <= 1) return;
     const onKey = (e: KeyboardEvent) => {
       if (showVersionModal || ctxMenu) return;
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const el = e.target as HTMLElement | null;
       const tag = el?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
+      if (e.key === 'Escape' && onBack) {
+        e.preventDefault();
+        onBack();
+        return;
+      }
+      if (navList.length <= 1) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === 'ArrowLeft' && prevAssetId !== null) {
         e.preventDefault();
         goNav(prevAssetId);
@@ -190,7 +195,7 @@ export const LineageWorkbench: React.FC<Props> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [prevAssetId, nextAssetId, navList.length, showVersionModal, ctxMenu]);
+  }, [prevAssetId, nextAssetId, navList.length, showVersionModal, ctxMenu, onBack]);
 
   useEffect(() => {
     const clearDrag = () => {

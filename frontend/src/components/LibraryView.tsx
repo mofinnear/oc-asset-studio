@@ -2027,9 +2027,12 @@ export const LibraryView: React.FC<Props> = ({
                     <select className="select" value={assetType} onChange={(e) => setAssetType(e.target.value)}>
                       <option value="all">全部</option>
                       <option value="sheet">定妆设定表</option>
-                      <option value="wallpaper">场景壁纸</option>
+                      <option value="expression">表情设定</option>
+                      <option value="outfit">服装设计</option>
+                      <option value="pose">动作姿态</option>
+                      <option value="concept">概念设定</option>
+                      <option value="wallpaper">角色场景图</option>
                       <option value="pilot">画风实验</option>
-                      <option value="concept">早期概念/OC</option>
                       <option value="document">文档</option>
                     </select>
                   </div>

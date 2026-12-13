@@ -19,6 +19,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Trash2,
   Users,
   X,
@@ -39,6 +40,45 @@ import { WorldDetailView } from './WorldDetailView';
 const ROSTER_SIDEBAR_KEY = 'studio.roster.sidebarOpen';
 const ROSTER_LAYOUT_KEY = 'studio.roster.layoutMode';
 const ROSTER_TILE_SIZE_KEY = 'studio.roster.tileSize';
+
+type CategoryFilter =
+  | 'all'
+  | 'design'
+  | 'scene'
+  | 'sheet'
+  | 'expression'
+  | 'outfit'
+  | 'pose'
+  | 'concept'
+  | 'wallpaper'
+  | 'pilot';
+
+interface AssetCategoryMeta {
+  key: 'sheet' | 'expression' | 'outfit' | 'pose' | 'concept' | 'wallpaper' | 'pilot';
+  group: 'design' | 'scene';
+  label: string;
+  shortLabel: string;
+  color: string;
+}
+
+const ASSET_CATEGORIES: AssetCategoryMeta[] = [
+  { key: 'sheet', group: 'design', label: '定妆设定表', shortLabel: '定妆', color: '#67e8f9' },
+  { key: 'expression', group: 'design', label: '表情设定', shortLabel: '表情', color: '#fbbf24' },
+  { key: 'outfit', group: 'design', label: '服装设计', shortLabel: '服装', color: '#f472b6' },
+  { key: 'pose', group: 'design', label: '动作姿态', shortLabel: '动作', color: '#34d399' },
+  { key: 'concept', group: 'design', label: '概念设定', shortLabel: '概念', color: '#a78bfa' },
+  { key: 'wallpaper', group: 'scene', label: '角色场景图', shortLabel: '场景', color: '#60a5fa' },
+  { key: 'pilot', group: 'scene', label: '画风实验', shortLabel: '实验', color: '#94a3b8' },
+];
+
+const DESIGN_TYPE_SET = new Set<string>(['sheet', 'expression', 'outfit', 'pose', 'concept']);
+
+function getCategoryMeta(assetType: string): AssetCategoryMeta {
+  return (
+    ASSET_CATEGORIES.find((c) => c.key === assetType) ||
+    ASSET_CATEGORIES.find((c) => c.key === 'wallpaper')!
+  );
+}
 
 function readSidebarOpen(): boolean {
   try {
@@ -252,6 +292,8 @@ export const RosterView: React.FC<Props> = ({
   const [batchRenameAssets, setBatchRenameAssets] = useState<AssetItem[] | null>(null);
   const [transferModal, setTransferModal] = useState<{ mode: 'move' | 'copy'; assets: AssetItem[] } | null>(null);
   const [quickDirs, setQuickDirs] = useState<{ label: string; path: string }[]>([]);
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
+  const [classifying, setClassifying] = useState(false);
 
   useEffect(() => {
     api
@@ -266,6 +308,7 @@ export const RosterView: React.FC<Props> = ({
     setCheckedIds([]);
     shiftAnchorIdRef.current = null;
     setCtxMenu(null);
+    setCategoryFilter('all');
   }, [selected?.id]);
 
   useEffect(() => {
@@ -519,11 +562,14 @@ export const RosterView: React.FC<Props> = ({
     [charAssets]
   );
   const sheets = useMemo(
-    () => uniqueAssets.filter((a) => a.asset_type === 'sheet').sort((a, b) => a.version_num - b.version_num),
+    () =>
+      uniqueAssets
+        .filter((a) => DESIGN_TYPE_SET.has(a.asset_type))
+        .sort((a, b) => a.version_num - b.version_num),
     [uniqueAssets]
   );
   const scenes = useMemo(
-    () => uniqueAssets.filter((a) => a.asset_type !== 'sheet'),
+    () => uniqueAssets.filter((a) => !DESIGN_TYPE_SET.has(a.asset_type)),
     [uniqueAssets]
   );
   const orderedGalleryAssets = useMemo(() => [...sheets, ...scenes], [sheets, scenes]);
@@ -536,6 +582,41 @@ export const RosterView: React.FC<Props> = ({
       .then((res) => setCharAssets(res.items))
       .catch(() => {});
     notifyAssetsChanged();
+  };
+
+  const handleSetCategory = async (targetAssets: AssetItem[], nextType: string) => {
+    if (targetAssets.length === 0) return;
+    const ids = targetAssets.map((a) => a.id);
+    const meta = getCategoryMeta(nextType);
+    try {
+      await api.batchUpdateAssets({ asset_ids: ids, asset_type: nextType });
+      const idSet = new Set(ids);
+      setCharAssets((prev) =>
+        prev.map((a) => (idSet.has(a.id) ? { ...a, asset_type: nextType } : a))
+      );
+      notifyAssetsChanged();
+      onNotify(`已将 ${ids.length} 张图片归类为「${meta.label}」`);
+    } catch (e: any) {
+      onNotify(`设置分类失败: ${e?.message || e}`);
+    }
+  };
+
+  const handleAutoClassify = async () => {
+    if (!selected || classifying) return;
+    setClassifying(true);
+    try {
+      const res = await api.autoClassifyCharacter(selected.id);
+      reloadSelectedAssets();
+      onNotify(
+        res.updated > 0
+          ? `自动分类完成：检查 ${res.checked} 张，已重新归类 ${res.updated} 张（已手动设置的分类保持不变）`
+          : `自动分类完成：检查 ${res.checked} 张，当前分类均已准确`
+      );
+    } catch (e: any) {
+      onNotify(`自动分类失败: ${e?.message || e}`);
+    } finally {
+      setClassifying(false);
+    }
   };
 
   const handleStageDeleteAssets = async (targetAssets: AssetItem[]) => {
@@ -576,9 +657,13 @@ export const RosterView: React.FC<Props> = ({
         return;
       }
 
-      if (e.key === 'Escape' && checkedIds.length > 0) {
+      if (e.key === 'Escape') {
         e.preventDefault();
-        setCheckedIds([]);
+        if (checkedIds.length > 0) {
+          setCheckedIds([]);
+        } else {
+          setSelected(null);
+        }
         return;
       }
 
@@ -737,6 +822,18 @@ export const RosterView: React.FC<Props> = ({
             navigator.clipboard.writeText(targetAssets.map((x) => x.primary_path).join('\n'));
             onNotify(isMulti ? `已复制 ${targetAssets.length} 个文件地址` : '已复制文件地址');
           },
+        },
+        {
+          id: 'set-category',
+          label: isMulti ? `设置 ${targetAssets.length} 张图片分类` : '设置图片分类',
+          icon: '🏷️',
+          dividerBefore: true,
+          submenu: ASSET_CATEGORIES.map((cat) => ({
+            id: `cat-${cat.key}`,
+            label: `${cat.group === 'design' ? '设计 · ' : '场景 · '}${cat.label}`,
+            color: cat.color,
+            onClick: () => void handleSetCategory(targetAssets, cat.key),
+          })),
         },
         {
           id: 'rename',
@@ -1131,10 +1228,92 @@ export const RosterView: React.FC<Props> = ({
             )}
           </div>
 
-          {/* Clean Sheet Iterations */}
-          {sheets.length > 0 && (() => {
-            const renderSheetCard = (a: AssetItem) => {
+          {/* Category Filter Bar: Design (White-backdrop / Subtypes) vs Scene */}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 8,
+              padding: '8px 10px',
+              borderRadius: 10,
+              background: 'var(--surface)',
+              border: '1px solid var(--border)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+              <button
+                className={`btn btn-sm ${categoryFilter === 'all' ? 'btn-primary' : ''}`}
+                onClick={() => setCategoryFilter('all')}
+              >
+                全部 ({uniqueAssets.length})
+              </button>
+              <button
+                className={`btn btn-sm ${categoryFilter === 'design' ? 'btn-primary' : ''}`}
+                onClick={() => setCategoryFilter('design')}
+                title="白底设定表、表情、服装、动作与概念设计图"
+              >
+                角色设计图 ({sheets.length})
+              </button>
+              <button
+                className={`btn btn-sm ${categoryFilter === 'scene' ? 'btn-primary' : ''}`}
+                onClick={() => setCategoryFilter('scene')}
+                title="带场景氛围的角色插画、壁纸与画风实验"
+              >
+                角色场景图 ({scenes.length})
+              </button>
+
+              <span style={{ width: 1, height: 16, background: 'var(--border)', margin: '0 2px' }} />
+
+              {ASSET_CATEGORIES.filter((c) => c.group === 'design').map((cat) => {
+                const cnt = uniqueAssets.filter((a) => a.asset_type === cat.key).length;
+                const active = categoryFilter === cat.key;
+                return (
+                  <button
+                    key={cat.key}
+                    className="btn btn-sm"
+                    onClick={() => setCategoryFilter(active ? 'all' : cat.key)}
+                    style={{
+                      fontSize: 11,
+                      padding: '3px 8px',
+                      borderColor: active ? cat.color : undefined,
+                      background: active ? 'rgba(103, 232, 249, 0.14)' : undefined,
+                      color: active ? '#fff' : cnt > 0 ? 'var(--text-muted)' : 'var(--text-dim)',
+                    }}
+                    title={`只看「${cat.label}」（右键图片可手动归类）`}
+                  >
+                    <span
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: '50%',
+                        background: cat.color,
+                        display: 'inline-block',
+                      }}
+                    />
+                    {cat.shortLabel}
+                    {cnt > 0 ? ` (${cnt})` : ''}
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              className="btn btn-sm"
+              disabled={classifying || uniqueAssets.length === 0}
+              onClick={() => void handleAutoClassify()}
+              title="按白底像素检测与关键词自动区分角色设计图、表情/服装/动作与角色场景图（不覆盖你手动设置的分类）"
+            >
+              <Sparkles size={13} /> {classifying ? '识别中…' : '自动分白底/场景'}
+            </button>
+          </div>
+
+          {/* Gallery Sections (Split or Filtered by Category) */}
+          {(() => {
+            const renderAssetCard = (a: AssetItem, showCatBadge: boolean) => {
               const isChecked = checkedIdSet.has(a.id);
+              const meta = getCategoryMeta(a.asset_type);
               return (
                 <div
                   key={a.id}
@@ -1155,93 +1334,43 @@ export const RosterView: React.FC<Props> = ({
                     >
                       {isChecked && <Check size={12} />}
                     </button>
-                    <div className="thumb-badges">
-                      <span className="chip chip-accent" style={{ background: 'rgba(10,12,18,0.75)', backdropFilter: 'blur(4px)' }}>
-                        V{a.version_num}
-                      </span>
+                    <div className="thumb-badges" style={{ display: 'flex', gap: 4 }}>
+                      {showCatBadge && (
+                        <span
+                          className="chip"
+                          style={{
+                            background: 'rgba(10,12,18,0.78)',
+                            borderColor: meta.color,
+                            color: meta.color,
+                            backdropFilter: 'blur(4px)',
+                          }}
+                        >
+                          {meta.shortLabel}
+                        </span>
+                      )}
+                      {a.version_num > 1 && (
+                        <span
+                          className="chip chip-violet"
+                          style={{ background: 'rgba(10,12,18,0.75)', backdropFilter: 'blur(4px)' }}
+                        >
+                          V{a.version_num}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
               );
             };
-            const cols: AssetItem[][] = Array.from({ length: colCount }, () => []);
-            sheets.forEach((a, i) => cols[i % colCount].push(a));
-            return (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-muted)' }}>
-                  定妆设定表（{sheets.length}）
-                </div>
-                {layoutMode === 'masonry' ? (
-                  <div className="dam-masonry">
-                    {cols.map((col, ci) => (
-                      <div key={ci} className="dam-masonry-col">
-                        {col.map(renderSheetCard)}
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div
-                    className="dam-grid"
-                    style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))` }}
-                  >
-                    {sheets.map(renderSheetCard)}
-                  </div>
-                )}
-              </div>
-            );
-          })()}
 
-          {/* Clean Related Scenes Gallery */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingBottom: checkedIds.length > 0 ? 64 : 16 }}>
-            <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-muted)' }}>
-              关联壁纸与场景（{scenes.length}）
-            </div>
-            {loadingAssets ? (
-              <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>加载中…</div>
-            ) : scenes.length === 0 ? (
-              <div style={{ color: 'var(--text-dim)', fontSize: 12, padding: '8px 0' }}>暂无关联场景图</div>
-            ) : (() => {
-              const renderSceneCard = (a: AssetItem) => {
-                const isChecked = checkedIdSet.has(a.id);
-                return (
-                  <div
-                    key={a.id}
-                    data-asset-id={a.id}
-                    className={`dam-tile ${isChecked ? 'checked' : ''}`}
-                    onClick={(e) => handleGalleryCardClick(a, e)}
-                    onContextMenu={(e) => handleAssetContextMenu(a, e)}
-                    style={{ cursor: 'pointer', overflow: 'hidden' }}
-                  >
-                    <div className="dam-tile-media">
-                      <img src={a.thumb_url} alt={a.filename} loading="lazy" draggable={false} />
-                      <button
-                        type="button"
-                        className="dam-tile-check"
-                        onClick={(e) => handleToggleCheck(a.id, e)}
-                        title={isChecked ? '取消选择' : '多选此图'}
-                        aria-label={isChecked ? '取消选择' : '多选此图'}
-                      >
-                        {isChecked && <Check size={12} />}
-                      </button>
-                      {a.version_num > 1 && (
-                        <div className="thumb-badges">
-                          <span className="chip chip-violet" style={{ background: 'rgba(10,12,18,0.75)', backdropFilter: 'blur(4px)' }}>
-                            V{a.version_num}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              };
+            const renderGalleryGrid = (list: AssetItem[], showCatBadge: boolean) => {
               if (layoutMode === 'masonry') {
                 const cols: AssetItem[][] = Array.from({ length: colCount }, () => []);
-                scenes.forEach((a, i) => cols[i % colCount].push(a));
+                list.forEach((a, i) => cols[i % colCount].push(a));
                 return (
                   <div className="dam-masonry">
                     {cols.map((col, ci) => (
                       <div key={ci} className="dam-masonry-col">
-                        {col.map(renderSceneCard)}
+                        {col.map((a) => renderAssetCard(a, showCatBadge))}
                       </div>
                     ))}
                   </div>
@@ -1252,11 +1381,78 @@ export const RosterView: React.FC<Props> = ({
                   className="dam-grid"
                   style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))` }}
                 >
-                  {scenes.map(renderSceneCard)}
+                  {list.map((a) => renderAssetCard(a, showCatBadge))}
                 </div>
               );
-            })()}
-          </div>
+            };
+
+            if (categoryFilter === 'all') {
+              return (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 18, paddingBottom: checkedIds.length > 0 ? 64 : 16 }}>
+                  {sheets.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-muted)' }}>
+                        角色设计图 · 白底/设定（{sheets.length}）
+                      </div>
+                      {renderGalleryGrid(sheets, true)}
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-muted)' }}>
+                      角色场景图 · 壁纸与插画（{scenes.length}）
+                    </div>
+                    {loadingAssets ? (
+                      <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>加载中…</div>
+                    ) : scenes.length === 0 ? (
+                      <div style={{ color: 'var(--text-dim)', fontSize: 12, padding: '8px 0' }}>暂无角色场景图</div>
+                    ) : (
+                      renderGalleryGrid(scenes, false)
+                    )}
+                  </div>
+                </div>
+              );
+            }
+
+            const filtered =
+              categoryFilter === 'design'
+                ? sheets
+                : categoryFilter === 'scene'
+                  ? scenes
+                  : uniqueAssets.filter((a) => a.asset_type === categoryFilter);
+            const activeLabel =
+              categoryFilter === 'design'
+                ? '角色设计图'
+                : categoryFilter === 'scene'
+                  ? '角色场景图'
+                  : getCategoryMeta(categoryFilter).label;
+
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingBottom: checkedIds.length > 0 ? 64 : 16 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-muted)' }}>
+                  {activeLabel}（{filtered.length}）
+                </div>
+                {loadingAssets ? (
+                  <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>加载中…</div>
+                ) : filtered.length === 0 ? (
+                  <div
+                    style={{
+                      color: 'var(--text-dim)',
+                      fontSize: 12,
+                      padding: '28px 14px',
+                      textAlign: 'center',
+                      borderRadius: 10,
+                      border: '1px dashed var(--border)',
+                    }}
+                  >
+                    暂无「{activeLabel}」图片。可点击上方「自动分白底/场景」，或在任意图片上右键 →「设置图片分类」手动归入。
+                  </div>
+                ) : (
+                  renderGalleryGrid(filtered, categoryFilter === 'design')
+                )}
+              </div>
+            );
+          })()}
           </div>
         </div>
 
@@ -1292,6 +1488,23 @@ export const RosterView: React.FC<Props> = ({
               >
                 全选 ({orderedGalleryAssets.length})
               </button>
+              <select
+                className="select"
+                value=""
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val) void handleSetCategory(selectedAssets, val);
+                }}
+                style={{ fontSize: 11.5, padding: '4px 8px' }}
+                title="批量设置已选图片的分类"
+              >
+                <option value="">设为分类…</option>
+                {ASSET_CATEGORIES.map((cat) => (
+                  <option key={cat.key} value={cat.key}>
+                    {cat.group === 'design' ? `设计 · ${cat.label}` : `场景 · ${cat.label}`}
+                  </option>
+                ))}
+              </select>
               <button
                 className="btn btn-sm"
                 onClick={() => setTransferModal({ mode: 'move', assets: selectedAssets })}

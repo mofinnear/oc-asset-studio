@@ -276,7 +276,44 @@ fn is_media_sidecar_document(
     root_media_stems.contains(doc_stem)
 }
 
-fn infer_asset_type(path: &Path) -> String {
+/// 检测图片四周边缘是否为白底/浅灰底或透明底（典型白底角色设计图 / 透明立绘）
+pub(crate) fn is_light_or_transparent_backdrop(img: &image::DynamicImage) -> bool {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w < 16 || h < 16 {
+        return false;
+    }
+    let steps = 10u32;
+    let mut total = 0u32;
+    let mut light_or_clear = 0u32;
+    let mut check = |x: u32, y: u32| {
+        let p = rgba.get_pixel(x.min(w - 1), y.min(h - 1)).0;
+        total += 1;
+        let a = p[3];
+        if a < 24 {
+            light_or_clear += 1;
+            return;
+        }
+        let max_c = p[0].max(p[1]).max(p[2]);
+        let min_c = p[0].min(p[1]).min(p[2]);
+        if p[0] >= 224 && p[1] >= 224 && p[2] >= 224 && (max_c - min_c) <= 26 {
+            light_or_clear += 1;
+        }
+    };
+    let pad_x = (w / 40).max(2);
+    let pad_y = (h / 40).max(2);
+    for i in 0..=steps {
+        let x = pad_x + (w - 2 * pad_x) * i / steps;
+        let y = pad_y + (h - 2 * pad_y) * i / steps;
+        check(x, pad_y);
+        check(x, h - 1 - pad_y);
+        check(pad_x, y);
+        check(w - 1 - pad_x, y);
+    }
+    total > 0 && (light_or_clear * 100 / total) >= 72
+}
+
+pub(crate) fn infer_asset_type_with_backdrop(path: &Path, is_white_backdrop: bool) -> String {
     // 文档类一律标记为 document，避免落入 wallpaper/sheet/pilot 的角色关联与版本栈逻辑
     if is_indexable_document_ext(path) {
         return "document".to_string();
@@ -291,10 +328,42 @@ fn infer_asset_type(path: &Path) -> String {
     static NUM_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
     let num_re = NUM_PREFIX_RE.get_or_init(|| Regex::new(r"^\d{2}-[a-z]+").unwrap());
 
+    // 细分角色设计：表情 / 服装 / 动作
+    if fname.contains("expression")
+        || fname.contains("face")
+        || full.contains("表情")
+        || full.contains("差分")
+        || full.contains("颜艺")
+    {
+        return "expression".to_string();
+    }
+    if fname.contains("outfit")
+        || fname.contains("costume")
+        || fname.contains("wardrobe")
+        || full.contains("服装")
+        || full.contains("换装")
+        || full.contains("穿搭")
+        || full.contains("服饰")
+    {
+        return "outfit".to_string();
+    }
+    if fname.contains("pose")
+        || fname.contains("action")
+        || fname.contains("gesture")
+        || full.contains("动作")
+        || full.contains("姿态")
+        || full.contains("动态")
+    {
+        return "pose".to_string();
+    }
+
     if full.contains("02-角色设定表")
         || fname.contains("sheet")
+        || fname.contains("turnaround")
         || full.contains("设定表")
+        || full.contains("三视图")
         || full.contains("角色定妆")
+        || full.contains("立绘")
         || lower.contains("anime-protagonists-collection")
     {
         return "sheet".to_string();
@@ -317,7 +386,72 @@ fn infer_asset_type(path: &Path) -> String {
     {
         return "pilot".to_string();
     }
+    if is_white_backdrop {
+        return "sheet".to_string();
+    }
     "wallpaper".to_string()
+}
+
+fn infer_asset_type(path: &Path) -> String {
+    infer_asset_type_with_backdrop(path, false)
+}
+
+/// 一键智能识别某个角色名下所有未手动锁定的图片（区分白底角色设计图、表情/服装/动作与角色场景图）
+pub fn auto_classify_character_assets(character_id: i64) -> Result<(usize, usize)> {
+    init_db()?;
+    let conn = open_conn()?;
+    let now = utc_now_iso();
+    let mut rows_data: Vec<(i64, String, String, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT a.id, COALESCE(a.primary_path, ''), COALESCE(a.thumb_rel, ''), COALESCE(a.asset_type, 'wallpaper')
+            FROM assets a
+            JOIN asset_characters ac ON ac.asset_id = a.id
+            WHERE ac.character_id = ?1
+              AND a.is_removed = 0
+              AND a.on_disk = 1
+              AND a.media_kind = 'image'
+              AND COALESCE(a.manual_locked, 0) = 0
+            "#,
+        )?;
+        let mut rows = stmt.query([character_id])?;
+        while let Some(r) = rows.next()? {
+            rows_data.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+        }
+    }
+    let checked = rows_data.len();
+    let mut updated = 0usize;
+    for (aid, primary_path, thumb_rel, cur_type) in rows_data {
+        let p = Path::new(&primary_path);
+        // 优先用缓存缩略图解码（极速 <2ms），不存在再读原图
+        let img_opt = if !thumb_rel.is_empty() {
+            let sp = sharded_thumb_path(&thumb_rel);
+            let fp = thumb_dir().join(&thumb_rel);
+            if sp.exists() {
+                image::open(&sp).ok()
+            } else if fp.exists() {
+                image::open(&fp).ok()
+            } else {
+                image::open(p).ok()
+            }
+        } else {
+            image::open(p).ok()
+        };
+        let is_white = img_opt
+            .as_ref()
+            .map(is_light_or_transparent_backdrop)
+            .unwrap_or(false);
+        let next_type = infer_asset_type_with_backdrop(p, is_white);
+        if next_type != cur_type {
+            conn.execute(
+                "UPDATE assets SET asset_type = ?1, updated_at = ?2 WHERE id = ?3",
+                params![next_type, now, aid],
+            )?;
+            updated += 1;
+        }
+    }
+    Ok((checked, updated))
 }
 
 fn infer_style_line(path: &Path) -> String {

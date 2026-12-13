@@ -44,6 +44,10 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getSummary: () => request<SummaryStats>('/api/summary'),
   getCharacters: () => request<CharacterItem[]>('/api/characters'),
+  autoClassifyCharacter: (id: number) =>
+    request<{ ok: boolean; checked: number; updated: number }>(`/api/characters/${id}/auto-classify`, {
+      method: 'POST',
+    }),
   getCharacterWorldContext: (id: number) => request<CharacterWorldContext>(`/api/characters/${id}/world-context`),
   getWorlds: () => request<WorldSummary[]>('/api/worlds'),
   getWorldDetail: (id: number) => request<WorldDetail>(`/api/worlds/${id}`),

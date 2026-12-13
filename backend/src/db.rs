@@ -519,6 +519,28 @@ fn seed_starter_taxonomy(conn: &Connection) -> Result<()> {
             )?;
         }
     }
+    // 系统核心标签组（幂等补齐：角色设定 / 画面类型 / 版本），用户可在此基础上自由增删标签与标签组
+    let system_core_tags = [
+        ("定妆", "#67E8F9", "角色设定"),
+        ("表情", "#FBBF24", "角色设定"),
+        ("服装", "#F472B6", "角色设定"),
+        ("动作", "#34D399", "角色设定"),
+        ("概念", "#A78BFA", "角色设定"),
+        ("白底设计图", "#38BDF8", "画面类型"),
+        ("场景插画", "#60A5FA", "画面类型"),
+        ("V1", "#94A3B8", "版本"),
+        ("V2", "#60A5FA", "版本"),
+        ("V3", "#A78BFA", "版本"),
+        ("V4", "#F472B6", "版本"),
+        ("V5", "#FBBF24", "版本"),
+        ("定稿", "#34D399", "版本"),
+    ];
+    for (name, color, grp) in system_core_tags {
+        conn.execute(
+            "INSERT OR IGNORE INTO tags (name, color, group_name, created_at) VALUES (?1,?2,?3,?4)",
+            params![name, color, grp, now],
+        )?;
+    }
     let col_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM collections", [], |r| r.get(0))?;
     if col_cnt == 0 {
         let cols = [

@@ -692,12 +692,14 @@ export default function App() {
           <div style={{ display: tab === 'hub' ? 'flex' : 'none', flex: 1, width: '100%', height: '100%', minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
             <RosterView
               characters={characters}
+              tags={tags}
               selectedCharId={rosterCharId}
               onSelectCharId={setRosterCharId}
               isActive={tab === 'hub'}
               lastFocusAssetId={focusAssetId}
               onOpenLineage={openLineage}
               onRefresh={handleQuickScan}
+              onRefreshTags={refreshCore}
               refreshing={scanning}
               onNotify={notify}
             />
@@ -724,6 +726,8 @@ export default function App() {
             focusAssetId={focusAssetId}
             initialCompareId={compareAssetId}
             navAssetIds={lineageNavIds}
+            tags={tags}
+            onRefreshTags={refreshCore}
             returnLabel={lineageBackLabel}
             onBack={() => setTab(lineageReturnTab || 'hub')}
             onSelectFocus={(id) => {

@@ -16,17 +16,20 @@ import {
   MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
+  Tag,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
 import { api } from '../api';
 import { notifyAssetsChanged } from '../dragdrop';
-import type { AssetItem, CharacterItem, CharacterWorldContext, WorldSummary } from '../types';
+import type { AssetItem, CharacterItem, CharacterWorldContext, TagItem, WorldSummary } from '../types';
 import {
   BatchRenameModal,
   ContextMenu,
@@ -40,44 +43,28 @@ import { WorldDetailView } from './WorldDetailView';
 const ROSTER_SIDEBAR_KEY = 'studio.roster.sidebarOpen';
 const ROSTER_LAYOUT_KEY = 'studio.roster.layoutMode';
 const ROSTER_TILE_SIZE_KEY = 'studio.roster.tileSize';
+const ROSTER_GROUP_BY_KEY = 'studio.roster.groupBy';
+const ROSTER_TAG_PANEL_KEY = 'studio.roster.tagPanelOpen';
 
-type CategoryFilter =
-  | 'all'
-  | 'design'
-  | 'scene'
-  | 'sheet'
-  | 'expression'
-  | 'outfit'
-  | 'pose'
-  | 'concept'
-  | 'wallpaper'
-  | 'pilot';
+const PREFERRED_GROUP_ORDER = ['角色设定', '画面类型', '版本', '画风', '场景', '构图', '工作流'];
+const TAG_COLOR_SWATCHES = ['#67E8F9', '#FBBF24', '#F472B6', '#34D399', '#A78BFA', '#60A5FA', '#FB923C', '#F87171', '#94A3B8'];
+const EXCLUSIVE_TAG_GROUPS = new Set(['角色设定', '画面类型', '版本']);
 
-interface AssetCategoryMeta {
-  key: 'sheet' | 'expression' | 'outfit' | 'pose' | 'concept' | 'wallpaper' | 'pilot';
-  group: 'design' | 'scene';
-  label: string;
-  shortLabel: string;
-  color: string;
+function readGroupBy(): string {
+  try {
+    return localStorage.getItem(ROSTER_GROUP_BY_KEY) || '角色设定';
+  } catch {
+    return '角色设定';
+  }
 }
 
-const ASSET_CATEGORIES: AssetCategoryMeta[] = [
-  { key: 'sheet', group: 'design', label: '定妆设定表', shortLabel: '定妆', color: '#67e8f9' },
-  { key: 'expression', group: 'design', label: '表情设定', shortLabel: '表情', color: '#fbbf24' },
-  { key: 'outfit', group: 'design', label: '服装设计', shortLabel: '服装', color: '#f472b6' },
-  { key: 'pose', group: 'design', label: '动作姿态', shortLabel: '动作', color: '#34d399' },
-  { key: 'concept', group: 'design', label: '概念设定', shortLabel: '概念', color: '#a78bfa' },
-  { key: 'wallpaper', group: 'scene', label: '角色场景图', shortLabel: '场景', color: '#60a5fa' },
-  { key: 'pilot', group: 'scene', label: '画风实验', shortLabel: '实验', color: '#94a3b8' },
-];
-
-const DESIGN_TYPE_SET = new Set<string>(['sheet', 'expression', 'outfit', 'pose', 'concept']);
-
-function getCategoryMeta(assetType: string): AssetCategoryMeta {
-  return (
-    ASSET_CATEGORIES.find((c) => c.key === assetType) ||
-    ASSET_CATEGORIES.find((c) => c.key === 'wallpaper')!
-  );
+function readTagPanelOpen(): boolean {
+  try {
+    const v = localStorage.getItem(ROSTER_TAG_PANEL_KEY);
+    return v === null ? true : v === '1';
+  } catch {
+    return true;
+  }
 }
 
 function readSidebarOpen(): boolean {
@@ -110,24 +97,28 @@ function readTileSize(): number {
 
 interface Props {
   characters: CharacterItem[];
+  tags?: TagItem[];
   selectedCharId?: number | null;
   onSelectCharId?: (id: number | null) => void;
   isActive?: boolean;
   lastFocusAssetId?: number | null;
   onOpenLineage: (assetId: number, compareId?: number, navIds?: number[]) => void;
   onRefresh?: () => Promise<void> | void;
+  onRefreshTags?: () => void;
   refreshing?: boolean;
   onNotify: (msg: string) => void;
 }
 
 export const RosterView: React.FC<Props> = ({
   characters,
+  tags = [],
   selectedCharId,
   onSelectCharId,
   isActive = true,
   lastFocusAssetId = null,
   onOpenLineage,
   onRefresh,
+  onRefreshTags,
   refreshing = false,
   onNotify,
 }) => {
@@ -292,8 +283,59 @@ export const RosterView: React.FC<Props> = ({
   const [batchRenameAssets, setBatchRenameAssets] = useState<AssetItem[] | null>(null);
   const [transferModal, setTransferModal] = useState<{ mode: 'move' | 'copy'; assets: AssetItem[] } | null>(null);
   const [quickDirs, setQuickDirs] = useState<{ label: string; path: string }[]>([]);
-  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
+  const [groupBy, setGroupByState] = useState<string>(readGroupBy);
+  const [activeTagFilter, setActiveTagFilter] = useState<'all' | 'untagged' | number>('all');
+  const [tagPanelOpen, setTagPanelOpenState] = useState<boolean>(readTagPanelOpen);
   const [classifying, setClassifying] = useState(false);
+
+  // Tag & Tag-Group inline creator state
+  const [creatingTag, setCreatingTag] = useState(false);
+  const [newTagName, setNewTagName] = useState('');
+  const [newTagGroup, setNewTagGroup] = useState('角色设定');
+  const [newTagColor, setNewTagColor] = useState(TAG_COLOR_SWATCHES[0]);
+
+  // 3-way Drag & Drop highlight states
+  const [dragOverSection, setDragOverSection] = useState<string | null>(null);
+  const [dragOverAssetId, setDragOverAssetId] = useState<number | null>(null);
+  const [dragOverTagId, setDragOverTagId] = useState<number | null>(null);
+  const [dragOverGroup, setDragOverGroup] = useState<string | null>(null);
+
+  const setGroupBy = (next: string) => {
+    setGroupByState(next);
+    setActiveTagFilter('all');
+    try {
+      localStorage.setItem(ROSTER_GROUP_BY_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const setTagPanelOpen = (next: boolean) => {
+    setTagPanelOpenState(next);
+    try {
+      localStorage.setItem(ROSTER_TAG_PANEL_KEY, next ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  };
+
+  const tagGroups = useMemo(() => {
+    const map = new Map<string, TagItem[]>();
+    for (const t of tags) {
+      const g = t.group_name || '通用';
+      if (!map.has(g)) map.set(g, []);
+      map.get(g)!.push(t);
+    }
+    const names = Array.from(map.keys()).sort((a, b) => {
+      const ia = PREFERRED_GROUP_ORDER.indexOf(a);
+      const ib = PREFERRED_GROUP_ORDER.indexOf(b);
+      if (ia >= 0 && ib >= 0) return ia - ib;
+      if (ia >= 0) return -1;
+      if (ib >= 0) return 1;
+      return a.localeCompare(b, 'zh-CN');
+    });
+    return { map, names };
+  }, [tags]);
 
   useEffect(() => {
     api
@@ -308,7 +350,7 @@ export const RosterView: React.FC<Props> = ({
     setCheckedIds([]);
     shiftAnchorIdRef.current = null;
     setCtxMenu(null);
-    setCategoryFilter('all');
+    setActiveTagFilter('all');
   }, [selected?.id]);
 
   useEffect(() => {
@@ -562,17 +604,10 @@ export const RosterView: React.FC<Props> = ({
     [charAssets]
   );
   const sheets = useMemo(
-    () =>
-      uniqueAssets
-        .filter((a) => DESIGN_TYPE_SET.has(a.asset_type))
-        .sort((a, b) => a.version_num - b.version_num),
+    () => uniqueAssets.filter((a) => a.asset_type === 'sheet').sort((a, b) => a.version_num - b.version_num),
     [uniqueAssets]
   );
-  const scenes = useMemo(
-    () => uniqueAssets.filter((a) => !DESIGN_TYPE_SET.has(a.asset_type)),
-    [uniqueAssets]
-  );
-  const orderedGalleryAssets = useMemo(() => [...sheets, ...scenes], [sheets, scenes]);
+  const orderedGalleryAssets = uniqueAssets;
   const checkedIdSet = useMemo(() => new Set(checkedIds), [checkedIds]);
 
   const reloadSelectedAssets = () => {
@@ -584,20 +619,82 @@ export const RosterView: React.FC<Props> = ({
     notifyAssetsChanged();
   };
 
-  const handleSetCategory = async (targetAssets: AssetItem[], nextType: string) => {
-    if (targetAssets.length === 0) return;
-    const ids = targetAssets.map((a) => a.id);
-    const meta = getCategoryMeta(nextType);
+  /** 给一批图片打上目标标签；若 replaceGroupTags 传入同组标签列表，则自动互斥替换同组旧标签 */
+  const handleApplyTag = async (
+    targetIds: number[],
+    tag: TagItem | null,
+    replaceGroupTags?: TagItem[]
+  ) => {
+    if (targetIds.length === 0) return;
+    const removeIds = (replaceGroupTags || [])
+      .filter((t) => !tag || t.id !== tag.id)
+      .map((t) => t.id);
+    const addIds = tag ? [tag.id] : [];
     try {
-      await api.batchUpdateAssets({ asset_ids: ids, asset_type: nextType });
-      const idSet = new Set(ids);
+      await api.batchUpdateAssets({
+        asset_ids: targetIds,
+        ...(addIds.length ? { add_tag_ids: addIds } : {}),
+        ...(removeIds.length ? { remove_tag_ids: removeIds } : {}),
+      });
+      const idSet = new Set(targetIds);
+      const rmSet = new Set(removeIds);
       setCharAssets((prev) =>
-        prev.map((a) => (idSet.has(a.id) ? { ...a, asset_type: nextType } : a))
+        prev.map((a) => {
+          if (!idSet.has(a.id)) return a;
+          const kept = (a.tags || []).filter((t) => !rmSet.has(t.id) && (!tag || t.id !== tag.id));
+          return { ...a, tags: tag ? [...kept, tag] : kept };
+        })
       );
       notifyAssetsChanged();
-      onNotify(`已将 ${ids.length} 张图片归类为「${meta.label}」`);
+      onNotify(
+        tag
+          ? `已将 ${targetIds.length} 张图片打上「${tag.name}」`
+          : `已移除 ${targetIds.length} 张图片的该组标签`
+      );
     } catch (e: any) {
-      onNotify(`设置分类失败: ${e?.message || e}`);
+      onNotify(`打标签失败: ${e?.message || e}`);
+    }
+  };
+
+  const handleMoveTagToGroup = async (tagId: number, targetGroup: string) => {
+    const tag = tags.find((t) => t.id === tagId);
+    if (!tag || (tag.group_name || '通用') === targetGroup) return;
+    try {
+      await api.updateTag(tagId, { group_name: targetGroup });
+      onRefreshTags?.();
+      onNotify(`已将标签「${tag.name}」移入标签组「${targetGroup}」`);
+    } catch (e: any) {
+      onNotify(`移动标签失败: ${e?.message || e}`);
+    }
+  };
+
+  const handleCreateTagInline = async () => {
+    const name = newTagName.trim();
+    const grp = newTagGroup.trim() || '通用';
+    if (!name) return;
+    try {
+      await api.createTag(name, newTagColor, grp);
+      setNewTagName('');
+      setCreatingTag(false);
+      onRefreshTags?.();
+      onNotify(`已新建标签「${name}」（分组：${grp}）`);
+    } catch (e: any) {
+      onNotify(`新建标签失败: ${e?.message || e}`);
+    }
+  };
+
+  const handleDeleteTagInline = async (tag: TagItem, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!window.confirm(`确认删除标签「${tag.name}」？（仅移除标签本身，绝不删图）`)) return;
+    try {
+      await api.deleteTag(tag.id);
+      setCharAssets((prev) =>
+        prev.map((a) => ({ ...a, tags: (a.tags || []).filter((t) => t.id !== tag.id) }))
+      );
+      onRefreshTags?.();
+      onNotify(`已删除标签「${tag.name}」`);
+    } catch (err: any) {
+      onNotify(`删除标签失败: ${err?.message || err}`);
     }
   };
 
@@ -607,13 +704,14 @@ export const RosterView: React.FC<Props> = ({
     try {
       const res = await api.autoClassifyCharacter(selected.id);
       reloadSelectedAssets();
+      onRefreshTags?.();
       onNotify(
         res.updated > 0
-          ? `自动分类完成：检查 ${res.checked} 张，已重新归类 ${res.updated} 张（已手动设置的分类保持不变）`
-          : `自动分类完成：检查 ${res.checked} 张，当前分类均已准确`
+          ? `自动打标完成：检查 ${res.checked} 张，已自动标记 ${res.updated} 张（已有同组标签的图保持不变）`
+          : `自动打标完成：检查 ${res.checked} 张，均已有标签`
       );
     } catch (e: any) {
-      onNotify(`自动分类失败: ${e?.message || e}`);
+      onNotify(`自动打标失败: ${e?.message || e}`);
     } finally {
       setClassifying(false);
     }
@@ -715,8 +813,7 @@ export const RosterView: React.FC<Props> = ({
     const orderedAssetIds = Array.from(
       new Set([
         ...(selected.canonical_asset_id ? [selected.canonical_asset_id] : []),
-        ...sheets.map((a) => a.id),
-        ...scenes.map((a) => a.id),
+        ...orderedGalleryAssets.map((a) => a.id),
       ])
     );
     const canonicalAsset = selected.canonical_asset_id
@@ -824,15 +921,19 @@ export const RosterView: React.FC<Props> = ({
           },
         },
         {
-          id: 'set-category',
-          label: isMulti ? `设置 ${targetAssets.length} 张图片分类` : '设置图片分类',
+          id: 'add-tag',
+          label: isMulti ? `给 ${targetAssets.length} 张图打标签` : '打标签',
           icon: '🏷️',
           dividerBefore: true,
-          submenu: ASSET_CATEGORIES.map((cat) => ({
-            id: `cat-${cat.key}`,
-            label: `${cat.group === 'design' ? '设计 · ' : '场景 · '}${cat.label}`,
-            color: cat.color,
-            onClick: () => void handleSetCategory(targetAssets, cat.key),
+          submenu: tags.map((tg) => ({
+            id: `tag-${tg.id}`,
+            label: `${tg.group_name || '通用'} · ${tg.name}`,
+            color: tg.color,
+            onClick: () => {
+              const gName = tg.group_name || '通用';
+              const replace = EXCLUSIVE_TAG_GROUPS.has(gName) ? tagGroups.map.get(gName) : undefined;
+              void handleApplyTag(targetIds, tg, replace);
+            },
           })),
         },
         {
@@ -958,15 +1059,16 @@ export const RosterView: React.FC<Props> = ({
               </h2>
             </div>
 
-            {/* Actions: Layout Controls + Direct Process Draft Drop + Folded More Menu */}
+            {/* Actions: Layout Controls + Tag Panel Toggle + Folded More Menu */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
               {renderLayoutControls()}
               <button
-                className="btn btn-sm"
-                onClick={() => setShowAttachModal(true)}
-                title="拖入该角色的过程稿并设置 V1/V2/V3 版本"
+                className={`icon-btn ${tagPanelOpen ? 'active' : ''}`}
+                onClick={() => setTagPanelOpen(!tagPanelOpen)}
+                title={tagPanelOpen ? '隐藏右侧标签栏' : '展开右侧标签栏（可拖拽标签到图片）'}
+                aria-label={tagPanelOpen ? '隐藏右侧标签栏' : '展开右侧标签栏'}
               >
-                <FolderPlus size={13} /> 拖入过程稿
+                {tagPanelOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
               </button>
               <div style={{ position: 'relative' }}>
               <button
@@ -1228,100 +1330,67 @@ export const RosterView: React.FC<Props> = ({
             )}
           </div>
 
-          {/* Category Filter Bar: Design (White-backdrop / Subtypes) vs Scene */}
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: 8,
-              padding: '8px 10px',
-              borderRadius: 10,
-              background: 'var(--surface)',
-              border: '1px solid var(--border)',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-              <button
-                className={`btn btn-sm ${categoryFilter === 'all' ? 'btn-primary' : ''}`}
-                onClick={() => setCategoryFilter('all')}
-              >
-                全部 ({uniqueAssets.length})
-              </button>
-              <button
-                className={`btn btn-sm ${categoryFilter === 'design' ? 'btn-primary' : ''}`}
-                onClick={() => setCategoryFilter('design')}
-                title="白底设定表、表情、服装、动作与概念设计图"
-              >
-                角色设计图 ({sheets.length})
-              </button>
-              <button
-                className={`btn btn-sm ${categoryFilter === 'scene' ? 'btn-primary' : ''}`}
-                onClick={() => setCategoryFilter('scene')}
-                title="带场景氛围的角色插画、壁纸与画风实验"
-              >
-                角色场景图 ({scenes.length})
-              </button>
-
-              <span style={{ width: 1, height: 16, background: 'var(--border)', margin: '0 2px' }} />
-
-              {ASSET_CATEGORIES.filter((c) => c.group === 'design').map((cat) => {
-                const cnt = uniqueAssets.filter((a) => a.asset_type === cat.key).length;
-                const active = categoryFilter === cat.key;
-                return (
-                  <button
-                    key={cat.key}
-                    className="btn btn-sm"
-                    onClick={() => setCategoryFilter(active ? 'all' : cat.key)}
-                    style={{
-                      fontSize: 11,
-                      padding: '3px 8px',
-                      borderColor: active ? cat.color : undefined,
-                      background: active ? 'rgba(103, 232, 249, 0.14)' : undefined,
-                      color: active ? '#fff' : cnt > 0 ? 'var(--text-muted)' : 'var(--text-dim)',
-                    }}
-                    title={`只看「${cat.label}」（右键图片可手动归类）`}
-                  >
-                    <span
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: '50%',
-                        background: cat.color,
-                        display: 'inline-block',
-                      }}
-                    />
-                    {cat.shortLabel}
-                    {cnt > 0 ? ` (${cnt})` : ''}
-                  </button>
-                );
-              })}
-            </div>
-
-            <button
-              className="btn btn-sm"
-              disabled={classifying || uniqueAssets.length === 0}
-              onClick={() => void handleAutoClassify()}
-              title="按白底像素检测与关键词自动区分角色设计图、表情/服装/动作与角色场景图（不覆盖你手动设置的分类）"
-            >
-              <Sparkles size={13} /> {classifying ? '识别中…' : '自动分白底/场景'}
-            </button>
-          </div>
-
-          {/* Gallery Sections (Split or Filtered by Category) */}
+          {/* Unified Tag-Group Filter & Group-By Bar */}
           {(() => {
-            const renderAssetCard = (a: AssetItem, showCatBadge: boolean) => {
+            const effectiveGroup =
+              groupBy === 'none'
+                ? 'none'
+                : tagGroups.map.has(groupBy)
+                  ? groupBy
+                  : tagGroups.names[0] || 'none';
+            const activeGroupTags = effectiveGroup === 'none' ? [] : tagGroups.map.get(effectiveGroup) || [];
+            const activeGroupTagIds = new Set(activeGroupTags.map((t) => t.id));
+            const untaggedCount = uniqueAssets.filter(
+              (a) => !(a.tags || []).some((t) => activeGroupTagIds.has(t.id))
+            ).length;
+
+            const renderAssetCard = (a: AssetItem) => {
               const isChecked = checkedIdSet.has(a.id);
-              const meta = getCategoryMeta(a.asset_type);
+              const isDragTarget = dragOverAssetId === a.id;
+              const assetTags = a.tags || [];
               return (
                 <div
                   key={a.id}
                   data-asset-id={a.id}
+                  draggable
+                  onDragStart={(e) => {
+                    const dragIds = isChecked ? checkedIds : [a.id];
+                    e.dataTransfer.setData('text/roster-asset-ids', JSON.stringify(dragIds));
+                    e.dataTransfer.effectAllowed = 'move';
+                  }}
+                  onDragOver={(e) => {
+                    if (e.dataTransfer.types.includes('text/roster-tag-id')) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'copy';
+                      if (dragOverAssetId !== a.id) setDragOverAssetId(a.id);
+                    }
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverAssetId === a.id) setDragOverAssetId(null);
+                  }}
+                  onDrop={(e) => {
+                    const rawTagId = e.dataTransfer.getData('text/roster-tag-id');
+                    if (!rawTagId) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDragOverAssetId(null);
+                    const tag = tags.find((t) => t.id === Number(rawTagId));
+                    if (!tag) return;
+                    const targets = isChecked ? checkedIds : [a.id];
+                    const gName = tag.group_name || '通用';
+                    const replace = EXCLUSIVE_TAG_GROUPS.has(gName) ? tagGroups.map.get(gName) : undefined;
+                    void handleApplyTag(targets, tag, replace);
+                  }}
                   className={`dam-tile ${isChecked ? 'checked' : ''}`}
                   onClick={(e) => handleGalleryCardClick(a, e)}
                   onContextMenu={(e) => handleAssetContextMenu(a, e)}
-                  style={{ cursor: 'pointer', overflow: 'hidden' }}
+                  style={{
+                    cursor: 'pointer',
+                    overflow: 'hidden',
+                    outline: isDragTarget ? '2px dashed var(--accent)' : undefined,
+                    outlineOffset: isDragTarget ? -2 : undefined,
+                  }}
                 >
                   <div className="dam-tile-media">
                     <img src={a.thumb_url} alt={a.filename} loading="lazy" draggable={false} />
@@ -1334,35 +1403,30 @@ export const RosterView: React.FC<Props> = ({
                     >
                       {isChecked && <Check size={12} />}
                     </button>
-                    <div className="thumb-badges" style={{ display: 'flex', gap: 4 }}>
-                      {showCatBadge && (
-                        <span
-                          className="chip"
-                          style={{
-                            background: 'rgba(10,12,18,0.78)',
-                            borderColor: meta.color,
-                            color: meta.color,
-                            backdropFilter: 'blur(4px)',
-                          }}
-                        >
-                          {meta.shortLabel}
-                        </span>
-                      )}
-                      {a.version_num > 1 && (
-                        <span
-                          className="chip chip-violet"
-                          style={{ background: 'rgba(10,12,18,0.75)', backdropFilter: 'blur(4px)' }}
-                        >
-                          V{a.version_num}
-                        </span>
-                      )}
-                    </div>
+                    {assetTags.length > 0 && (
+                      <div className="thumb-badges" style={{ display: 'flex', gap: 4, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                        {assetTags.slice(0, 3).map((tg) => (
+                          <span
+                            key={tg.id}
+                            className="chip"
+                            style={{
+                              background: 'rgba(10,12,18,0.78)',
+                              borderColor: tg.color,
+                              color: tg.color,
+                              backdropFilter: 'blur(4px)',
+                            }}
+                          >
+                            {tg.name}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
               );
             };
 
-            const renderGalleryGrid = (list: AssetItem[], showCatBadge: boolean) => {
+            const renderGalleryGrid = (list: AssetItem[]) => {
               if (layoutMode === 'masonry') {
                 const cols: AssetItem[][] = Array.from({ length: colCount }, () => []);
                 list.forEach((a, i) => cols[i % colCount].push(a));
@@ -1370,7 +1434,7 @@ export const RosterView: React.FC<Props> = ({
                   <div className="dam-masonry">
                     {cols.map((col, ci) => (
                       <div key={ci} className="dam-masonry-col">
-                        {col.map((a) => renderAssetCard(a, showCatBadge))}
+                        {col.map(renderAssetCard)}
                       </div>
                     ))}
                   </div>
@@ -1381,80 +1445,485 @@ export const RosterView: React.FC<Props> = ({
                   className="dam-grid"
                   style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))` }}
                 >
-                  {list.map((a) => renderAssetCard(a, showCatBadge))}
+                  {list.map(renderAssetCard)}
                 </div>
               );
             };
 
-            if (categoryFilter === 'all') {
-              return (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 18, paddingBottom: checkedIds.length > 0 ? 64 : 16 }}>
-                  {sheets.length > 0 && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-muted)' }}>
-                        角色设计图 · 白底/设定（{sheets.length}）
-                      </div>
-                      {renderGalleryGrid(sheets, true)}
-                    </div>
-                  )}
+            const handleDropToSection = (sectionKey: string, targetTag: TagItem | null, e: React.DragEvent) => {
+              const rawIds = e.dataTransfer.getData('text/roster-asset-ids');
+              if (!rawIds) return;
+              e.preventDefault();
+              e.stopPropagation();
+              setDragOverSection(null);
+              try {
+                const ids: number[] = JSON.parse(rawIds);
+                if (!Array.isArray(ids) || ids.length === 0) return;
+                void handleApplyTag(ids, targetTag, activeGroupTags);
+              } catch {
+                // ignore
+              }
+            };
 
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-muted)' }}>
-                      角色场景图 · 壁纸与插画（{scenes.length}）
+            const renderSectionDropZone = (
+              sectionKey: string,
+              title: string,
+              color: string | null,
+              list: AssetItem[],
+              targetTag: TagItem | null
+            ) => {
+              const isOver = dragOverSection === sectionKey;
+              return (
+                <div
+                  key={sectionKey}
+                  onDragOver={(e) => {
+                    if (e.dataTransfer.types.includes('text/roster-asset-ids')) {
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                      if (dragOverSection !== sectionKey) setDragOverSection(sectionKey);
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dragOverSection === sectionKey) {
+                      setDragOverSection(null);
+                    }
+                  }}
+                  onDrop={(e) => handleDropToSection(sectionKey, targetTag, e)}
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    padding: isOver ? '10px 12px' : '4px 0',
+                    borderRadius: 10,
+                    border: isOver ? '1.5px dashed var(--accent)' : '1.5px solid transparent',
+                    background: isOver ? 'rgba(103, 232, 249, 0.08)' : 'transparent',
+                    transition: 'background 0.12s, border-color 0.12s, padding 0.12s',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, fontWeight: 600, color: 'var(--text-muted)' }}>
+                      {color && (
+                        <span style={{ width: 8, height: 8, borderRadius: '50%', background: color, display: 'inline-block' }} />
+                      )}
+                      <span>{title}（{list.length}）</span>
                     </div>
-                    {loadingAssets ? (
-                      <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>加载中…</div>
-                    ) : scenes.length === 0 ? (
-                      <div style={{ color: 'var(--text-dim)', fontSize: 12, padding: '8px 0' }}>暂无角色场景图</div>
-                    ) : (
-                      renderGalleryGrid(scenes, false)
+                    {isOver && (
+                      <span style={{ fontSize: 11.5, color: 'var(--accent)', fontWeight: 600 }}>
+                        松手即可归入「{title}」
+                      </span>
                     )}
                   </div>
+                  {list.length > 0 ? (
+                    renderGalleryGrid(list)
+                  ) : (
+                    <div
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: 8,
+                        border: '1px dashed var(--border)',
+                        fontSize: 11.5,
+                        color: 'var(--text-dim)',
+                        textAlign: 'center',
+                      }}
+                    >
+                      拖动下方任意图片到这里，即可直接打上「{title}」标签
+                    </div>
+                  )}
                 </div>
               );
-            }
-
-            const filtered =
-              categoryFilter === 'design'
-                ? sheets
-                : categoryFilter === 'scene'
-                  ? scenes
-                  : uniqueAssets.filter((a) => a.asset_type === categoryFilter);
-            const activeLabel =
-              categoryFilter === 'design'
-                ? '角色设计图'
-                : categoryFilter === 'scene'
-                  ? '角色场景图'
-                  : getCategoryMeta(categoryFilter).label;
+            };
 
             return (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingBottom: checkedIds.length > 0 ? 64 : 16 }}>
-                <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-muted)' }}>
-                  {activeLabel}（{filtered.length}）
-                </div>
-                {loadingAssets ? (
-                  <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>加载中…</div>
-                ) : filtered.length === 0 ? (
-                  <div
-                    style={{
-                      color: 'var(--text-dim)',
-                      fontSize: 12,
-                      padding: '28px 14px',
-                      textAlign: 'center',
-                      borderRadius: 10,
-                      border: '1px dashed var(--border)',
-                    }}
-                  >
-                    暂无「{activeLabel}」图片。可点击上方「自动分白底/场景」，或在任意图片上右键 →「设置图片分类」手动归入。
+              <>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                    padding: '8px 10px',
+                    borderRadius: 10,
+                    background: 'var(--surface)',
+                    border: '1px solid var(--border)',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>分组方式</span>
+                    <select
+                      className="select"
+                      value={effectiveGroup}
+                      onChange={(e) => setGroupBy(e.target.value)}
+                      style={{ fontSize: 12, padding: '3px 8px' }}
+                    >
+                      {tagGroups.names.map((g) => (
+                        <option key={g} value={g}>
+                          按「{g}」分区
+                        </option>
+                      ))}
+                      <option value="none">不分组（全部平铺）</option>
+                    </select>
+
+                    {effectiveGroup !== 'none' && (
+                      <>
+                        <span style={{ width: 1, height: 16, background: 'var(--border)', margin: '0 2px' }} />
+                        <button
+                          className={`btn btn-sm ${activeTagFilter === 'all' ? 'btn-primary' : ''}`}
+                          onClick={() => setActiveTagFilter('all')}
+                          style={{ fontSize: 11, padding: '3px 8px' }}
+                        >
+                          全部 ({uniqueAssets.length})
+                        </button>
+                        {activeGroupTags.map((tg) => {
+                          const cnt = uniqueAssets.filter((a) => (a.tags || []).some((t) => t.id === tg.id)).length;
+                          const active = activeTagFilter === tg.id;
+                          return (
+                            <button
+                              key={tg.id}
+                              className="btn btn-sm"
+                              onClick={() => setActiveTagFilter(active ? 'all' : tg.id)}
+                              style={{
+                                fontSize: 11,
+                                padding: '3px 8px',
+                                borderColor: active ? tg.color : undefined,
+                                background: active ? 'rgba(103, 232, 249, 0.14)' : undefined,
+                                color: active ? '#fff' : cnt > 0 ? 'var(--text-muted)' : 'var(--text-dim)',
+                              }}
+                            >
+                              <span style={{ width: 6, height: 6, borderRadius: '50%', background: tg.color, display: 'inline-block' }} />
+                              {tg.name}
+                              {cnt > 0 ? ` (${cnt})` : ''}
+                            </button>
+                          );
+                        })}
+                        {untaggedCount > 0 && (
+                          <button
+                            className={`btn btn-sm ${activeTagFilter === 'untagged' ? 'btn-primary' : ''}`}
+                            onClick={() => setActiveTagFilter(activeTagFilter === 'untagged' ? 'all' : 'untagged')}
+                            style={{ fontSize: 11, padding: '3px 8px' }}
+                          >
+                            未分组 ({untaggedCount})
+                          </button>
+                        )}
+                      </>
+                    )}
                   </div>
-                ) : (
-                  renderGalleryGrid(filtered, categoryFilter === 'design')
-                )}
-              </div>
+
+                  <button
+                    className="btn btn-sm"
+                    disabled={classifying || uniqueAssets.length === 0}
+                    onClick={() => void handleAutoClassify()}
+                    title="按白底像素检测与文件名关键词自动补齐系统标签（不会覆盖已有同组标签）"
+                  >
+                    <Sparkles size={13} /> {classifying ? '识别中…' : '自动打标'}
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 14, paddingBottom: checkedIds.length > 0 ? 64 : 16 }}>
+                  {loadingAssets ? (
+                    <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>加载中…</div>
+                  ) : uniqueAssets.length === 0 ? (
+                    <div style={{ color: 'var(--text-dim)', fontSize: 12, padding: '16px 0' }}>暂无关联图片</div>
+                  ) : effectiveGroup === 'none' ? (
+                    renderGalleryGrid(uniqueAssets)
+                  ) : activeTagFilter === 'all' ? (
+                    <>
+                      {activeGroupTags.map((tg) => {
+                        const list = uniqueAssets.filter((a) => (a.tags || []).some((t) => t.id === tg.id));
+                        return renderSectionDropZone(`tag:${tg.id}`, tg.name, tg.color, list, tg);
+                      })}
+                      {renderSectionDropZone(
+                        'untagged',
+                        '未分组',
+                        null,
+                        uniqueAssets.filter((a) => !(a.tags || []).some((t) => activeGroupTagIds.has(t.id))),
+                        null
+                      )}
+                    </>
+                  ) : activeTagFilter === 'untagged' ? (
+                    renderSectionDropZone(
+                      'untagged',
+                      '未分组',
+                      null,
+                      uniqueAssets.filter((a) => !(a.tags || []).some((t) => activeGroupTagIds.has(t.id))),
+                      null
+                    )
+                  ) : (
+                    (() => {
+                      const tg = activeGroupTags.find((t) => t.id === activeTagFilter);
+                      if (!tg) return renderGalleryGrid(uniqueAssets);
+                      const list = uniqueAssets.filter((a) => (a.tags || []).some((t) => t.id === tg.id));
+                      return renderSectionDropZone(`tag:${tg.id}`, tg.name, tg.color, list, tg);
+                    })()
+                  )}
+                </div>
+              </>
             );
           })()}
           </div>
         </div>
+
+        {/* Collapsible Right Tag Panel (Drag tags -> images, Drag tags -> other tag groups) */}
+        {tagPanelOpen && (
+          <aside
+            style={{
+              width: 244,
+              flexShrink: 0,
+              borderLeft: '1px solid var(--border)',
+              background: 'var(--sidebar-bg, #101218)',
+              display: 'flex',
+              flexDirection: 'column',
+              height: '100%',
+              minHeight: 0,
+            }}
+          >
+            <div
+              style={{
+                padding: '10px 12px',
+                borderBottom: '1px solid var(--border)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 6,
+              }}
+            >
+              <span style={{ fontSize: 12.5, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Tag size={13} color="var(--accent)" /> 标签面板
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <button
+                  className={`btn btn-sm ${creatingTag ? 'btn-primary' : ''}`}
+                  style={{ fontSize: 11, padding: '2px 7px' }}
+                  onClick={() => setCreatingTag((v) => !v)}
+                  title="新建标签或新建标签组"
+                >
+                  <Plus size={12} /> 新建
+                </button>
+                <button
+                  className="icon-btn"
+                  style={{ width: 24, height: 24 }}
+                  onClick={() => setTagPanelOpen(false)}
+                  title="收起标签面板"
+                >
+                  <PanelRightClose size={14} />
+                </button>
+              </div>
+            </div>
+
+            <div style={{ padding: '6px 10px', fontSize: 11, color: 'var(--text-dim)', borderBottom: '1px solid var(--border)' }}>
+              拖标签到图片打标 · 拖标签到其他组可换组
+            </div>
+
+            {creatingTag && (
+              <div
+                style={{
+                  padding: 10,
+                  borderBottom: '1px solid var(--border)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  background: 'var(--surface)',
+                }}
+              >
+                <input
+                  className="input"
+                  list="roster-tag-group-options"
+                  placeholder="标签组（选已有或输入新组名）"
+                  value={newTagGroup}
+                  onChange={(e) => setNewTagGroup(e.target.value)}
+                  style={{ fontSize: 11.5, padding: '4px 8px' }}
+                />
+                <datalist id="roster-tag-group-options">
+                  {tagGroups.names.map((g) => (
+                    <option key={g} value={g} />
+                  ))}
+                </datalist>
+                <input
+                  className="input"
+                  placeholder="新标签名（如：泳装 / V6）"
+                  value={newTagName}
+                  onChange={(e) => setNewTagName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleCreateTagInline();
+                  }}
+                  style={{ fontSize: 11.5, padding: '4px 8px' }}
+                />
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                  {TAG_COLOR_SWATCHES.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => setNewTagColor(c)}
+                      style={{
+                        width: 16,
+                        height: 16,
+                        borderRadius: '50%',
+                        background: c,
+                        border: newTagColor === c ? '2px solid #fff' : '1px solid rgba(255,255,255,0.2)',
+                        cursor: 'pointer',
+                        padding: 0,
+                      }}
+                    />
+                  ))}
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                  <button className="btn btn-sm" onClick={() => setCreatingTag(false)}>取消</button>
+                  <button
+                    className="btn btn-primary btn-sm"
+                    disabled={!newTagName.trim()}
+                    onClick={() => void handleCreateTagInline()}
+                  >
+                    创建
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div style={{ flex: 1, overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {tagGroups.names.map((gName) => {
+                const list = tagGroups.map.get(gName) || [];
+                const isGroupOver = dragOverGroup === gName;
+                return (
+                  <div
+                    key={gName}
+                    onDragOver={(e) => {
+                      if (e.dataTransfer.types.includes('text/roster-tag-id')) {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (dragOverGroup !== gName) setDragOverGroup(gName);
+                      }
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dragOverGroup === gName) {
+                        setDragOverGroup(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      const rawTagId = e.dataTransfer.getData('text/roster-tag-id');
+                      if (!rawTagId) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDragOverGroup(null);
+                      void handleMoveTagToGroup(Number(rawTagId), gName);
+                    }}
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                      padding: 8,
+                      borderRadius: 9,
+                      background: isGroupOver ? 'rgba(103, 232, 249, 0.1)' : 'var(--surface)',
+                      border: isGroupOver ? '1.5px dashed var(--accent)' : '1px solid var(--border)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-muted)' }}>
+                        {gName}
+                      </span>
+                      <button
+                        className="icon-btn"
+                        style={{ width: 20, height: 20 }}
+                        title={`在「${gName}」下新建标签`}
+                        onClick={() => {
+                          setNewTagGroup(gName);
+                          setCreatingTag(true);
+                        }}
+                      >
+                        <Plus size={11} />
+                      </button>
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                      {list.map((tg) => {
+                        const isTagDropOver = dragOverTagId === tg.id;
+                        return (
+                          <div
+                            key={tg.id}
+                            draggable
+                            onDragStart={(e) => {
+                              e.dataTransfer.setData('text/roster-tag-id', String(tg.id));
+                              e.dataTransfer.effectAllowed = 'copyMove';
+                            }}
+                            onDragOver={(e) => {
+                              if (e.dataTransfer.types.includes('text/roster-asset-ids')) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                e.dataTransfer.dropEffect = 'copy';
+                                if (dragOverTagId !== tg.id) setDragOverTagId(tg.id);
+                              }
+                            }}
+                            onDragLeave={() => {
+                              if (dragOverTagId === tg.id) setDragOverTagId(null);
+                            }}
+                            onDrop={(e) => {
+                              const rawIds = e.dataTransfer.getData('text/roster-asset-ids');
+                              if (!rawIds) return;
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setDragOverTagId(null);
+                              try {
+                                const ids: number[] = JSON.parse(rawIds);
+                                const replace = EXCLUSIVE_TAG_GROUPS.has(gName) ? list : undefined;
+                                void handleApplyTag(ids, tg, replace);
+                              } catch {
+                                // ignore
+                              }
+                            }}
+                            onClick={() => {
+                              if (checkedIds.length > 0) {
+                                const replace = EXCLUSIVE_TAG_GROUPS.has(gName) ? list : undefined;
+                                void handleApplyTag(checkedIds, tg, replace);
+                              } else {
+                                setGroupBy(gName);
+                                setActiveTagFilter(tg.id);
+                              }
+                            }}
+                            title={
+                              checkedIds.length > 0
+                                ? `点击给已选 ${checkedIds.length} 张图打上「${tg.name}」，或拖到图片/其他标签组`
+                                : `拖到图片打标 · 拖到其他标签组换组 · 点击筛选「${tg.name}」`
+                            }
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              padding: '3px 7px',
+                              borderRadius: 999,
+                              fontSize: 11.5,
+                              cursor: 'grab',
+                              background: isTagDropOver ? 'rgba(103, 232, 249, 0.22)' : 'var(--bg)',
+                              border: `1px solid ${isTagDropOver ? 'var(--accent)' : 'var(--border)'}`,
+                              color: '#e2e8f0',
+                            }}
+                          >
+                            <span style={{ width: 6, height: 6, borderRadius: '50%', background: tg.color, flexShrink: 0 }} />
+                            <span>{tg.name}</span>
+                            <button
+                              type="button"
+                              onClick={(e) => void handleDeleteTagInline(tg, e)}
+                              title={`删除标签「${tg.name}」`}
+                              style={{
+                                border: 'none',
+                                background: 'transparent',
+                                color: 'var(--text-dim)',
+                                cursor: 'pointer',
+                                padding: 0,
+                                marginLeft: 1,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                              }}
+                            >
+                              <X size={10} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </aside>
+        )}
 
         {/* Floating Batch Action Bar */}
         {checkedIds.length > 0 && (() => {
@@ -1492,17 +1961,26 @@ export const RosterView: React.FC<Props> = ({
                 className="select"
                 value=""
                 onChange={(e) => {
-                  const val = e.target.value;
-                  if (val) void handleSetCategory(selectedAssets, val);
+                  const val = Number(e.target.value);
+                  const tg = tags.find((t) => t.id === val);
+                  if (tg) {
+                    const gName = tg.group_name || '通用';
+                    const replace = EXCLUSIVE_TAG_GROUPS.has(gName) ? tagGroups.map.get(gName) : undefined;
+                    void handleApplyTag(selectedAssets.map((a) => a.id), tg, replace);
+                  }
                 }}
                 style={{ fontSize: 11.5, padding: '4px 8px' }}
-                title="批量设置已选图片的分类"
+                title="批量给已选图片打标签"
               >
-                <option value="">设为分类…</option>
-                {ASSET_CATEGORIES.map((cat) => (
-                  <option key={cat.key} value={cat.key}>
-                    {cat.group === 'design' ? `设计 · ${cat.label}` : `场景 · ${cat.label}`}
-                  </option>
+                <option value="">批量打标签…</option>
+                {tagGroups.names.map((gName) => (
+                  <optgroup key={gName} label={gName}>
+                    {(tagGroups.map.get(gName) || []).map((tg) => (
+                      <option key={tg.id} value={tg.id}>
+                        {tg.name}
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
               </select>
               <button

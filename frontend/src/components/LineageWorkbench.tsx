@@ -23,7 +23,7 @@ import { api } from '../api';
 import { notifyAssetsChanged } from '../dragdrop';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu';
 import { ProcessAttachModal } from './ProcessAttachModal';
-import type { AssetDetail, AssetItem, LineageGraph } from '../types';
+import type { AssetDetail, AssetItem, LineageGraph, TagItem } from '../types';
 
 const COMPARE_STORAGE_KEY = 'studio.lineage.compareEnabled';
 
@@ -83,6 +83,8 @@ interface Props {
   focusAssetId: number | null;
   initialCompareId?: number | null;
   navAssetIds?: number[];
+  tags?: TagItem[];
+  onRefreshTags?: () => void;
   returnLabel?: string;
   onBack?: () => void;
   onSelectFocus: (id: number) => void;
@@ -93,6 +95,8 @@ export const LineageWorkbench: React.FC<Props> = ({
   focusAssetId,
   initialCompareId,
   navAssetIds,
+  tags = [],
+  onRefreshTags: _onRefreshTags,
   returnLabel,
   onBack,
   onSelectFocus,
@@ -145,6 +149,7 @@ export const LineageWorkbench: React.FC<Props> = ({
   const [showAddLink, setShowAddLink] = useState(false);
   const [showAddPrompt, setShowAddPrompt] = useState(false);
   const [showVersionModal, setShowVersionModal] = useState(false);
+  const [showAdvancedLineage, setShowAdvancedLineage] = useState(false);
 
   const toggleInspector = (next: boolean) => {
     setInspectorOpen(next);
@@ -737,11 +742,110 @@ export const LineageWorkbench: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Right Inspector (collapsible, plain Chinese labels) */}
+      {/* Right Inspector (collapsible, unified tag-group focused) */}
       {inspectorOpen && (
       <aside className="inspector-pane">
+        {/* Clean Tag-Group Tagger */}
+        <div className="section-box" style={{ gap: 10 }}>
+          <div className="section-label">
+            <span>图片标签（点击打标 / 取消）</span>
+          </div>
+          {(() => {
+            const currentTagIds = new Set((detail.asset.tags || []).map((t) => t.id));
+            const preferredOrder = ['角色设定', '画面类型', '版本'];
+            const grouped = new Map<string, TagItem[]>();
+            for (const tg of tags) {
+              const g = tg.group_name || '通用';
+              if (!grouped.has(g)) grouped.set(g, []);
+              grouped.get(g)!.push(tg);
+            }
+            const groupNames = Array.from(grouped.keys()).sort((a, b) => {
+              const ia = preferredOrder.indexOf(a);
+              const ib = preferredOrder.indexOf(b);
+              if (ia >= 0 && ib >= 0) return ia - ib;
+              if (ia >= 0) return -1;
+              if (ib >= 0) return 1;
+              return a.localeCompare(b, 'zh-CN');
+            });
+
+            const toggleTag = async (tg: TagItem) => {
+              const has = currentTagIds.has(tg.id);
+              try {
+                await api.batchUpdateAssets({
+                  asset_ids: [detail.asset.id],
+                  ...(has ? { remove_tag_ids: [tg.id] } : { add_tag_ids: [tg.id] }),
+                });
+                notifyAssetsChanged();
+                if (focusAssetId) await loadAll(focusAssetId);
+                onNotify(has ? `已移除标签「${tg.name}」` : `已打上标签「${tg.name}」`);
+              } catch (err: any) {
+                onNotify(`更新标签失败: ${err?.message || err}`);
+              }
+            };
+
+            if (groupNames.length === 0) {
+              return <div style={{ fontSize: 12, color: 'var(--text-dim)' }}>暂无可用标签</div>;
+            }
+            return groupNames.map((gName) => {
+              const list = grouped.get(gName) || [];
+              return (
+                <div key={gName} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  <div style={{ fontSize: 11, color: 'var(--text-dim)', fontWeight: 600 }}>{gName}</div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                    {list.map((tg) => {
+                      const active = currentTagIds.has(tg.id);
+                      return (
+                        <button
+                          key={tg.id}
+                          type="button"
+                          onClick={() => void toggleTag(tg)}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            padding: '3px 8px',
+                            borderRadius: 999,
+                            fontSize: 11.5,
+                            cursor: 'pointer',
+                            border: `1px solid ${active ? tg.color : 'var(--border)'}`,
+                            background: active ? 'rgba(103, 232, 249, 0.16)' : 'var(--bg)',
+                            color: active ? '#fff' : 'var(--text-muted)',
+                          }}
+                        >
+                          <span
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: '50%',
+                              background: tg.color,
+                              flexShrink: 0,
+                            }}
+                          />
+                          {tg.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            });
+          })()}
+        </div>
+
+        {/* Folded Advanced Lineage & Prompts (clean by default) */}
         <button
-          className="btn btn-primary"
+          className="btn btn-sm"
+          style={{ justifyContent: 'flex-start' }}
+          onClick={() => setShowAdvancedLineage((v) => !v)}
+        >
+          {showAdvancedLineage ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          高级：版本关联与提示词
+        </button>
+
+        {showAdvancedLineage && (
+          <>
+        <button
+          className="btn btn-sm"
           onClick={() => setShowVersionModal(true)}
           title="打开专属拖拽窗口，批量拖入过程稿并设置 V1/V2/V3 版本号"
         >
@@ -928,6 +1032,8 @@ export const LineageWorkbench: React.FC<Props> = ({
         <button className="btn btn-sm" onClick={copyCodexHandoff} title="复制当前图路径、参考图与提示词，方便发给 AI 继续修改">
           <Copy size={13} /> 复制上下文给 AI 继续改图
         </button>
+          </>
+        )}
       </aside>
       )}
       {showVersionModal && detail && (

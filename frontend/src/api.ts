@@ -130,6 +130,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ name, color, group_name }),
     }),
+  updateTag: (id: number, body: { name?: string; color?: string; group_name?: string }) =>
+    request<{ ok: boolean }>(`/api/tags/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
   deleteTag: (id: number) => request<{ ok: boolean }>(`/api/tags/${id}`, { method: 'DELETE' }),
   getAiTags: () => request<AiTagSummary[]>('/api/ai-tags'),
   triggerAiTag: (assetId: number, body?: { lang?: string; workspace_preset?: string }) =>

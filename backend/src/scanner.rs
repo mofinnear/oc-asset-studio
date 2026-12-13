@@ -396,35 +396,74 @@ fn infer_asset_type(path: &Path) -> String {
     infer_asset_type_with_backdrop(path, false)
 }
 
-/// 一键智能识别某个角色名下所有未手动锁定的图片（区分白底角色设计图、表情/服装/动作与角色场景图）
+/// 一键智能识别某个角色名下所有图片并自动打上系统标签（画面类型 / 角色设定 / 版本），
+/// 若图片在某个标签组中已有标签，则尊重用户的设置、绝不覆盖。
 pub fn auto_classify_character_assets(character_id: i64) -> Result<(usize, usize)> {
     init_db()?;
     let conn = open_conn()?;
     let now = utc_now_iso();
-    let mut rows_data: Vec<(i64, String, String, String)> = Vec::new();
+
+    // 加载标签 name -> (id, group_name)
+    let mut tag_by_name: HashMap<String, (i64, String)> = HashMap::new();
+    let mut group_by_tag_id: HashMap<i64, String> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, name, group_name FROM tags")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let tid: i64 = r.get(0)?;
+            let name: String = r.get(1)?;
+            let grp: String = r.get(2)?;
+            tag_by_name.insert(name, (tid, grp.clone()));
+            group_by_tag_id.insert(tid, grp);
+        }
+    }
+
+    let mut rows_data: Vec<(i64, String, String, String, i64, i64, String)> = Vec::new();
     {
         let mut stmt = conn.prepare(
             r#"
-            SELECT a.id, COALESCE(a.primary_path, ''), COALESCE(a.thumb_rel, ''), COALESCE(a.asset_type, 'wallpaper')
+            SELECT a.id, COALESCE(a.primary_path, ''), COALESCE(a.thumb_rel, ''),
+                   COALESCE(a.asset_type, 'wallpaper'), COALESCE(a.manual_locked, 0),
+                   COALESCE(a.version_num, 1), COALESCE(a.status, 'draft')
             FROM assets a
             JOIN asset_characters ac ON ac.asset_id = a.id
             WHERE ac.character_id = ?1
               AND a.is_removed = 0
               AND a.on_disk = 1
               AND a.media_kind = 'image'
-              AND COALESCE(a.manual_locked, 0) = 0
             "#,
         )?;
         let mut rows = stmt.query([character_id])?;
         while let Some(r) = rows.next()? {
-            rows_data.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+            rows_data.push((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ));
         }
     }
+
     let checked = rows_data.len();
     let mut updated = 0usize;
-    for (aid, primary_path, thumb_rel, cur_type) in rows_data {
+    for (aid, primary_path, thumb_rel, cur_type, manual_locked, version_num, status) in rows_data {
+        // 查该图已有标签所属的标签组
+        let mut existing_groups: HashSet<String> = HashSet::new();
+        {
+            let mut st = conn.prepare("SELECT tag_id FROM asset_tags WHERE asset_id = ?1")?;
+            let mut rs = st.query([aid])?;
+            while let Some(r) = rs.next()? {
+                let tid: i64 = r.get(0)?;
+                if let Some(g) = group_by_tag_id.get(&tid) {
+                    existing_groups.insert(g.clone());
+                }
+            }
+        }
+
         let p = Path::new(&primary_path);
-        // 优先用缓存缩略图解码（极速 <2ms），不存在再读原图
         let img_opt = if !thumb_rel.is_empty() {
             let sp = sharded_thumb_path(&thumb_rel);
             let fp = thumb_dir().join(&thumb_rel);
@@ -442,12 +481,79 @@ pub fn auto_classify_character_assets(character_id: i64) -> Result<(usize, usize
             .as_ref()
             .map(is_light_or_transparent_backdrop)
             .unwrap_or(false);
-        let next_type = infer_asset_type_with_backdrop(p, is_white);
-        if next_type != cur_type {
+        let inferred = infer_asset_type_with_backdrop(p, is_white);
+        let is_design = matches!(
+            inferred.as_str(),
+            "sheet" | "expression" | "outfit" | "pose" | "concept"
+        );
+
+        let mut asset_changed = false;
+
+        if manual_locked == 0 && inferred != cur_type {
             conn.execute(
                 "UPDATE assets SET asset_type = ?1, updated_at = ?2 WHERE id = ?3",
-                params![next_type, now, aid],
+                params![inferred, now, aid],
             )?;
+            asset_changed = true;
+        }
+
+        // 1. 画面类型标签组（白底设计图 / 场景插画）
+        if !existing_groups.contains("画面类型") {
+            let screen_tag = if is_white || is_design { "白底设计图" } else { "场景插画" };
+            if let Some((tid, _)) = tag_by_name.get(screen_tag) {
+                let n = conn.execute(
+                    "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)",
+                    params![aid, tid],
+                )?;
+                if n > 0 {
+                    asset_changed = true;
+                }
+            }
+        }
+
+        // 2. 角色设定标签组（定妆 / 表情 / 服装 / 动作 / 概念）
+        if !existing_groups.contains("角色设定") && is_design {
+            let design_tag = match inferred.as_str() {
+                "expression" => "表情",
+                "outfit" => "服装",
+                "pose" => "动作",
+                "concept" => "概念",
+                _ => "定妆",
+            };
+            if let Some((tid, _)) = tag_by_name.get(design_tag) {
+                let n = conn.execute(
+                    "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)",
+                    params![aid, tid],
+                )?;
+                if n > 0 {
+                    asset_changed = true;
+                }
+            }
+        }
+
+        // 3. 版本标签组（V1..V5 / 定稿）
+        if !existing_groups.contains("版本") {
+            let ver_tag = if status == "final" {
+                Some("定稿".to_string())
+            } else if (1..=5).contains(&version_num) {
+                Some(format!("V{}", version_num))
+            } else {
+                None
+            };
+            if let Some(vt) = ver_tag {
+                if let Some((tid, _)) = tag_by_name.get(&vt) {
+                    let n = conn.execute(
+                        "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)",
+                        params![aid, tid],
+                    )?;
+                    if n > 0 {
+                        asset_changed = true;
+                    }
+                }
+            }
+        }
+
+        if asset_changed {
             updated += 1;
         }
     }

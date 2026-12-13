@@ -1106,6 +1106,44 @@ async fn api_create_tag(Json(req): Json<CreateTagReq>) -> Response {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct UpdateTagBody {
+    name: Option<String>,
+    color: Option<String>,
+    group_name: Option<String>,
+}
+
+async fn api_update_tag(AxumPath(id): AxumPath<i64>, Json(body): Json<UpdateTagBody>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        if let Some(ref g) = body.group_name {
+            let trimmed = g.trim();
+            if !trimmed.is_empty() {
+                conn.execute("UPDATE tags SET group_name = ?1 WHERE id = ?2", params![trimmed, id])?;
+            }
+        }
+        if let Some(ref n) = body.name {
+            let trimmed = n.trim();
+            if !trimmed.is_empty() {
+                conn.execute("UPDATE tags SET name = ?1 WHERE id = ?2", params![trimmed, id])?;
+            }
+        }
+        if let Some(ref c) = body.color {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() {
+                conn.execute("UPDATE tags SET color = ?1 WHERE id = ?2", params![trimmed, id])?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 async fn api_delete_tag(AxumPath(id): AxumPath<i64>) -> Response {
     match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let conn = open_conn()?;
@@ -2474,7 +2512,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/worlds/relations/{id}", delete(api_delete_world_relation))
         .route("/api/tags", get(api_list_tags))
         .route("/api/tags", post(api_create_tag))
-        .route("/api/tags/{id}", delete(api_delete_tag))
+        .route("/api/tags/{id}", patch(api_update_tag).delete(api_delete_tag))
         .route("/api/ai-tags", get(api_list_ai_tags))
         .route("/api/ai-tags/{id}", patch(api_update_ai_tag))
         .route("/api/ai-tags/{id}", delete(api_delete_ai_tag))

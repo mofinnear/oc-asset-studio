@@ -8,6 +8,8 @@ import {
   ChevronRight,
   Columns,
   Copy,
+  Download,
+  FileText,
   FolderInput,
   FolderPlus,
   GitBranch,
@@ -372,6 +374,209 @@ export const RosterView: React.FC<Props> = ({
   const [dragOverTopicId, setDragOverTopicId] = useState<number | null>(null);
   const [topicNoteDrafts, setTopicNoteDrafts] = useState<Record<number, string>>({});
   const [topicDescDraft, setTopicDescDraft] = useState('');
+  const [exportingPng, setExportingPng] = useState(false);
+
+  /** 将当前题材的 V1→Vn 演进过程、图片、修改思路与 SHA-256 指纹合成为高清 PNG 长图并下载 */
+  const handleExportTopicPng = async (topic: TopicItem, entries: TopicAssetEntry[]) => {
+    if (!selected || entries.length === 0 || exportingPng) return;
+    setExportingPng(true);
+    try {
+      const loadImg = (url: string) =>
+        new Promise<HTMLImageElement | null>((resolve) => {
+          const img = new Image();
+          img.crossOrigin = 'anonymous';
+          img.onload = () => resolve(img);
+          img.onerror = () => resolve(null);
+          img.src = url;
+        });
+
+      const loadedImgs = await Promise.all(entries.map((e) => loadImg(e.thumb_url || e.raw_url)));
+
+      const W = 1240;
+      const pad = 44;
+      const imgColW = 420;
+      const textColX = pad + imgColW + 28;
+      const textColW = W - textColX - pad;
+
+      const wrapText = (ctx: CanvasRenderingContext2D, text: string, maxW: number): string[] => {
+        const lines: string[] = [];
+        const rawLines = (text || '').split('\n');
+        for (const raw of rawLines) {
+          if (!raw) {
+            lines.push('');
+            continue;
+          }
+          let cur = '';
+          for (const ch of raw) {
+            if (ctx.measureText(cur + ch).width > maxW && cur.length > 0) {
+              lines.push(cur);
+              cur = ch;
+            } else {
+              cur += ch;
+            }
+          }
+          if (cur) lines.push(cur);
+        }
+        return lines;
+      };
+
+      // 预计算总高度
+      const measureCanvas = document.createElement('canvas');
+      const mctx = measureCanvas.getContext('2d')!;
+      mctx.font = '18px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+
+      const descLines = topicDescDraft.trim()
+        ? wrapText(mctx, `总体创作思路：${topicDescDraft.trim()}`, W - pad * 2 - 28)
+        : [];
+      const headerH = 128 + (descLines.length > 0 ? descLines.length * 26 + 34 : 0);
+
+      const cardHeights: number[] = [];
+      const cardLayouts: { imgH: number; noteLines: string[] }[] = [];
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        const img = loadedImgs[i];
+        const imgH = img && img.naturalWidth > 0
+          ? Math.min(460, Math.max(180, Math.round((imgColW * img.naturalHeight) / img.naturalWidth)))
+          : 220;
+        const noteText = (topicNoteDrafts[entry.asset_id] ?? entry.note ?? '').trim() || '（本版未填写修改说明）';
+        mctx.font = '18px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+        const noteLines = wrapText(mctx, noteText, textColW);
+        const textH = 44 + 26 + noteLines.length * 26 + 48;
+        const cardH = Math.max(imgH, textH) + 36;
+        cardHeights.push(cardH);
+        cardLayouts.push({ imgH, noteLines });
+      }
+
+      const footerH = 68;
+      const totalH = headerH + cardHeights.reduce((a, b) => a + b + 20, 0) + footerH + pad;
+
+      const canvas = document.createElement('canvas');
+      canvas.width = W;
+      canvas.height = totalH;
+      const ctx = canvas.getContext('2d')!;
+
+      // 背景（印刷级浅色白纸风，方便打印、分享和作为举证材料）
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(0, 0, W, totalH);
+
+      // 顶部标题区
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '700 30px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.fillText(`创作过程记录 · ${topic.name}`, pad, pad + 32);
+
+      ctx.fillStyle = '#475569';
+      ctx.font = '16px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.fillText(
+        `所属角色：#${selected.code} ${selected.name_zh}   ·   共 ${entries.length} 个演进版本   ·   导出时间：${new Date().toLocaleString()}`,
+        pad,
+        pad + 64
+      );
+
+      let y = pad + 88;
+      if (descLines.length > 0) {
+        const boxH = descLines.length * 26 + 24;
+        ctx.fillStyle = '#e0f2fe';
+        ctx.fillRect(pad, y, W - pad * 2, boxH);
+        ctx.fillStyle = '#0284c7';
+        ctx.fillRect(pad, y, 5, boxH);
+        ctx.fillStyle = '#0f172a';
+        ctx.font = '18px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+        descLines.forEach((line, li) => {
+          ctx.fillText(line, pad + 18, y + 26 + li * 26);
+        });
+        y += boxH + 22;
+      }
+
+      // 逐版绘制卡片
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        const img = loadedImgs[i];
+        const { imgH, noteLines } = cardLayouts[i];
+        const cardH = cardHeights[i];
+
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.roundRect(pad, y, W - pad * 2, cardH, 12);
+        ctx.fill();
+        ctx.stroke();
+
+        // 图片区
+        const imgX = pad + 18;
+        const imgY = y + 18;
+        ctx.fillStyle = '#f1f5f9';
+        ctx.fillRect(imgX, imgY, imgColW, imgH);
+        if (img && img.naturalWidth > 0) {
+          const scale = Math.min(imgColW / img.naturalWidth, imgH / img.naturalHeight);
+          const dw = img.naturalWidth * scale;
+          const dh = img.naturalHeight * scale;
+          ctx.drawImage(img, imgX + (imgColW - dw) / 2, imgY + (imgH - dh) / 2, dw, dh);
+        }
+
+        // 版本徽章
+        ctx.fillStyle = '#0f172a';
+        ctx.beginPath();
+        ctx.roundRect(imgX + 10, imgY + 10, 62, 28, 999);
+        ctx.fill();
+        ctx.fillStyle = '#38bdf8';
+        ctx.font = '700 15px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillText(`V${entry.version_num}`, imgX + 24, imgY + 29);
+
+        // 右侧文字区
+        let ty = y + 38;
+        ctx.fillStyle = '#0f172a';
+        ctx.font = '700 19px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+        ctx.fillText(`第 ${entry.version_num} 版 · ${entry.filename}`, textColX, ty);
+
+        ty += 26;
+        ctx.fillStyle = '#64748b';
+        ctx.font = '14px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+        ctx.fillText(
+          `${entry.width}×${entry.height}   ·   创建时间：${entry.created_at || entry.added_at}`,
+          textColX,
+          ty
+        );
+
+        ty += 30;
+        ctx.fillStyle = '#1e293b';
+        ctx.font = '18px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+        noteLines.forEach((line) => {
+          ctx.fillText(line, textColX, ty);
+          ty += 26;
+        });
+
+        if (entry.sha256) {
+          ctx.fillStyle = '#64748b';
+          ctx.font = '12.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.fillText(`SHA-256: ${entry.sha256}`, textColX, y + cardH - 18);
+        }
+
+        y += cardH + 20;
+      }
+
+      // 页脚
+      ctx.fillStyle = '#64748b';
+      ctx.font = '14px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.fillText('由 OC Asset Studio 本地资产库生成 · 含完整版本演进记录与原图 SHA-256 指纹', pad, totalH - 28);
+
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+      if (!blob) throw new Error('生成 PNG 失败');
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `创作过程-${selected.name_zh}-${topic.name}.png`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      onNotify(`已导出高清创作过程长图：创作过程-${selected.name_zh}-${topic.name}.png`);
+    } catch (err: any) {
+      onNotify(`导出长图失败: ${err?.message || err}`);
+    } finally {
+      setExportingPng(false);
+    }
+  };
 
   // 3-way Drag & Drop highlight states
   const [dragOverSection, setDragOverSection] = useState<string | null>(null);
@@ -1640,9 +1845,29 @@ export const RosterView: React.FC<Props> = ({
                       </span>
                     </div>
                     {activeTopic && (
-                      <button className="btn btn-sm" onClick={() => void handleEditTopic(activeTopic)}>
-                        编辑名称
-                      </button>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <button
+                          className="btn btn-sm"
+                          disabled={exportingPng || topicEntries.length === 0}
+                          onClick={() => void handleExportTopicPng(activeTopic, topicEntries)}
+                          title="将本题材的 V1→Vn 图片、修改思路与 SHA-256 拼成一张高清 PNG 长图下载"
+                        >
+                          <Download size={13} /> {exportingPng ? '合成中…' : '导出长图 (PNG)'}
+                        </button>
+                        <button
+                          className="btn btn-primary btn-sm"
+                          disabled={topicEntries.length === 0}
+                          onClick={() => {
+                            window.open(`/api/topics/${activeTopic.id}/export-report`, '_blank', 'noopener');
+                          }}
+                          title="生成含内嵌图片与 SHA-256 指纹的原创证明报告，可直接打印或保存为 PDF"
+                        >
+                          <FileText size={13} /> 导出原创证明 (PDF)
+                        </button>
+                        <button className="btn btn-sm" onClick={() => void handleEditTopic(activeTopic)}>
+                          编辑名称
+                        </button>
+                      </div>
                     )}
                   </div>
                   <textarea

@@ -519,4 +519,6 @@ export interface TopicAssetEntry {
   raw_url: string;
   width: number;
   height: number;
+  sha256: string;
+  created_at: string;
 }

@@ -270,7 +270,8 @@ async fn api_list_topic_assets(AxumPath(topic_id): AxumPath<i64>) -> Response {
         let mut stmt = conn.prepare(
             r#"
             SELECT ta.asset_id, ta.version_num, ta.note, ta.added_at,
-                   a.filename, a.primary_path, a.thumb_rel, a.width, a.height
+                   a.filename, a.primary_path, a.thumb_rel, a.width, a.height,
+                   COALESCE(a.sha256, ''), COALESCE(a.created_at, '')
             FROM topic_assets ta
             JOIN assets a ON a.id = ta.asset_id
             WHERE ta.topic_id = ?1 AND a.is_removed = 0 AND a.on_disk = 1
@@ -293,6 +294,8 @@ async fn api_list_topic_assets(AxumPath(topic_id): AxumPath<i64>) -> Response {
                 "raw_url": format!("/media/raw/{}", aid),
                 "width": r.get::<_, i64>(7)?,
                 "height": r.get::<_, i64>(8)?,
+                "sha256": r.get::<_, String>(9)?,
+                "created_at": r.get::<_, String>(10)?,
             }));
         }
         Ok(out)
@@ -300,6 +303,204 @@ async fn api_list_topic_assets(AxumPath(topic_id): AxumPath<i64>) -> Response {
     .await
     {
         Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+fn html_esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+async fn api_export_topic_report(AxumPath(topic_id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<(String, String)> {
+        use base64::Engine as _;
+        let conn = open_conn()?;
+        let (topic_name, topic_desc, created_at, char_code, char_name): (String, String, String, String, String) = conn
+            .query_row(
+                r#"
+                SELECT t.name, t.description, t.created_at, COALESCE(c.code, ''), COALESCE(c.name_zh, '')
+                FROM topics t
+                LEFT JOIN characters c ON c.id = t.character_id
+                WHERE t.id = ?1
+                "#,
+                [topic_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT ta.asset_id, ta.version_num, ta.note, ta.added_at,
+                   a.filename, a.primary_path, a.thumb_rel, a.width, a.height,
+                   COALESCE(a.sha256, ''), COALESCE(a.created_at, '')
+            FROM topic_assets ta
+            JOIN assets a ON a.id = ta.asset_id
+            WHERE ta.topic_id = ?1 AND a.is_removed = 0 AND a.on_disk = 1
+            ORDER BY ta.version_num ASC, ta.added_at ASC, ta.asset_id ASC
+            "#,
+        )?;
+        let mut rows = stmt.query([topic_id])?;
+        let mut cards_html = String::new();
+        let mut count = 0usize;
+        while let Some(r) = rows.next()? {
+            count += 1;
+            let version_num: i64 = r.get(1)?;
+            let note: String = r.get(2)?;
+            let filename: String = r.get(4)?;
+            let primary_path: String = r.get(5)?;
+            let thumb_rel: String = r.get::<_, Option<String>>(6)?.unwrap_or_default();
+            let width: i64 = r.get(7)?;
+            let height: i64 = r.get(8)?;
+            let sha256: String = r.get(9)?;
+            let file_created: String = r.get(10)?;
+
+            // 嵌入内联图片（优先已生成的缩略图保证体积适中且离网永不裂图）
+            let mut data_uri = String::new();
+            let mut try_paths: Vec<(PathBuf, &str)> = Vec::new();
+            if !thumb_rel.is_empty() {
+                if thumb_rel.len() >= 4 {
+                    try_paths.push((
+                        thumb_dir().join(&thumb_rel[0..2]).join(&thumb_rel[2..4]).join(&thumb_rel),
+                        "image/webp",
+                    ));
+                }
+                try_paths.push((thumb_dir().join(&thumb_rel), "image/webp"));
+            }
+            let raw_p = PathBuf::from(&primary_path);
+            let raw_mime = match raw_p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                _ => "image/png",
+            };
+            try_paths.push((raw_p, raw_mime));
+            for (p, mime) in try_paths {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    data_uri = format!("data:{};base64,{}", mime, b64);
+                    break;
+                }
+            }
+
+            let note_block = if note.trim().is_empty() {
+                "<span class=\"muted\">（本版未填写修改说明）</span>".to_string()
+            } else {
+                html_esc(&note).replace('\n', "<br/>")
+            };
+
+            cards_html.push_str(&format!(
+                r#"<section class="step">
+  <div class="step-head">
+    <span class="ver">V{ver}</span>
+    <span class="fname">{fname}</span>
+    <span class="meta">{w}×{h} · 创建时间 {ctime}</span>
+  </div>
+  <div class="step-body">
+    <div class="img-box">{img}</div>
+    <div class="info-box">
+      <div class="label">修改思路与改动记录</div>
+      <div class="note">{note}</div>
+      <div class="hash">SHA-256 指纹：<code>{sha}</code></div>
+    </div>
+  </div>
+</section>"#,
+                ver = version_num,
+                fname = html_esc(&filename),
+                w = width,
+                h = height,
+                ctime = html_esc(&file_created),
+                img = if data_uri.is_empty() {
+                    "<div class=\"muted\">（图片文件不可读）</div>".to_string()
+                } else {
+                    format!("<img src=\"{}\" alt=\"{}\" />", data_uri, html_esc(&filename))
+                },
+                note = note_block,
+                sha = html_esc(&sha256),
+            ));
+        }
+
+        let exported_at = utc_now_iso();
+        let html = format!(
+            r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>创作过程原创证明 · {tname}</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; padding: 28px; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; background: #f8fafc; color: #0f172a; line-height: 1.6; }}
+  .wrap {{ max-width: 960px; margin: 0 auto; background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 28px 32px; box-shadow: 0 8px 30px rgba(15,23,42,0.06); }}
+  .top-actions {{ display: flex; justify-content: flex-end; gap: 10px; margin-bottom: 16px; }}
+  .print-btn {{ padding: 8px 16px; border-radius: 8px; border: none; background: #0284c7; color: #fff; font-size: 13px; font-weight: 600; cursor: pointer; }}
+  .print-btn:hover {{ background: #0369a1; }}
+  h1 {{ margin: 0 0 6px; font-size: 22px; }}
+  .sub {{ font-size: 13px; color: #475569; margin-bottom: 14px; }}
+  .desc {{ background: #f1f5f9; border-left: 4px solid #0284c7; padding: 12px 14px; border-radius: 6px; font-size: 13.5px; margin-bottom: 22px; }}
+  .step {{ border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 16px; margin-bottom: 16px; break-inside: avoid; page-break-inside: avoid; }}
+  .step-head {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px solid #f1f5f9; }}
+  .ver {{ background: #0f172a; color: #38bdf8; font-weight: 700; font-size: 12px; padding: 2px 9px; border-radius: 999px; font-family: monospace; }}
+  .fname {{ font-weight: 600; font-size: 13.5px; }}
+  .meta {{ margin-left: auto; font-size: 12px; color: #64748b; }}
+  .step-body {{ display: flex; gap: 16px; align-items: flex-start; }}
+  .img-box {{ width: 320px; flex-shrink: 0; background: #f1f5f9; border-radius: 8px; overflow: hidden; border: 1px solid #e2e8f0; }}
+  .img-box img {{ width: 100%; display: block; object-fit: contain; }}
+  .info-box {{ flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }}
+  .label {{ font-size: 12px; font-weight: 700; color: #334155; }}
+  .note {{ font-size: 13.5px; color: #1e293b; white-space: pre-wrap; }}
+  .hash {{ margin-top: 8px; font-size: 11px; color: #64748b; word-break: break-all; }}
+  .hash code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #f1f5f9; padding: 2px 5px; border-radius: 4px; color: #334155; }}
+  .muted {{ color: #94a3b8; font-style: italic; }}
+  .foot {{ margin-top: 20px; padding-top: 12px; border-top: 1px solid #e2e8f0; font-size: 11.5px; color: #64748b; display: flex; justify-content: space-between; }}
+  @media print {{
+    body {{ background: #fff; padding: 0; }}
+    .wrap {{ border: none; box-shadow: none; padding: 0; }}
+    .top-actions {{ display: none; }}
+  }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top-actions">
+    <button class="print-btn" onclick="window.print()">🖨️ 打印 / 保存为 PDF</button>
+  </div>
+  <h1>创作过程原创证明 · {tname}</h1>
+  <div class="sub">所属角色：#{ccode} {cname} · 共 {cnt} 个演进版本 · 题材创建于 {tcreated}</div>
+  {desc_html}
+  {cards}
+  <div class="foot">
+    <span>由 OC Asset Studio 本地资产库生成（所有图片与 SHA-256 指纹均已内嵌）</span>
+    <span>导出时间：{exported}</span>
+  </div>
+</div>
+</body>
+</html>"#,
+            tname = html_esc(&topic_name),
+            ccode = html_esc(&char_code),
+            cname = html_esc(&char_name),
+            cnt = count,
+            tcreated = html_esc(&created_at),
+            desc_html = if topic_desc.trim().is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<div class=\"desc\"><b>总体创作思路：</b>{}</div>",
+                    html_esc(&topic_desc).replace('\n', "<br/>")
+                )
+            },
+            cards = cards_html,
+            exported = html_esc(&exported_at),
+        );
+        let safe_name = topic_name
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c > '\u{7f}' { c } else { '_' })
+            .collect::<String>();
+        Ok((html, format!("创作过程证明-{}.html", safe_name)))
+    })
+    .await
+    {
+        Ok(Ok((html, _fname))) => html_response(html, None),
         Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -2872,6 +3073,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/characters/{id}/topics", get(api_list_character_topics).post(api_create_character_topic))
         .route("/api/topics/{id}", patch(api_update_topic).delete(api_delete_topic))
         .route("/api/topics/{id}/assets", get(api_list_topic_assets).post(api_add_topic_assets))
+        .route("/api/topics/{id}/export-report", get(api_export_topic_report))
         .route("/api/topics/{id}/assets/{asset_id}", patch(api_update_topic_asset).delete(api_remove_topic_asset))
         .route("/api/characters/{id}/world-context", get(api_character_world_context))
         .route("/api/worlds", get(api_list_worlds))

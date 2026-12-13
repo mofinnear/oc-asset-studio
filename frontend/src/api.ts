@@ -44,6 +44,11 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getSummary: () => request<SummaryStats>('/api/summary'),
   getCharacters: () => request<CharacterItem[]>('/api/characters'),
+  setCharacterCover: (characterId: number, assetId: number) =>
+    request<{ ok: boolean }>(`/api/characters/${characterId}/cover`, {
+      method: 'PATCH',
+      body: JSON.stringify({ asset_id: assetId }),
+    }),
   autoClassifyCharacter: (id: number) =>
     request<{ ok: boolean; checked: number; updated: number }>(`/api/characters/${id}/auto-classify`, {
       method: 'POST',

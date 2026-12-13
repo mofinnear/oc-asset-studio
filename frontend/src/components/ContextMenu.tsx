@@ -77,9 +77,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onClose,
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
+  const subMenuRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
   const [openSub, setOpenSub] = useState<string | null>(null);
+  const [subPos, setSubPos] = useState<{ left: number; top: number } | null>(null);
   const [hoverId, setHoverId] = useState<string | null>(null);
+  const [hoverSubId, setHoverSubId] = useState<string | null>(null);
 
   useLayoutEffect(() => {
     const el = menuRef.current;
@@ -99,8 +102,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       if (e.key === 'Escape') onClose();
     };
     const onScroll = (e: Event) => {
-      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
-        return;
+      if (e.target instanceof Node) {
+        if (menuRef.current?.contains(e.target)) return;
+        if (subMenuRef.current?.contains(e.target)) return;
       }
       onClose();
     };
@@ -112,7 +116,24 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     };
   }, [onClose]);
 
-  const flipSubmenuLeft = typeof window !== 'undefined' && pos.left + 290 + 200 > window.innerWidth;
+  const openSubItem = openSub ? items.find((it) => it.id === openSub && it.submenu) || null : null;
+
+  const computeSubPos = (rowEl: HTMLElement) => {
+    const r = rowEl.getBoundingClientRect();
+    const subW = 200;
+    const subMaxH = 280;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left = r.right + 4;
+    if (left + subW > vw - 12) {
+      left = Math.max(12, r.left - subW - 4);
+    }
+    let top = r.top - 4;
+    if (top + subMaxH > vh - 12) {
+      top = Math.max(12, vh - subMaxH - 12);
+    }
+    setSubPos({ left, top });
+  };
 
   return (
     <>
@@ -309,19 +330,29 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             )}
             <div
               style={{ position: 'relative' }}
-              onMouseEnter={() => {
+              onMouseEnter={(e) => {
                 setHoverId(item.id);
-                setOpenSub(item.submenu ? item.id : null);
+                if (item.submenu) {
+                  setOpenSub(item.id);
+                  computeSubPos(e.currentTarget);
+                } else {
+                  setOpenSub(null);
+                }
               }}
               onMouseLeave={() => setHoverId(null)}
             >
               <button
                 type="button"
                 disabled={item.disabled}
-                onClick={() => {
+                onClick={(e) => {
                   if (item.disabled) return;
                   if (item.submenu) {
-                    setOpenSub(openSub === item.id ? null : item.id);
+                    if (openSub === item.id) {
+                      setOpenSub(null);
+                    } else {
+                      setOpenSub(item.id);
+                      computeSubPos(e.currentTarget.parentElement || e.currentTarget);
+                    }
                     return;
                   }
                   item.onClick?.();
@@ -368,75 +399,83 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                   </span>
                 ) : null}
               </button>
-
-              {item.submenu && openSub === item.id && (
-                <div
-                  style={{
-                    position: 'absolute',
-                    ...(flipSubmenuLeft
-                      ? { right: '100%', marginRight: 4 }
-                      : { left: '100%', marginLeft: 4 }),
-                    top: 0,
-                    minWidth: 184,
-                    maxHeight: 260,
-                    overflowY: 'auto',
-                    borderRadius: 10,
-                    border: '1px solid rgba(255,255,255,0.14)',
-                    background: 'rgba(20, 23, 33, 0.98)',
-                    boxShadow: '0 16px 40px rgba(0,0,0,0.72)',
-                    padding: '5px 0',
-                    zIndex: 710,
-                  }}
-                >
-                  {item.submenu.length === 0 ? (
-                    <div style={{ padding: '6px 12px', fontSize: 11.5, color: '#64748b' }}>暂无收藏夹</div>
-                  ) : (
-                    item.submenu.map((sub) => (
-                      <button
-                        key={sub.id}
-                        type="button"
-                        onClick={() => {
-                          sub.onClick();
-                          onClose();
-                        }}
-                        style={{
-                          width: '100%',
-                          padding: '6px 12px',
-                          border: 'none',
-                          background: 'transparent',
-                          color: '#e2e8f0',
-                          cursor: 'pointer',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 8,
-                          textAlign: 'left',
-                          fontSize: 12,
-                        }}
-                      >
-                        {sub.color && (
-                          <span
-                            style={{
-                              width: 8,
-                              height: 8,
-                              borderRadius: '50%',
-                              background: sub.color,
-                              flexShrink: 0,
-                            }}
-                          />
-                        )}
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {sub.label}
-                        </span>
-                      </button>
-                    ))
-                  )}
-                </div>
-              )}
             </div>
           </React.Fragment>
         );
       })}
       </div>
+
+      {openSubItem && openSubItem.submenu && subPos && (
+        <div
+          ref={subMenuRef}
+          onContextMenu={(e) => e.preventDefault()}
+          style={{
+            position: 'fixed',
+            left: subPos.left,
+            top: subPos.top,
+            minWidth: 192,
+            maxWidth: 260,
+            maxHeight: 280,
+            overflowY: 'auto',
+            borderRadius: 10,
+            border: '1px solid rgba(255,255,255,0.14)',
+            background: 'rgba(20, 23, 33, 0.98)',
+            backdropFilter: 'blur(16px)',
+            boxShadow: '0 16px 40px rgba(0,0,0,0.72)',
+            padding: '5px 0',
+            zIndex: 720,
+            userSelect: 'none',
+          }}
+        >
+          {openSubItem.submenu.length === 0 ? (
+            <div style={{ padding: '6px 12px', fontSize: 11.5, color: '#64748b' }}>暂无可选项</div>
+          ) : (
+            openSubItem.submenu.map((sub) => {
+              const isSubHover = hoverSubId === sub.id;
+              return (
+                <button
+                  key={sub.id}
+                  type="button"
+                  onMouseEnter={() => setHoverSubId(sub.id)}
+                  onMouseLeave={() => setHoverSubId(null)}
+                  onClick={() => {
+                    sub.onClick();
+                    onClose();
+                  }}
+                  style={{
+                    width: '100%',
+                    padding: '6px 12px',
+                    border: 'none',
+                    background: isSubHover ? 'rgba(103, 232, 249, 0.16)' : 'transparent',
+                    color: isSubHover ? '#ffffff' : '#e2e8f0',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    textAlign: 'left',
+                    fontSize: 12,
+                  }}
+                >
+                  {sub.color && (
+                    <span
+                      style={{
+                        width: 8,
+                        height: 8,
+                        borderRadius: '50%',
+                        background: sub.color,
+                        flexShrink: 0,
+                      }}
+                    />
+                  )}
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {sub.label}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      )}
     </>
   );
 };

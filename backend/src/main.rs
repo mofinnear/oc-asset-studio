@@ -91,6 +91,36 @@ async fn api_characters() -> Response {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct SetCharacterCoverBody {
+    asset_id: i64,
+}
+
+async fn api_set_character_cover(
+    AxumPath(id): AxumPath<i64>,
+    Json(body): Json<SetCharacterCoverBody>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        let primary_path: String = conn.query_row(
+            "SELECT COALESCE(primary_path, '') FROM assets WHERE id = ?1",
+            [body.asset_id],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            "UPDATE characters SET canonical_asset_id = ?1, canonical_path = ?2 WHERE id = ?3",
+            params![body.asset_id, primary_path, id],
+        )?;
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 async fn api_auto_classify_character(AxumPath(id): AxumPath<i64>) -> Response {
     match tokio::task::spawn_blocking(move || auto_classify_character_assets(id)).await {
         Ok(Ok((checked, updated))) => {
@@ -2555,6 +2585,7 @@ async fn main() -> anyhow::Result<()> {
     let mut app = Router::new()
         .route("/api/summary", get(api_summary))
         .route("/api/characters", get(api_characters))
+        .route("/api/characters/{id}/cover", patch(api_set_character_cover))
         .route("/api/characters/{id}/auto-classify", post(api_auto_classify_character))
         .route("/api/characters/{id}/world-context", get(api_character_world_context))
         .route("/api/worlds", get(api_list_worlds))

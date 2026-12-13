@@ -11,6 +11,8 @@ import {
   GitBranch,
   Globe,
   Grid,
+  HelpCircle,
+  Image as ImageIcon,
   Layers,
   LayoutGrid,
   MoreHorizontal,
@@ -45,6 +47,20 @@ const ROSTER_LAYOUT_KEY = 'studio.roster.layoutMode';
 const ROSTER_TILE_SIZE_KEY = 'studio.roster.tileSize';
 const ROSTER_GROUP_BY_KEY = 'studio.roster.groupBy';
 const ROSTER_TAG_PANEL_KEY = 'studio.roster.tagPanelOpen';
+const ROSTER_TAG_ORDER_KEY = 'studio.roster.tagOrder';
+
+function readTagOrder(): Record<string, number[]> {
+  try {
+    const raw = localStorage.getItem(ROSTER_TAG_ORDER_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
 
 const PREFERRED_GROUP_ORDER = ['角色设定', '画面类型', '版本', '画风', '场景', '构图', '工作流'];
 const TAG_COLOR_SWATCHES = ['#67E8F9', '#FBBF24', '#F472B6', '#34D399', '#A78BFA', '#60A5FA', '#FB923C', '#F87171', '#94A3B8'];
@@ -88,7 +104,7 @@ function readLayoutMode(): 'masonry' | 'grid' {
 function readTileSize(): number {
   try {
     const n = Number(localStorage.getItem(ROSTER_TILE_SIZE_KEY));
-    if (Number.isFinite(n) && n >= 150 && n <= 420) return n;
+    if (Number.isFinite(n) && n >= 150 && n <= 900) return n;
   } catch {
     // ignore
   }
@@ -176,7 +192,7 @@ export const RosterView: React.FC<Props> = ({
     }
   };
 
-  const colCount = Math.max(2, Math.floor((canvasWidth + 12) / (tileSize + 12)));
+  const colCount = Math.max(1, Math.floor((canvasWidth + 12) / (tileSize + 12)));
 
   const renderLayoutControls = () => (
     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
@@ -210,11 +226,11 @@ export const RosterView: React.FC<Props> = ({
       <input
         type="range"
         min={150}
-        max={420}
+        max={900}
         value={tileSize}
         onChange={(e) => setTileSize(Number(e.target.value))}
-        style={{ width: 68, accentColor: 'var(--accent)' }}
-        title={`调整图片大小（当前 ${tileSize}px）`}
+        style={{ width: 76, accentColor: 'var(--accent)' }}
+        title={`调整图片大小（当前 ${colCount === 1 ? '一行 1 张大图' : `每行约 ${colCount} 张`}）`}
         aria-label="调整图片大小"
       />
     </div>
@@ -288,7 +304,40 @@ export const RosterView: React.FC<Props> = ({
   const [showGroupMenu, setShowGroupMenu] = useState(false);
   const [showTagFilterMenu, setShowTagFilterMenu] = useState(false);
   const [tagPanelOpen, setTagPanelOpenState] = useState<boolean>(readTagPanelOpen);
+  const [tagOrder, setTagOrderState] = useState<Record<string, number[]>>(readTagOrder);
   const [classifying, setClassifying] = useState(false);
+
+  const saveTagOrder = (next: Record<string, number[]>) => {
+    setTagOrderState(next);
+    try {
+      localStorage.setItem(ROSTER_TAG_ORDER_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  };
+
+  const reorderTagInGroup = (groupName: string, dragTagId: number, targetTagId: number) => {
+    if (dragTagId === targetTagId) return;
+    const list = (tagGroups.map.get(groupName) || []).map((t) => t.id);
+    const from = list.indexOf(dragTagId);
+    const to = list.indexOf(targetTagId);
+    if (from < 0 || to < 0) return;
+    list.splice(from, 1);
+    list.splice(to, 0, dragTagId);
+    saveTagOrder({ ...tagOrder, [groupName]: list });
+  };
+
+  const moveTagOrderStep = (groupName: string, tagId: number, delta: number | 'top') => {
+    const list = (tagGroups.map.get(groupName) || []).map((t) => t.id);
+    const idx = list.indexOf(tagId);
+    if (idx < 0) return;
+    const targetIdx =
+      delta === 'top' ? 0 : Math.max(0, Math.min(list.length - 1, idx + delta));
+    if (targetIdx === idx) return;
+    list.splice(idx, 1);
+    list.splice(targetIdx, 0, tagId);
+    saveTagOrder({ ...tagOrder, [groupName]: list });
+  };
 
   // Tag & Tag-Group inline creator state (opened via right-click in tag panel)
   const [creatingTag, setCreatingTag] = useState(false);
@@ -335,6 +384,18 @@ export const RosterView: React.FC<Props> = ({
       if (!map.has(g)) map.set(g, []);
       map.get(g)!.push(t);
     }
+    for (const [g, list] of map.entries()) {
+      const order = tagOrder[g];
+      if (order && order.length > 0) {
+        const rank = new Map<number, number>();
+        order.forEach((id, i) => rank.set(id, i));
+        list.sort((a, b) => {
+          const ra = rank.has(a.id) ? rank.get(a.id)! : 99999 + a.id;
+          const rb = rank.has(b.id) ? rank.get(b.id)! : 99999 + b.id;
+          return ra - rb;
+        });
+      }
+    }
     const names = Array.from(map.keys()).sort((a, b) => {
       const ia = PREFERRED_GROUP_ORDER.indexOf(a);
       const ib = PREFERRED_GROUP_ORDER.indexOf(b);
@@ -344,7 +405,7 @@ export const RosterView: React.FC<Props> = ({
       return a.localeCompare(b, 'zh-CN');
     });
     return { map, names };
-  }, [tags]);
+  }, [tags, tagOrder]);
 
   useEffect(() => {
     api
@@ -979,10 +1040,25 @@ export const RosterView: React.FC<Props> = ({
           },
         },
         {
+          id: 'set-cover',
+          label: '设为角色首图（封面）',
+          icon: '⭐',
+          disabled: isMulti,
+          dividerBefore: true,
+          onClick: async () => {
+            try {
+              await api.setCharacterCover(selected.id, asset.id);
+              onRefreshTags?.();
+              onNotify(`已将「${asset.filename}」设为 #${selected.code} ${selected.name_zh} 的角色首图`);
+            } catch (err: any) {
+              onNotify(`设置首图失败: ${err?.message || err}`);
+            }
+          },
+        },
+        {
           id: 'add-tag',
           label: isMulti ? `给 ${targetAssets.length} 张图打标签` : '打标签',
           icon: '🏷️',
-          dividerBefore: true,
           submenu: tags.map((tg) => ({
             id: `tag-${tg.id}`,
             label: `${tg.group_name || '通用'} · ${tg.name}`,
@@ -1164,22 +1240,10 @@ export const RosterView: React.FC<Props> = ({
                       style={{ justifyContent: 'flex-start', border: 'none', background: 'transparent' }}
                       onClick={() => {
                         setShowMoreMenu(false);
-                        onOpenLineage(selected.canonical_asset_id!);
+                        onOpenLineage(selected.canonical_asset_id!, undefined, orderedAssetIds);
                       }}
                     >
-                      <GitBranch size={13} /> 查看大图与演进对比
-                    </button>
-                  )}
-                  {sheets.length >= 2 && (
-                    <button
-                      className="btn btn-sm"
-                      style={{ justifyContent: 'flex-start', border: 'none', background: 'transparent' }}
-                      onClick={() => {
-                        setShowMoreMenu(false);
-                        onOpenLineage(sheets[sheets.length - 1].id, sheets[0].id);
-                      }}
-                    >
-                      <Layers size={13} /> 首版 vs 终版对比
+                      <ImageIcon size={13} /> 查看封面大图
                     </button>
                   )}
                   {selected.canonical_path && (
@@ -1188,10 +1252,10 @@ export const RosterView: React.FC<Props> = ({
                       style={{ justifyContent: 'flex-start', border: 'none', background: 'transparent' }}
                       onClick={() => {
                         setShowMoreMenu(false);
-                        copyText(selected.canonical_path!, '定妆表路径');
+                        copyText(selected.canonical_path!, '封面图地址');
                       }}
                     >
-                      <Copy size={13} /> 复制定妆路径
+                      <Copy size={13} /> 复制封面图地址
                     </button>
                   )}
                   {selected.baseline_prompt && (
@@ -1200,10 +1264,10 @@ export const RosterView: React.FC<Props> = ({
                       style={{ justifyContent: 'flex-start', border: 'none', background: 'transparent' }}
                       onClick={() => {
                         setShowMoreMenu(false);
-                        copyText(selected.baseline_prompt, '基线 Prompt');
+                        copyText(selected.baseline_prompt, '角色提示词');
                       }}
                     >
-                      <Copy size={13} /> 复制基线 Prompt
+                      <Sparkles size={13} /> 复制角色提示词
                     </button>
                   )}
                 </div>
@@ -1505,7 +1569,10 @@ export const RosterView: React.FC<Props> = ({
               return (
                 <div
                   className="dam-grid"
-                  style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))` }}
+                  style={{
+                    gridTemplateColumns:
+                      colCount <= 1 ? '1fr' : `repeat(auto-fill, minmax(${tileSize}px, 1fr))`,
+                  }}
                 >
                   {list.map(renderAssetCard)}
                 </div>
@@ -1599,6 +1666,9 @@ export const RosterView: React.FC<Props> = ({
               <>
                 <div
                   style={{
+                    position: 'sticky',
+                    top: 0,
+                    zIndex: 25,
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
@@ -1606,7 +1676,8 @@ export const RosterView: React.FC<Props> = ({
                     gap: 8,
                     padding: '6px 10px',
                     borderRadius: 10,
-                    background: 'var(--surface)',
+                    background: 'rgba(19, 21, 29, 0.96)',
+                    backdropFilter: 'blur(10px)',
                     border: '1px solid var(--border)',
                   }}
                 >
@@ -1873,7 +1944,19 @@ export const RosterView: React.FC<Props> = ({
               <span style={{ fontSize: 12.5, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <Tag size={13} color="var(--accent)" /> 标签面板
               </span>
-              <span style={{ fontSize: 10.5, color: 'var(--text-dim)' }}>右键管理</span>
+              <span
+                title="拖标签到图片即可打标 · 拖标签到同组其他标签可调顺序 · 拖到其他组可换组 · 右键标签/标签组/空白处可新建、重命名或删除"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  color: 'var(--text-dim)',
+                  cursor: 'help',
+                  padding: 2,
+                }}
+              >
+                <HelpCircle size={14} />
+              </span>
             </div>
 
             {creatingTag && (
@@ -2007,10 +2090,13 @@ export const RosterView: React.FC<Props> = ({
                               e.dataTransfer.effectAllowed = 'copyMove';
                             }}
                             onDragOver={(e) => {
-                              if (e.dataTransfer.types.includes('text/roster-asset-ids')) {
+                              if (
+                                e.dataTransfer.types.includes('text/roster-asset-ids') ||
+                                e.dataTransfer.types.includes('text/roster-tag-id')
+                              ) {
                                 e.preventDefault();
                                 e.stopPropagation();
-                                e.dataTransfer.dropEffect = 'copy';
+                                e.dataTransfer.dropEffect = 'move';
                                 if (dragOverTagId !== tg.id) setDragOverTagId(tg.id);
                               }
                             }}
@@ -2018,6 +2104,24 @@ export const RosterView: React.FC<Props> = ({
                               if (dragOverTagId === tg.id) setDragOverTagId(null);
                             }}
                             onDrop={(e) => {
+                              const rawDragTagId = e.dataTransfer.getData('text/roster-tag-id');
+                              if (rawDragTagId) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setDragOverTagId(null);
+                                setDragOverGroup(null);
+                                const dragId = Number(rawDragTagId);
+                                const dragTag = tags.find((x) => x.id === dragId);
+                                if (dragTag) {
+                                  if ((dragTag.group_name || '通用') === gName) {
+                                    reorderTagInGroup(gName, dragId, tg.id);
+                                    onNotify(`已调整「${dragTag.name}」的分组顺序`);
+                                  } else {
+                                    void handleMoveTagToGroup(dragId, gName);
+                                  }
+                                }
+                                return;
+                              }
                               const rawIds = e.dataTransfer.getData('text/roster-asset-ids');
                               if (!rawIds) return;
                               e.preventDefault();
@@ -2075,6 +2179,7 @@ export const RosterView: React.FC<Props> = ({
           let items: ContextMenuItem[] = [];
           if (panelCtxMenu.kind === 'tag') {
             const tg = panelCtxMenu.tag;
+            const gName = tg.group_name || '通用';
             header = `标签：${tg.name}`;
             items = [
               {
@@ -2084,11 +2189,31 @@ export const RosterView: React.FC<Props> = ({
                 onClick: () => void handleRenameTag(tg),
               },
               {
+                id: 'order-top',
+                label: '移到本组最前',
+                icon: '⏫',
+                dividerBefore: true,
+                onClick: () => moveTagOrderStep(gName, tg.id, 'top'),
+              },
+              {
+                id: 'order-up',
+                label: '前移一位',
+                icon: '⬆️',
+                onClick: () => moveTagOrderStep(gName, tg.id, -1),
+              },
+              {
+                id: 'order-down',
+                label: '后移一位',
+                icon: '⬇️',
+                onClick: () => moveTagOrderStep(gName, tg.id, 1),
+              },
+              {
                 id: 'move-tag-group',
                 label: '移动到标签组',
                 icon: '📦',
+                dividerBefore: true,
                 submenu: tagGroups.names
-                  .filter((g) => g !== (tg.group_name || '通用'))
+                  .filter((g) => g !== gName)
                   .map((g) => ({
                     id: `mv-grp-${g}`,
                     label: g,
@@ -2555,7 +2680,10 @@ export const RosterView: React.FC<Props> = ({
         return (
           <div
             className="dam-grid"
-            style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))` }}
+            style={{
+              gridTemplateColumns:
+                colCount <= 1 ? '1fr' : `repeat(auto-fill, minmax(${tileSize}px, 1fr))`,
+            }}
           >
             {characters.map(renderCharCard)}
           </div>

@@ -263,18 +263,18 @@ export const RosterView: React.FC<Props> = ({
       return;
     }
     let cancelled = false;
-    const fetchCharDetail = () => {
-      setLoadingAssets(true);
+    const fetchCharDetail = (silent = false) => {
+      if (!silent) setLoadingAssets(true);
       api
         .getAssets({ character_id: selected.id, limit: 200 })
         .then((res) => {
           if (!cancelled) setCharAssets(res.items);
         })
         .catch((e) => {
-          if (!cancelled) onNotify(`加载角色资产失败: ${e.message}`);
+          if (!cancelled && !silent) onNotify(`加载角色资产失败: ${e.message}`);
         })
         .finally(() => {
-          if (!cancelled) setLoadingAssets(false);
+          if (!cancelled && !silent) setLoadingAssets(false);
         });
       api
         .getCharacterWorldContext(selected.id)
@@ -284,9 +284,9 @@ export const RosterView: React.FC<Props> = ({
         .catch(() => {});
     };
     setCharAssets([]);
-    fetchCharDetail();
+    fetchCharDetail(false);
     const onAssetsChanged = () => {
-      if (!cancelled) fetchCharDetail();
+      if (!cancelled) fetchCharDetail(true);
     };
     window.addEventListener('studio:assets-changed', onAssetsChanged);
     return () => {

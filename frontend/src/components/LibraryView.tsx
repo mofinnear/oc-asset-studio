@@ -3478,11 +3478,15 @@ export const LibraryView: React.FC<Props> = ({
               if (transferModal.mode === 'move') {
                 const res = await api.moveFs(paths, destDir);
                 onNotify(`已移动 ${res.moved_count} 个文件${res.errors.length ? `（${res.errors.length} 项失败）` : ''}`);
+                if (res.moved_count > 0) {
+                  applyLocalRemoval(transferModal.assets.map((a) => a.id));
+                  void reconcileAfterDelete();
+                }
               } else {
                 const res = await api.copyFs(paths, destDir);
                 onNotify(`已复制 ${res.copied_count} 个文件${res.errors.length ? `（${res.errors.length} 项失败）` : ''}`);
               }
-              loadAssets();
+              setCheckedIds([]);
               onRefreshAll();
             } catch (err) {
               onNotify(`${transferModal.mode === 'move' ? '移动' : '复制'}失败: ${err}`);

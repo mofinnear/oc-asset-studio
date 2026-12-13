@@ -184,9 +184,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
         if (window.confirm(`确认将选中的 ${targets.length} 项安全移入回收站（待删除区）？\n（不会直接真删除，随时可还原）`)) {
           Promise.all(targets.map((p) => api.stageDeleteFs(p, 'Bridge 快捷键移入待删')))
             .then(() => {
-              setSelected(null);
-              setSelectedPaths([]);
-              navigateTo(currentPath, false);
+              removeDeletedPathsLocally(targets);
               onRefreshLibrary();
               onNotify(`已将 ${targets.length} 项安全移入待删除区`);
             })
@@ -291,18 +289,35 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
     }
   };
 
+  const removeDeletedPathsLocally = (removedPaths: string[]) => {
+    const removedSet = new Set(removedPaths);
+    setFolders((prev) => prev.filter((f) => !removedSet.has(f.path)));
+    setFiles((prev) => {
+      const idx = selected ? prev.findIndex((f) => f.path === selected.path) : -1;
+      const next = prev.filter((f) => !removedSet.has(f.path));
+      if (selected && removedSet.has(selected.path)) {
+        const nextSelected = idx >= 0 ? next[Math.min(idx, next.length - 1)] ?? null : null;
+        setSelected(nextSelected);
+      }
+      return next;
+    });
+    setSelectedPaths((prev) => prev.filter((p) => !removedSet.has(p)));
+  };
+
   const handleStageDeleteSelected = async () => {
     if (!selected) return;
     const reason = window.prompt(
-      `将「${selected.name}」通过 safe-rm 安全移入 99_待删除（绝不真删，随时可一键还原）。请输入原因：`,
+      `将「${selected.name}」安全移入回收站（待删除区，绝不真删，随时可一键还原）。请输入原因：`,
       'Bridge 浏览筛选移入待删'
     );
     if (!reason) return;
     try {
-      await api.stageDeleteFs(selected.path, reason);
-      onNotify(`已安全移入待删除区：${selected.name}`);
+      const targetPath = selected.path;
+      const targetName = selected.name;
+      await api.stageDeleteFs(targetPath, reason);
+      removeDeletedPathsLocally([targetPath]);
+      onNotify(`已安全移入待删除区：${targetName}`);
       onRefreshLibrary();
-      navigateTo(currentPath, false);
     } catch (e: any) {
       onNotify(`移入待删失败: ${e.message}`);
     }
@@ -310,7 +325,8 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
 
   const navigateTo = async (targetPath: string, pushHistory = true): Promise<boolean> => {
     const seq = ++navSeqRef.current;
-    setLoading(true);
+    const isSameDir = targetPath === currentPath;
+    if (!isSameDir) setLoading(true);
     try {
       const res = await api.browseFs(targetPath);
       if (seq !== navSeqRef.current) return false;
@@ -321,7 +337,12 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
       setHasManifest(res.has_manifest);
       setFolders(res.folders);
       setFiles(res.files);
-      setSelected(res.files[0] ?? null);
+      setSelected((prev) => {
+        if (isSameDir && prev) {
+          return res.files.find((f) => f.path === prev.path) ?? null;
+        }
+        return res.files[0] ?? null;
+      });
       if (pushHistory) {
         setHistory((prev) => {
           const nextHist = prev.slice(0, histIdx + 1);
@@ -1192,10 +1213,9 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                 )
                   return;
                 try {
-                  await Promise.all(batchEntries.map((x) => api.stageDeleteFs(x.path, 'Bridge 右键菜单移入待删')));
-                  setSelected(null);
-                  setSelectedPaths([]);
-                  navigateTo(currentPath, false);
+                  const removedPaths = batchEntries.map((x) => x.path);
+                  await Promise.all(removedPaths.map((p) => api.stageDeleteFs(p, 'Bridge 右键菜单移入待删')));
+                  removeDeletedPathsLocally(removedPaths);
                   onRefreshLibrary();
                   onNotify(`已安全移入待删除区（${batchEntries.length} 项）`);
                 } catch (err) {
@@ -1292,7 +1312,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
                 if (!window.confirm(`确认将整个文件夹「${f.name}」安全移入待删除区（99_待删除）？\n（使用 safe-rm 安全移动，不会真删）`)) return;
                 try {
                   await api.stageDeleteFs(f.path, 'Bridge 右键移入待删文件夹');
-                  navigateTo(currentPath, false);
+                  removeDeletedPathsLocally([f.path]);
                   onRefreshLibrary();
                   onNotify(`已安全移入待删除区：${f.name}`);
                 } catch (err) {

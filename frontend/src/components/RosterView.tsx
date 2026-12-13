@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Columns,
   Copy,
   FolderInput,
   FolderPlus,
@@ -31,7 +33,15 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { notifyAssetsChanged } from '../dragdrop';
-import type { AssetItem, CharacterItem, CharacterWorldContext, TagItem, WorldSummary } from '../types';
+import type {
+  AssetItem,
+  CharacterItem,
+  CharacterWorldContext,
+  TagItem,
+  TopicAssetEntry,
+  TopicItem,
+  WorldSummary,
+} from '../types';
 import {
   BatchRenameModal,
   ContextMenu,
@@ -340,6 +350,7 @@ export const RosterView: React.FC<Props> = ({
   };
 
   // Tag & Tag-Group inline creator state (opened via right-click in tag panel)
+  const [rightPanelTab, setRightPanelTab] = useState<'tags' | 'topics'>('tags');
   const [creatingTag, setCreatingTag] = useState(false);
   const [newTagName, setNewTagName] = useState('');
   const [newTagGroup, setNewTagGroup] = useState('角色设定');
@@ -348,8 +359,19 @@ export const RosterView: React.FC<Props> = ({
     | { kind: 'tag'; x: number; y: number; tag: TagItem }
     | { kind: 'group'; x: number; y: number; groupName: string }
     | { kind: 'bg'; x: number; y: number }
+    | { kind: 'topic'; x: number; y: number; topic: TopicItem }
+    | { kind: 'topic-bg'; x: number; y: number }
     | null
   >(null);
+
+  // Topics (题材与 V1->Vn 创作演进手账)
+  const [topics, setTopics] = useState<TopicItem[]>([]);
+  const [activeTopicId, setActiveTopicId] = useState<number | null>(null);
+  const [topicEntries, setTopicEntries] = useState<TopicAssetEntry[]>([]);
+  const [loadingTopicEntries, setLoadingTopicEntries] = useState(false);
+  const [dragOverTopicId, setDragOverTopicId] = useState<number | null>(null);
+  const [topicNoteDrafts, setTopicNoteDrafts] = useState<Record<number, string>>({});
+  const [topicDescDraft, setTopicDescDraft] = useState('');
 
   // 3-way Drag & Drop highlight states
   const [dragOverSection, setDragOverSection] = useState<string | null>(null);
@@ -424,7 +446,57 @@ export const RosterView: React.FC<Props> = ({
     setSelectedFilterKeys([]);
     setShowGroupMenu(false);
     setShowTagFilterMenu(false);
+    setActiveTopicId(null);
+    setTopicEntries([]);
   }, [selected?.id]);
+
+  const reloadTopics = (charId?: number) => {
+    const cid = charId ?? selected?.id;
+    if (!cid) {
+      setTopics([]);
+      return;
+    }
+    api
+      .getCharacterTopics(cid)
+      .then(setTopics)
+      .catch(() => {});
+  };
+
+  const reloadTopicEntries = (tid?: number) => {
+    const id = tid ?? activeTopicId;
+    if (!id) {
+      setTopicEntries([]);
+      return;
+    }
+    setLoadingTopicEntries(true);
+    api
+      .getTopicAssets(id)
+      .then((list) => {
+        setTopicEntries(list);
+        const drafts: Record<number, string> = {};
+        list.forEach((it) => {
+          drafts[it.asset_id] = it.note || '';
+        });
+        setTopicNoteDrafts(drafts);
+      })
+      .catch(() => {})
+      .finally(() => setLoadingTopicEntries(false));
+  };
+
+  useEffect(() => {
+    reloadTopics(selected?.id);
+  }, [selected?.id]);
+
+  useEffect(() => {
+    if (!activeTopicId) {
+      setTopicEntries([]);
+      setTopicDescDraft('');
+      return;
+    }
+    const found = topics.find((t) => t.id === activeTopicId);
+    setTopicDescDraft(found?.description || '');
+    reloadTopicEntries(activeTopicId);
+  }, [activeTopicId]);
 
   useEffect(() => {
     const el = canvasRef.current;
@@ -803,6 +875,72 @@ export const RosterView: React.FC<Props> = ({
     }
   };
 
+  const handleCreateTopic = async (initialAssetIds?: number[]) => {
+    if (!selected) return;
+    const name = window.prompt('请输入新题材名称（如：古廊斜阳剧场版 / 微笑定妆迭代）：');
+    if (!name || !name.trim()) return;
+    const desc = window.prompt('总体创作思路 / 目标方向（可选，直接回车跳过）：', '') ?? '';
+    try {
+      const res = await api.createCharacterTopic(selected.id, name.trim(), desc.trim());
+      if (initialAssetIds && initialAssetIds.length > 0) {
+        await api.addTopicAssets(res.id, initialAssetIds);
+      }
+      reloadTopics(selected.id);
+      setRightPanelTab('topics');
+      onNotify(
+        initialAssetIds && initialAssetIds.length > 0
+          ? `已新建题材「${name.trim()}」并归入 ${initialAssetIds.length} 张图片`
+          : `已新建题材「${name.trim()}」`
+      );
+    } catch (err: any) {
+      onNotify(`新建题材失败: ${err?.message || err}`);
+    }
+  };
+
+  const handleEditTopic = async (topic: TopicItem) => {
+    const nextName = window.prompt(`修改题材名称：`, topic.name);
+    if (!nextName || !nextName.trim()) return;
+    const nextDesc = window.prompt(`修改总体创作思路：`, topic.description || '');
+    if (nextDesc === null) return;
+    try {
+      await api.updateTopic(topic.id, { name: nextName.trim(), description: nextDesc.trim() });
+      reloadTopics();
+      if (activeTopicId === topic.id) setTopicDescDraft(nextDesc.trim());
+      onNotify(`已更新题材「${nextName.trim()}」`);
+    } catch (err: any) {
+      onNotify(`更新题材失败: ${err?.message || err}`);
+    }
+  };
+
+  const handleDeleteTopic = async (topic: TopicItem) => {
+    if (!window.confirm(`确认删除题材「${topic.name}」？（仅解除关联，绝不删除任何图片）`)) return;
+    try {
+      await api.deleteTopic(topic.id);
+      if (activeTopicId === topic.id) setActiveTopicId(null);
+      reloadTopics();
+      onNotify(`已删除题材「${topic.name}」`);
+    } catch (err: any) {
+      onNotify(`删除题材失败: ${err?.message || err}`);
+    }
+  };
+
+  const handleAddAssetsToTopic = async (topicId: number, ids: number[]) => {
+    if (ids.length === 0) return;
+    try {
+      const res = await api.addTopicAssets(topicId, ids);
+      const tName = topics.find((t) => t.id === topicId)?.name || '题材';
+      reloadTopics();
+      if (activeTopicId === topicId) reloadTopicEntries(topicId);
+      onNotify(
+        res.added > 0
+          ? `已归入题材「${tName}」（新增 ${res.added} 版）`
+          : `所选图片已在题材「${tName}」中`
+      );
+    } catch (err: any) {
+      onNotify(`归入题材失败: ${err?.message || err}`);
+    }
+  };
+
   const handleDeleteTagInline = async (tag: TagItem) => {
     if (!window.confirm(`确认删除标签「${tag.name}」？（仅移除标签本身，绝不删图）`)) return;
     try {
@@ -1054,6 +1192,23 @@ export const RosterView: React.FC<Props> = ({
               onNotify(`设置首图失败: ${err?.message || err}`);
             }
           },
+        },
+        {
+          id: 'add-topic',
+          label: isMulti ? `将 ${targetAssets.length} 张归入题材` : '归入题材',
+          icon: '📑',
+          submenu: [
+            ...topics.map((tp) => ({
+              id: `topic-${tp.id}`,
+              label: `${tp.name} (${tp.asset_count} 版)`,
+              onClick: () => void handleAddAssetsToTopic(tp.id, targetIds),
+            })),
+            {
+              id: 'topic-new',
+              label: '➕ 新建题材并归入…',
+              onClick: () => void handleCreateTopic(targetIds),
+            },
+          ],
         },
         {
           id: 'add-tag',
@@ -1456,8 +1611,237 @@ export const RosterView: React.FC<Props> = ({
             )}
           </div>
 
-          {/* Unified Tag-Group Filter & Group-By Bar */}
-          {(() => {
+          {/* Active Topic Creative Timeline View OR Unified Tag-Group Gallery */}
+          {activeTopicId !== null ? (() => {
+            const activeTopic = topics.find((t) => t.id === activeTopicId) || null;
+            const topicAssetIds = topicEntries.map((e) => e.asset_id);
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14, paddingBottom: 32 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    padding: '12px 14px',
+                    borderRadius: 10,
+                    background: 'var(--surface)',
+                    border: '1px solid rgba(103, 232, 249, 0.3)',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <button className="btn btn-sm" onClick={() => setActiveTopicId(null)}>
+                        <ArrowLeft size={13} /> 返回全部图片
+                      </button>
+                      <BookOpen size={15} color="var(--accent)" />
+                      <span style={{ fontSize: 15, fontWeight: 600 }}>{activeTopic?.name || '题材演进'}</span>
+                      <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
+                        共 {topicEntries.length} 版
+                      </span>
+                    </div>
+                    {activeTopic && (
+                      <button className="btn btn-sm" onClick={() => void handleEditTopic(activeTopic)}>
+                        编辑名称
+                      </button>
+                    )}
+                  </div>
+                  <textarea
+                    className="textarea"
+                    rows={2}
+                    placeholder="记录这个题材的总体创作方向、想要解决的问题或视觉目标（失焦自动保存）…"
+                    value={topicDescDraft}
+                    onChange={(e) => setTopicDescDraft(e.target.value)}
+                    onBlur={async () => {
+                      if (!activeTopic || topicDescDraft.trim() === (activeTopic.description || '').trim()) return;
+                      try {
+                        await api.updateTopic(activeTopic.id, { description: topicDescDraft.trim() });
+                        reloadTopics();
+                        onNotify('已保存题材总体思路');
+                      } catch (err: any) {
+                        onNotify(`保存失败: ${err?.message || err}`);
+                      }
+                    }}
+                    style={{ fontSize: 12 }}
+                  />
+                </div>
+
+                {loadingTopicEntries ? (
+                  <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>加载题材版本中…</div>
+                ) : topicEntries.length === 0 ? (
+                  <div
+                    style={{
+                      padding: '32px 16px',
+                      textAlign: 'center',
+                      borderRadius: 10,
+                      border: '1px dashed var(--border)',
+                      color: 'var(--text-dim)',
+                      fontSize: 12.5,
+                    }}
+                  >
+                    该题材还没有图片。可返回全部图片，将图片拖到右侧「题材」卡片上，或右键图片 →「归入题材」。
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    {topicEntries.map((entry, idx) => {
+                      const prevEntry = idx > 0 ? topicEntries[idx - 1] : null;
+                      return (
+                        <div
+                          key={entry.asset_id}
+                          style={{
+                            display: 'flex',
+                            gap: 14,
+                            padding: 12,
+                            borderRadius: 12,
+                            background: 'var(--surface)',
+                            border: '1px solid var(--border)',
+                            alignItems: 'flex-start',
+                          }}
+                        >
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, width: 220, flexShrink: 0 }}>
+                            <div
+                              onClick={() => onOpenLineage(entry.asset_id, undefined, topicAssetIds)}
+                              style={{
+                                width: 220,
+                                borderRadius: 8,
+                                overflow: 'hidden',
+                                background: 'var(--canvas-tile-bg, #151821)',
+                                border: '1px solid var(--border)',
+                                cursor: 'pointer',
+                                position: 'relative',
+                              }}
+                              title="点击查看大图预览"
+                            >
+                              <img
+                                src={entry.thumb_url}
+                                alt={entry.filename}
+                                style={{ width: '100%', display: 'block', objectFit: 'cover' }}
+                              />
+                              <span
+                                className="mono"
+                                style={{
+                                  position: 'absolute',
+                                  top: 6,
+                                  left: 6,
+                                  padding: '2px 7px',
+                                  borderRadius: 6,
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  background: 'rgba(10,12,18,0.82)',
+                                  color: 'var(--accent)',
+                                  border: '1px solid rgba(103,232,249,0.4)',
+                                }}
+                              >
+                                V{entry.version_num}
+                              </span>
+                            </div>
+                            {prevEntry && (
+                              <button
+                                className="btn btn-sm"
+                                style={{ justifyContent: 'center', fontSize: 11.5 }}
+                                onClick={() => onOpenLineage(entry.asset_id, prevEntry.asset_id, topicAssetIds)}
+                              >
+                                <Columns size={12} /> 对比 V{prevEntry.version_num} vs V{entry.version_num}
+                              </button>
+                            )}
+                          </div>
+
+                          <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--accent)', fontWeight: 600 }}>
+                                  <span>版本 V</span>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    className="input mono"
+                                    value={entry.version_num}
+                                    onChange={(e) => {
+                                      const v = Math.max(1, parseInt(e.target.value, 10) || 1);
+                                      setTopicEntries((prev) =>
+                                        prev.map((x) => (x.asset_id === entry.asset_id ? { ...x, version_num: v } : x))
+                                      );
+                                    }}
+                                    onBlur={async () => {
+                                      try {
+                                        await api.updateTopicAsset(activeTopicId, entry.asset_id, {
+                                          version_num: entry.version_num,
+                                        });
+                                        reloadTopicEntries(activeTopicId);
+                                      } catch (err: any) {
+                                        onNotify(`更新版本号失败: ${err?.message || err}`);
+                                      }
+                                    }}
+                                    style={{ width: 52, padding: '2px 6px', fontSize: 12 }}
+                                  />
+                                </label>
+                                <span
+                                  style={{
+                                    fontSize: 12,
+                                    color: 'var(--text-muted)',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                  title={entry.filename}
+                                >
+                                  {entry.filename}
+                                </span>
+                              </div>
+                              <button
+                                className="btn btn-sm"
+                                style={{ fontSize: 11, color: 'var(--text-dim)' }}
+                                onClick={async () => {
+                                  try {
+                                    await api.removeTopicAsset(activeTopicId, entry.asset_id);
+                                    reloadTopicEntries(activeTopicId);
+                                    reloadTopics();
+                                    onNotify('已将该图移出题材（原文件保留）');
+                                  } catch (err: any) {
+                                    onNotify(`移出失败: ${err?.message || err}`);
+                                  }
+                                }}
+                                title="仅移出此题材，不删除图片"
+                              >
+                                移出题材
+                              </button>
+                            </div>
+
+                            <textarea
+                              className="textarea"
+                              rows={4}
+                              placeholder={
+                                idx === 0
+                                  ? '记录第 1 版的构思、哪些地方不满意、下一版打算怎么改（失焦自动保存）…'
+                                  : `记录相比 V${prevEntry?.version_num} 修改了哪些地方、改动思路与效果评估（失焦自动保存）…`
+                              }
+                              value={topicNoteDrafts[entry.asset_id] ?? entry.note ?? ''}
+                              onChange={(e) =>
+                                setTopicNoteDrafts((prev) => ({ ...prev, [entry.asset_id]: e.target.value }))
+                              }
+                              onBlur={async () => {
+                                const draft = (topicNoteDrafts[entry.asset_id] ?? '').trim();
+                                if (draft === (entry.note || '').trim()) return;
+                                try {
+                                  await api.updateTopicAsset(activeTopicId, entry.asset_id, { note: draft });
+                                  setTopicEntries((prev) =>
+                                    prev.map((x) => (x.asset_id === entry.asset_id ? { ...x, note: draft } : x))
+                                  );
+                                  onNotify(`已保存 V${entry.version_num} 修改记录`);
+                                } catch (err: any) {
+                                  onNotify(`保存记录失败: ${err?.message || err}`);
+                                }
+                              }}
+                              style={{ fontSize: 12.5, lineHeight: 1.55 }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })() : (() => {
             const effectiveGroup =
               groupBy === 'none'
                 ? 'none'
@@ -1911,12 +2295,16 @@ export const RosterView: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Collapsible Right Tag Panel (No duplicate collapse button, no ×, no +, pure right-click management) */}
+        {/* Collapsible Right Panel: Tags & Topics */}
         {tagPanelOpen && (
           <aside
             onContextMenu={(e) => {
               e.preventDefault();
-              setPanelCtxMenu({ kind: 'bg', x: e.clientX, y: e.clientY });
+              setPanelCtxMenu({
+                kind: rightPanelTab === 'topics' ? 'topic-bg' : 'bg',
+                x: e.clientX,
+                y: e.clientY,
+              });
             }}
             style={{
               width: 244,
@@ -1933,7 +2321,7 @@ export const RosterView: React.FC<Props> = ({
           >
             <div
               style={{
-                padding: '10px 12px',
+                padding: '8px 10px',
                 borderBottom: '1px solid var(--border)',
                 display: 'flex',
                 alignItems: 'center',
@@ -1941,11 +2329,28 @@ export const RosterView: React.FC<Props> = ({
                 gap: 6,
               }}
             >
-              <span style={{ fontSize: 12.5, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <Tag size={13} color="var(--accent)" /> 标签面板
-              </span>
+              <div className="segmented" style={{ flex: 1 }}>
+                <button
+                  className={rightPanelTab === 'tags' ? 'active' : ''}
+                  onClick={() => setRightPanelTab('tags')}
+                  style={{ flex: 1, justifyContent: 'center', fontSize: 12 }}
+                >
+                  <Tag size={12} /> 标签
+                </button>
+                <button
+                  className={rightPanelTab === 'topics' ? 'active' : ''}
+                  onClick={() => setRightPanelTab('topics')}
+                  style={{ flex: 1, justifyContent: 'center', fontSize: 12 }}
+                >
+                  <BookOpen size={12} /> 题材{topics.length > 0 ? ` (${topics.length})` : ''}
+                </button>
+              </div>
               <span
-                title="拖标签到图片即可打标 · 拖标签到同组其他标签可调顺序 · 拖到其他组可换组 · 右键标签/标签组/空白处可新建、重命名或删除"
+                title={
+                  rightPanelTab === 'topics'
+                    ? '右键空白处可新建题材 · 拖图片到题材卡片可归入该题材 · 点击题材查看 V1→V5 演变记录 · 右键题材可编辑或删除'
+                    : '拖标签到图片即可打标 · 拖标签到同组其他标签可调顺序 · 拖到其他组可换组 · 右键标签/标签组/空白处可新建、重命名或删除'
+                }
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -1953,12 +2358,134 @@ export const RosterView: React.FC<Props> = ({
                   color: 'var(--text-dim)',
                   cursor: 'help',
                   padding: 2,
+                  flexShrink: 0,
                 }}
               >
                 <HelpCircle size={14} />
               </span>
             </div>
 
+            {rightPanelTab === 'topics' ? (
+              <div style={{ flex: 1, overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {topics.length === 0 ? (
+                  <div
+                    style={{
+                      padding: '24px 12px',
+                      borderRadius: 9,
+                      border: '1px dashed var(--border)',
+                      color: 'var(--text-dim)',
+                      fontSize: 11.5,
+                      textAlign: 'center',
+                      lineHeight: 1.6,
+                    }}
+                  >
+                    暂无题材。<br />右键此处新建题材，或右键图片「归入题材」。
+                  </div>
+                ) : (
+                  topics.map((tp) => {
+                    const isActive = activeTopicId === tp.id;
+                    const isOver = dragOverTopicId === tp.id;
+                    return (
+                      <div
+                        key={tp.id}
+                        onClick={() => setActiveTopicId(isActive ? null : tp.id)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setPanelCtxMenu({ kind: 'topic', x: e.clientX, y: e.clientY, topic: tp });
+                        }}
+                        onDragOver={(e) => {
+                          if (e.dataTransfer.types.includes('text/roster-asset-ids')) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            e.dataTransfer.dropEffect = 'copy';
+                            if (dragOverTopicId !== tp.id) setDragOverTopicId(tp.id);
+                          }
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverTopicId === tp.id) setDragOverTopicId(null);
+                        }}
+                        onDrop={(e) => {
+                          const rawIds = e.dataTransfer.getData('text/roster-asset-ids');
+                          if (!rawIds) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDragOverTopicId(null);
+                          try {
+                            const ids: number[] = JSON.parse(rawIds);
+                            void handleAddAssetsToTopic(tp.id, ids);
+                          } catch {
+                            // ignore
+                          }
+                        }}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          padding: 8,
+                          borderRadius: 9,
+                          cursor: 'pointer',
+                          background: isOver
+                            ? 'rgba(103, 232, 249, 0.16)'
+                            : isActive
+                              ? 'rgba(103, 232, 249, 0.12)'
+                              : 'var(--surface)',
+                          border: isOver
+                            ? '1.5px dashed var(--accent)'
+                            : isActive
+                              ? '1px solid var(--accent)'
+                              : '1px solid var(--border)',
+                        }}
+                      >
+                        {tp.cover_thumb ? (
+                          <img
+                            src={tp.cover_thumb}
+                            alt={tp.name}
+                            draggable={false}
+                            style={{ width: 42, height: 32, borderRadius: 5, objectFit: 'cover', flexShrink: 0 }}
+                          />
+                        ) : (
+                          <div
+                            style={{
+                              width: 42,
+                              height: 32,
+                              borderRadius: 5,
+                              background: 'var(--bg)',
+                              border: '1px solid var(--border)',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              color: 'var(--text-dim)',
+                              flexShrink: 0,
+                            }}
+                          >
+                            <BookOpen size={14} />
+                          </div>
+                        )}
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div
+                            style={{
+                              fontSize: 12,
+                              fontWeight: 600,
+                              color: isActive ? 'var(--accent)' : '#eef1f8',
+                              whiteSpace: 'nowrap',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                            }}
+                          >
+                            {tp.name}
+                          </div>
+                          <div style={{ fontSize: 10.5, color: 'var(--text-dim)', marginTop: 2 }}>
+                            {tp.asset_count} 版{tp.description ? ` · ${tp.description.slice(0, 14)}` : ''}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            ) : (
+            <>
             {creatingTag && (
               <div
                 onClick={(e) => e.stopPropagation()}
@@ -2170,14 +2697,51 @@ export const RosterView: React.FC<Props> = ({
                 );
               })}
             </div>
+            </>
+            )}
           </aside>
         )}
 
-        {/* Right-Click Context Menu for Tag Panel (Tag / Tag Group / Panel Background) */}
+        {/* Right-Click Context Menu for Tag / Topic Panel */}
         {panelCtxMenu && (() => {
           let header = '标签面板';
           let items: ContextMenuItem[] = [];
-          if (panelCtxMenu.kind === 'tag') {
+          if (panelCtxMenu.kind === 'topic') {
+            const tp = panelCtxMenu.topic;
+            header = `题材：${tp.name}`;
+            items = [
+              {
+                id: 'open-topic',
+                label: '查看 V1→Vn 演进记录',
+                icon: '📖',
+                onClick: () => setActiveTopicId(tp.id),
+              },
+              {
+                id: 'edit-topic',
+                label: '编辑题材名称与思路…',
+                icon: '✏️',
+                onClick: () => void handleEditTopic(tp),
+              },
+              {
+                id: 'delete-topic',
+                label: '删除题材（不删图）',
+                icon: '🗑️',
+                danger: true,
+                dividerBefore: true,
+                onClick: () => void handleDeleteTopic(tp),
+              },
+            ];
+          } else if (panelCtxMenu.kind === 'topic-bg') {
+            header = '题材面板';
+            items = [
+              {
+                id: 'new-topic-bg',
+                label: '新建题材…',
+                icon: '➕',
+                onClick: () => void handleCreateTopic(),
+              },
+            ];
+          } else if (panelCtxMenu.kind === 'tag') {
             const tg = panelCtxMenu.tag;
             const gName = tg.group_name || '通用';
             header = `标签：${tg.name}`;

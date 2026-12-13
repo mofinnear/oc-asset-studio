@@ -131,6 +131,288 @@ async fn api_auto_classify_character(AxumPath(id): AxumPath<i64>) -> Response {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateTopicBody {
+    name: String,
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateTopicBody {
+    name: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TopicAddAssetsBody {
+    asset_ids: Vec<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateTopicAssetBody {
+    version_num: Option<i64>,
+    note: Option<String>,
+}
+
+async fn api_list_character_topics(AxumPath(char_id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
+        let conn = open_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT t.id, t.character_id, t.name, t.description, t.created_at, t.updated_at,
+                   (SELECT COUNT(*) FROM topic_assets ta JOIN assets a ON a.id = ta.asset_id
+                    WHERE ta.topic_id = t.id AND a.is_removed = 0 AND a.on_disk = 1) AS cnt,
+                   (SELECT a.thumb_rel FROM topic_assets ta JOIN assets a ON a.id = ta.asset_id
+                    WHERE ta.topic_id = t.id AND a.is_removed = 0 AND a.on_disk = 1
+                    ORDER BY ta.version_num DESC, ta.added_at DESC LIMIT 1) AS cover_thumb
+            FROM topics t
+            WHERE t.character_id = ?1
+            ORDER BY t.updated_at DESC, t.id DESC
+            "#,
+        )?;
+        let mut rows = stmt.query([char_id])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let cover_rel: Option<String> = r.get(7)?;
+            let cover_url = cover_rel
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("/media/thumb/{}", s));
+            out.push(json!({
+                "id": r.get::<_, i64>(0)?,
+                "character_id": r.get::<_, i64>(1)?,
+                "name": r.get::<_, String>(2)?,
+                "description": r.get::<_, String>(3)?,
+                "created_at": r.get::<_, String>(4)?,
+                "updated_at": r.get::<_, String>(5)?,
+                "asset_count": r.get::<_, i64>(6)?,
+                "cover_thumb": cover_url,
+            }));
+        }
+        Ok(out)
+    })
+    .await
+    {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_create_character_topic(
+    AxumPath(char_id): AxumPath<i64>,
+    Json(body): Json<CreateTopicBody>,
+) -> Response {
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "题材名称不能为空");
+    }
+    let desc = body.description.unwrap_or_default().trim().to_string();
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<i64> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        conn.execute(
+            "INSERT INTO topics (character_id, name, description, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![char_id, name, desc, now, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    })
+    .await
+    {
+        Ok(Ok(id)) => Json(json!({ "ok": true, "id": id })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_update_topic(AxumPath(id): AxumPath<i64>, Json(body): Json<UpdateTopicBody>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        if let Some(ref name) = body.name {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                conn.execute("UPDATE topics SET name = ?1, updated_at = ?2 WHERE id = ?3", params![trimmed, now, id])?;
+            }
+        }
+        if let Some(ref desc) = body.description {
+            conn.execute(
+                "UPDATE topics SET description = ?1, updated_at = ?2 WHERE id = ?3",
+                params![desc.trim(), now, id],
+            )?;
+        }
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_delete_topic(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        conn.execute("DELETE FROM topics WHERE id = ?1", [id])?;
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_list_topic_assets(AxumPath(topic_id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
+        let conn = open_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT ta.asset_id, ta.version_num, ta.note, ta.added_at,
+                   a.filename, a.primary_path, a.thumb_rel, a.width, a.height
+            FROM topic_assets ta
+            JOIN assets a ON a.id = ta.asset_id
+            WHERE ta.topic_id = ?1 AND a.is_removed = 0 AND a.on_disk = 1
+            ORDER BY ta.version_num ASC, ta.added_at ASC, ta.asset_id ASC
+            "#,
+        )?;
+        let mut rows = stmt.query([topic_id])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let aid: i64 = r.get(0)?;
+            let thumb_rel: String = r.get::<_, Option<String>>(6)?.unwrap_or_default();
+            out.push(json!({
+                "asset_id": aid,
+                "version_num": r.get::<_, i64>(1)?,
+                "note": r.get::<_, String>(2)?,
+                "added_at": r.get::<_, String>(3)?,
+                "filename": r.get::<_, String>(4)?,
+                "primary_path": r.get::<_, String>(5)?,
+                "thumb_url": if thumb_rel.is_empty() { format!("/media/raw/{}", aid) } else { format!("/media/thumb/{}", thumb_rel) },
+                "raw_url": format!("/media/raw/{}", aid),
+                "width": r.get::<_, i64>(7)?,
+                "height": r.get::<_, i64>(8)?,
+            }));
+        }
+        Ok(out)
+    })
+    .await
+    {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_add_topic_assets(
+    AxumPath(topic_id): AxumPath<i64>,
+    Json(body): Json<TopicAddAssetsBody>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        let mut next_ver: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version_num), 0) FROM topic_assets WHERE topic_id = ?1",
+                [topic_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+            + 1;
+        let mut added = 0usize;
+        for aid in body.asset_ids {
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM topic_assets WHERE topic_id = ?1 AND asset_id = ?2",
+                    params![topic_id, aid],
+                    |r| r.get(0),
+                )
+                .ok();
+            if existing.is_some() {
+                continue;
+            }
+            let init_note: String = conn
+                .query_row(
+                    "SELECT COALESCE(iteration_note, '') FROM assets WHERE id = ?1",
+                    [aid],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            conn.execute(
+                "INSERT INTO topic_assets (topic_id, asset_id, version_num, note, added_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![topic_id, aid, next_ver, init_note, now],
+            )?;
+            next_ver += 1;
+            added += 1;
+        }
+        if added > 0 {
+            conn.execute("UPDATE topics SET updated_at = ?1 WHERE id = ?2", params![now, topic_id])?;
+        }
+        Ok(added)
+    })
+    .await
+    {
+        Ok(Ok(added)) => Json(json!({ "ok": true, "added": added })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_update_topic_asset(
+    AxumPath((topic_id, asset_id)): AxumPath<(i64, i64)>,
+    Json(body): Json<UpdateTopicAssetBody>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        if let Some(v) = body.version_num {
+            conn.execute(
+                "UPDATE topic_assets SET version_num = ?1 WHERE topic_id = ?2 AND asset_id = ?3",
+                params![v.max(1), topic_id, asset_id],
+            )?;
+        }
+        if let Some(ref note) = body.note {
+            let trimmed = note.trim();
+            conn.execute(
+                "UPDATE topic_assets SET note = ?1 WHERE topic_id = ?2 AND asset_id = ?3",
+                params![trimmed, topic_id, asset_id],
+            )?;
+            conn.execute(
+                "UPDATE assets SET iteration_note = ?1, updated_at = ?2 WHERE id = ?3",
+                params![trimmed, now, asset_id],
+            )?;
+        }
+        conn.execute("UPDATE topics SET updated_at = ?1 WHERE id = ?2", params![now, topic_id])?;
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_remove_topic_asset(AxumPath((topic_id, asset_id)): AxumPath<(i64, i64)>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+        conn.execute(
+            "DELETE FROM topic_assets WHERE topic_id = ?1 AND asset_id = ?2",
+            params![topic_id, asset_id],
+        )?;
+        conn.execute("UPDATE topics SET updated_at = ?1 WHERE id = ?2", params![now, topic_id])?;
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 // ---------------------------------------------------- 创作过程档案（原创证明）
 
 fn html_response(html: String, filename: Option<&str>) -> Response {
@@ -2587,6 +2869,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/characters", get(api_characters))
         .route("/api/characters/{id}/cover", patch(api_set_character_cover))
         .route("/api/characters/{id}/auto-classify", post(api_auto_classify_character))
+        .route("/api/characters/{id}/topics", get(api_list_character_topics).post(api_create_character_topic))
+        .route("/api/topics/{id}", patch(api_update_topic).delete(api_delete_topic))
+        .route("/api/topics/{id}/assets", get(api_list_topic_assets).post(api_add_topic_assets))
+        .route("/api/topics/{id}/assets/{asset_id}", patch(api_update_topic_asset).delete(api_remove_topic_asset))
         .route("/api/characters/{id}/world-context", get(api_character_world_context))
         .route("/api/worlds", get(api_list_worlds))
         .route("/api/worlds", post(api_save_world))

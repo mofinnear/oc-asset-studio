@@ -416,7 +416,25 @@ pub fn init_db_on_conn(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_assets_color_label ON assets(is_removed, color_label);
          CREATE INDEX IF NOT EXISTS idx_world_locations_wl ON world_locations(world_line_code);
          CREATE INDEX IF NOT EXISTS idx_assets_reviewed ON assets(is_removed, reviewed);
-         CREATE INDEX IF NOT EXISTS idx_assets_on_disk ON assets(is_removed, on_disk);",
+         CREATE INDEX IF NOT EXISTS idx_assets_on_disk ON assets(is_removed, on_disk);
+         CREATE TABLE IF NOT EXISTS topics (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+             name TEXT NOT NULL,
+             description TEXT NOT NULL DEFAULT '',
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS topic_assets (
+             topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+             asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+             version_num INTEGER NOT NULL DEFAULT 1,
+             note TEXT NOT NULL DEFAULT '',
+             added_at TEXT NOT NULL,
+             PRIMARY KEY (topic_id, asset_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_topics_char ON topics(character_id);
+         CREATE INDEX IF NOT EXISTS idx_topic_assets_topic ON topic_assets(topic_id, version_num);",
     )?;
     seed_starter_taxonomy(conn)?;
     // Ensure the built-in Scenes cartridge exists even on pre-existing DBs

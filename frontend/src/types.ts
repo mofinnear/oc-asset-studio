@@ -496,3 +496,27 @@ export interface ProvenanceCharacterDetail {
   lineage_links: ProvenanceLineageLink[];
   disclosure: string[];
 }
+
+export interface TopicItem {
+  id: number;
+  character_id: number;
+  name: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+  asset_count: number;
+  cover_thumb: string | null;
+}
+
+export interface TopicAssetEntry {
+  asset_id: number;
+  version_num: number;
+  note: string;
+  added_at: string;
+  filename: string;
+  primary_path: string;
+  thumb_url: string;
+  raw_url: string;
+  width: number;
+  height: number;
+}

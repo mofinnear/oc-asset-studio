@@ -27,6 +27,8 @@ import type {
   ScanRootStats,
   ScanRootStatsItem,
   ReconcileReport,
+  TopicItem,
+  TopicAssetEntry,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -52,6 +54,36 @@ export const api = {
   autoClassifyCharacter: (id: number) =>
     request<{ ok: boolean; checked: number; updated: number }>(`/api/characters/${id}/auto-classify`, {
       method: 'POST',
+    }),
+  getCharacterTopics: (charId: number) =>
+    request<TopicItem[]>(`/api/characters/${charId}/topics`),
+  createCharacterTopic: (charId: number, name: string, description = '') =>
+    request<{ ok: boolean; id: number }>(`/api/characters/${charId}/topics`, {
+      method: 'POST',
+      body: JSON.stringify({ name, description }),
+    }),
+  updateTopic: (topicId: number, body: { name?: string; description?: string }) =>
+    request<{ ok: boolean }>(`/api/topics/${topicId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteTopic: (topicId: number) =>
+    request<{ ok: boolean }>(`/api/topics/${topicId}`, { method: 'DELETE' }),
+  getTopicAssets: (topicId: number) =>
+    request<TopicAssetEntry[]>(`/api/topics/${topicId}/assets`),
+  addTopicAssets: (topicId: number, asset_ids: number[]) =>
+    request<{ ok: boolean; added: number }>(`/api/topics/${topicId}/assets`, {
+      method: 'POST',
+      body: JSON.stringify({ asset_ids }),
+    }),
+  updateTopicAsset: (topicId: number, assetId: number, body: { version_num?: number; note?: string }) =>
+    request<{ ok: boolean }>(`/api/topics/${topicId}/assets/${assetId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  removeTopicAsset: (topicId: number, assetId: number) =>
+    request<{ ok: boolean }>(`/api/topics/${topicId}/assets/${assetId}`, {
+      method: 'DELETE',
     }),
   getCharacterWorldContext: (id: number) => request<CharacterWorldContext>(`/api/characters/${id}/world-context`),
   getWorlds: () => request<WorldSummary[]>('/api/worlds'),

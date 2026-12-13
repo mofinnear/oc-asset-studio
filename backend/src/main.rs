@@ -595,6 +595,241 @@ async fn api_update_topic_asset(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct AgentTagSpec {
+    name: String,
+    group: Option<String>,
+    color: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentIngestItem {
+    path: String,
+    version_num: Option<i64>,
+    note: Option<String>,
+    tags: Option<Vec<AgentTagSpec>>,
+    prompt: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentIngestTopicBody {
+    character_id: Option<i64>,
+    character_code: Option<String>,
+    character_name: Option<String>,
+    topic_name: Option<String>,
+    topic_description: Option<String>,
+    set_cover_path: Option<String>,
+    items: Vec<AgentIngestItem>,
+}
+
+/// 面向外部 AI（Antigravity / Codex / Claude 等）的一站式归档接口：
+/// 一次调用完成「图片入库 + 关联角色 + 自动建标签/打标签 + 自动建题材 + 按 V1..Vn 写入每版修改思路 + 可选设封面」。
+async fn api_agent_ingest_topic(Json(body): Json<AgentIngestTopicBody>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        init_db()?;
+        let conn = open_conn()?;
+        let now = utc_now_iso();
+
+        // 1. 解析目标角色（支持 character_id / character_code / character_name）
+        let mut char_id: Option<i64> = body.character_id;
+        if char_id.is_none() {
+            if let Some(ref code) = body.character_code {
+                let c = code.trim().trim_start_matches('#');
+                if !c.is_empty() {
+                    char_id = conn
+                        .query_row(
+                            "SELECT id FROM characters WHERE LOWER(code) = LOWER(?1) LIMIT 1",
+                            [c],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                }
+            }
+        }
+        if char_id.is_none() {
+            if let Some(ref cname) = body.character_name {
+                let n = cname.trim();
+                if !n.is_empty() {
+                    char_id = conn
+                        .query_row(
+                            "SELECT id FROM characters WHERE name_zh = ?1 OR name_en = ?1 OR name_zh LIKE ?2 LIMIT 1",
+                            params![n, format!("%{}%", n)],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                }
+            }
+        }
+
+        // 2. 若指定了 topic_name 且有目标角色，则查找或新建题材
+        let mut topic_id: Option<i64> = None;
+        if let (Some(cid), Some(ref tname)) = (char_id, &body.topic_name) {
+            let trimmed = tname.trim();
+            if !trimmed.is_empty() {
+                let existing_tid: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM topics WHERE character_id = ?1 AND name = ?2 LIMIT 1",
+                        params![cid, trimmed],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let tid = if let Some(id) = existing_tid {
+                    if let Some(ref desc) = body.topic_description {
+                        if !desc.trim().is_empty() {
+                            conn.execute(
+                                "UPDATE topics SET description = ?1, updated_at = ?2 WHERE id = ?3",
+                                params![desc.trim(), now, id],
+                            )?;
+                        }
+                    }
+                    id
+                } else {
+                    conn.execute(
+                        "INSERT INTO topics (character_id, name, description, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![cid, trimmed, body.topic_description.as_deref().unwrap_or("").trim(), now, now],
+                    )?;
+                    conn.last_insert_rowid()
+                };
+                topic_id = Some(tid);
+            }
+        }
+
+        // 3. 逐条入库 + 绑定角色 + 打标签 + 归入题材与写入修改思路
+        let mut processed = Vec::new();
+        let mut affected_ids = Vec::new();
+        for (idx, item) in body.items.iter().enumerate() {
+            let p = PathBuf::from(item.path.trim());
+            if !p.exists() {
+                processed.push(json!({ "path": item.path, "ok": false, "error": "文件不存在" }));
+                continue;
+            }
+            let aid = match oc_asset_studio::scanner::ensure_single_file_indexed(&p) {
+                Ok(id) => id,
+                Err(e) => {
+                    processed.push(json!({ "path": item.path, "ok": false, "error": e.to_string() }));
+                    continue;
+                }
+            };
+            affected_ids.push(aid);
+
+            if let Some(cid) = char_id {
+                conn.execute(
+                    "INSERT OR IGNORE INTO asset_characters (asset_id, character_id) VALUES (?1, ?2)",
+                    params![aid, cid],
+                )?;
+            }
+
+            let ver = item.version_num.unwrap_or((idx + 1) as i64).max(1);
+            let note = item.note.as_deref().unwrap_or("").trim();
+            if !note.is_empty() {
+                conn.execute(
+                    "UPDATE assets SET iteration_note = ?1, version_num = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![note, ver, now, aid],
+                )?;
+            }
+
+            if let Some(ref pr) = item.prompt {
+                let ptxt = pr.trim();
+                if !ptxt.is_empty() {
+                    let exists: Option<i64> = conn
+                        .query_row(
+                            "SELECT id FROM prompts WHERE asset_id = ?1 AND prompt_text = ?2 LIMIT 1",
+                            params![aid, ptxt],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    if exists.is_none() {
+                        conn.execute(
+                            "INSERT INTO prompts (asset_id, prompt_text, negative_prompt, model_name, seed, source_doc, created_at) VALUES (?1, ?2, '', 'ai-agent', '', 'agent-ingest', ?3)",
+                            params![aid, ptxt, now],
+                        )?;
+                    }
+                }
+            }
+
+            if let Some(ref tag_list) = item.tags {
+                for ts in tag_list {
+                    let tname = ts.name.trim();
+                    if tname.is_empty() {
+                        continue;
+                    }
+                    let grp = ts.group.as_deref().unwrap_or("通用").trim();
+                    let grp = if grp.is_empty() { "通用" } else { grp };
+                    let color = ts.color.as_deref().unwrap_or("#67E8F9").trim();
+                    let tid: i64 = match conn.query_row(
+                        "SELECT id FROM tags WHERE name = ?1 LIMIT 1",
+                        [tname],
+                        |r| r.get(0),
+                    ) {
+                        Ok(id) => id,
+                        Err(_) => {
+                            conn.execute(
+                                "INSERT INTO tags (name, color, group_name, created_at) VALUES (?1, ?2, ?3, ?4)",
+                                params![tname, color, grp, now],
+                            )?;
+                            conn.last_insert_rowid()
+                        }
+                    };
+                    conn.execute(
+                        "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?1, ?2)",
+                        params![aid, tid],
+                    )?;
+                }
+            }
+
+            if let Some(tid) = topic_id {
+                conn.execute(
+                    r#"
+                    INSERT INTO topic_assets (topic_id, asset_id, version_num, note, added_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5)
+                    ON CONFLICT(topic_id, asset_id) DO UPDATE SET
+                        version_num = excluded.version_num,
+                        note = CASE WHEN excluded.note != '' THEN excluded.note ELSE topic_assets.note END
+                    "#,
+                    params![tid, aid, ver, note, now],
+                )?;
+            }
+
+            processed.push(json!({ "path": item.path, "ok": true, "asset_id": aid, "version_num": ver }));
+        }
+
+        // 4. 可选：设置角色封面首图
+        if let (Some(cid), Some(ref cover_path)) = (char_id, &body.set_cover_path) {
+            let cp = PathBuf::from(cover_path.trim());
+            if cp.exists() {
+                if let Ok(cover_aid) = oc_asset_studio::scanner::ensure_single_file_indexed(&cp) {
+                    let canon_str = std::fs::canonicalize(&cp)
+                        .unwrap_or(cp)
+                        .to_string_lossy()
+                        .to_string();
+                    conn.execute(
+                        "UPDATE characters SET canonical_asset_id = ?1, canonical_path = ?2 WHERE id = ?3",
+                        params![cover_aid, canon_str, cid],
+                    )?;
+                }
+            }
+        }
+
+        if !affected_ids.is_empty() {
+            let _ = sync_fts_for_assets(&conn, &affected_ids);
+        }
+
+        Ok(json!({
+            "ok": true,
+            "character_id": char_id,
+            "topic_id": topic_id,
+            "processed_count": affected_ids.len(),
+            "items": processed,
+        }))
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 async fn api_remove_topic_asset(AxumPath((topic_id, asset_id)): AxumPath<(i64, i64)>) -> Response {
     match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let conn = open_conn()?;
@@ -3075,6 +3310,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/topics/{id}/assets", get(api_list_topic_assets).post(api_add_topic_assets))
         .route("/api/topics/{id}/export-report", get(api_export_topic_report))
         .route("/api/topics/{id}/assets/{asset_id}", patch(api_update_topic_asset).delete(api_remove_topic_asset))
+        .route("/api/agent/ingest-topic", post(api_agent_ingest_topic))
         .route("/api/characters/{id}/world-context", get(api_character_world_context))
         .route("/api/worlds", get(api_list_worlds))
         .route("/api/worlds", post(api_save_world))

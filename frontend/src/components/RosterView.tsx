@@ -2275,9 +2275,6 @@ export const RosterView: React.FC<Props> = ({
               <>
                 <div
                   style={{
-                    position: 'sticky',
-                    top: 0,
-                    zIndex: 25,
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
@@ -2285,8 +2282,7 @@ export const RosterView: React.FC<Props> = ({
                     gap: 8,
                     padding: '6px 10px',
                     borderRadius: 10,
-                    background: 'rgba(19, 21, 29, 0.96)',
-                    backdropFilter: 'blur(10px)',
+                    background: 'var(--surface)',
                     border: '1px solid var(--border)',
                   }}
                 >

@@ -1144,6 +1144,63 @@ async fn api_update_tag(AxumPath(id): AxumPath<i64>, Json(body): Json<UpdateTagB
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct RenameTagGroupBody {
+    old_name: String,
+    new_name: String,
+}
+
+async fn api_rename_tag_group(Json(body): Json<RenameTagGroupBody>) -> Response {
+    let old_name = body.old_name.trim().to_string();
+    let new_name = body.new_name.trim().to_string();
+    if old_name.is_empty() || new_name.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "标签组名称不能为空");
+    }
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+        let conn = open_conn()?;
+        let n = conn.execute(
+            "UPDATE tags SET group_name = ?1 WHERE group_name = ?2",
+            params![new_name, old_name],
+        )?;
+        Ok(n)
+    })
+    .await
+    {
+        Ok(Ok(updated)) => Json(json!({ "ok": true, "updated": updated })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_delete_tag_group(AxumPath(name): AxumPath<String>) -> Response {
+    let group_name = name.trim().to_string();
+    if group_name.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "标签组名称不能为空");
+    }
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+        let conn = open_conn()?;
+        let affected_ids: Vec<i64> = {
+            let mut st = conn.prepare(
+                "SELECT DISTINCT at.asset_id FROM asset_tags at JOIN tags t ON t.id = at.tag_id WHERE t.group_name = ?1",
+            )?;
+            let ids = st
+                .query_map([&group_name], |r| r.get::<_, i64>(0))?
+                .filter_map(|x| x.ok())
+                .collect();
+            ids
+        };
+        let deleted = conn.execute("DELETE FROM tags WHERE group_name = ?1", [&group_name])?;
+        sync_fts_for_assets(&conn, &affected_ids)?;
+        Ok(deleted)
+    })
+    .await
+    {
+        Ok(Ok(deleted)) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 async fn api_delete_tag(AxumPath(id): AxumPath<i64>) -> Response {
     match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let conn = open_conn()?;
@@ -2513,6 +2570,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tags", get(api_list_tags))
         .route("/api/tags", post(api_create_tag))
         .route("/api/tags/{id}", patch(api_update_tag).delete(api_delete_tag))
+        .route("/api/tag-groups", patch(api_rename_tag_group))
+        .route("/api/tag-groups/{name}", delete(api_delete_tag_group))
         .route("/api/ai-tags", get(api_list_ai_tags))
         .route("/api/ai-tags/{id}", patch(api_update_ai_tag))
         .route("/api/ai-tags/{id}", delete(api_delete_ai_tag))

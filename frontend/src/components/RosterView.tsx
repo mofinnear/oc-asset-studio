@@ -284,15 +284,23 @@ export const RosterView: React.FC<Props> = ({
   const [transferModal, setTransferModal] = useState<{ mode: 'move' | 'copy'; assets: AssetItem[] } | null>(null);
   const [quickDirs, setQuickDirs] = useState<{ label: string; path: string }[]>([]);
   const [groupBy, setGroupByState] = useState<string>(readGroupBy);
-  const [activeTagFilter, setActiveTagFilter] = useState<'all' | 'untagged' | number>('all');
+  const [selectedFilterKeys, setSelectedFilterKeys] = useState<string[]>([]);
+  const [showGroupMenu, setShowGroupMenu] = useState(false);
+  const [showTagFilterMenu, setShowTagFilterMenu] = useState(false);
   const [tagPanelOpen, setTagPanelOpenState] = useState<boolean>(readTagPanelOpen);
   const [classifying, setClassifying] = useState(false);
 
-  // Tag & Tag-Group inline creator state
+  // Tag & Tag-Group inline creator state (opened via right-click in tag panel)
   const [creatingTag, setCreatingTag] = useState(false);
   const [newTagName, setNewTagName] = useState('');
   const [newTagGroup, setNewTagGroup] = useState('角色设定');
   const [newTagColor, setNewTagColor] = useState(TAG_COLOR_SWATCHES[0]);
+  const [panelCtxMenu, setPanelCtxMenu] = useState<
+    | { kind: 'tag'; x: number; y: number; tag: TagItem }
+    | { kind: 'group'; x: number; y: number; groupName: string }
+    | { kind: 'bg'; x: number; y: number }
+    | null
+  >(null);
 
   // 3-way Drag & Drop highlight states
   const [dragOverSection, setDragOverSection] = useState<string | null>(null);
@@ -302,7 +310,8 @@ export const RosterView: React.FC<Props> = ({
 
   const setGroupBy = (next: string) => {
     setGroupByState(next);
-    setActiveTagFilter('all');
+    setSelectedFilterKeys([]);
+    setShowGroupMenu(false);
     try {
       localStorage.setItem(ROSTER_GROUP_BY_KEY, next);
     } catch {
@@ -350,7 +359,10 @@ export const RosterView: React.FC<Props> = ({
     setCheckedIds([]);
     shiftAnchorIdRef.current = null;
     setCtxMenu(null);
-    setActiveTagFilter('all');
+    setPanelCtxMenu(null);
+    setSelectedFilterKeys([]);
+    setShowGroupMenu(false);
+    setShowTagFilterMenu(false);
   }, [selected?.id]);
 
   useEffect(() => {
@@ -683,8 +695,54 @@ export const RosterView: React.FC<Props> = ({
     }
   };
 
-  const handleDeleteTagInline = async (tag: TagItem, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const handleRenameTag = async (tag: TagItem) => {
+    const next = window.prompt(`重命名标签「${tag.name}」：`, tag.name);
+    if (!next || !next.trim() || next.trim() === tag.name) return;
+    try {
+      await api.updateTag(tag.id, { name: next.trim() });
+      setCharAssets((prev) =>
+        prev.map((a) => ({
+          ...a,
+          tags: (a.tags || []).map((t) => (t.id === tag.id ? { ...t, name: next.trim() } : t)),
+        }))
+      );
+      onRefreshTags?.();
+      onNotify(`已将标签重命名为「${next.trim()}」`);
+    } catch (err: any) {
+      onNotify(`重命名标签失败: ${err?.message || err}`);
+    }
+  };
+
+  const handleRenameTagGroup = async (groupName: string) => {
+    const next = window.prompt(`重命名标签组「${groupName}」：`, groupName);
+    if (!next || !next.trim() || next.trim() === groupName) return;
+    try {
+      await api.renameTagGroup(groupName, next.trim());
+      if (groupBy === groupName) setGroupBy(next.trim());
+      onRefreshTags?.();
+      onNotify(`已将标签组重命名为「${next.trim()}」`);
+    } catch (err: any) {
+      onNotify(`重命名标签组失败: ${err?.message || err}`);
+    }
+  };
+
+  const handleDeleteTagGroup = async (groupName: string) => {
+    const cnt = (tagGroups.map.get(groupName) || []).length;
+    if (!window.confirm(`确认删除标签组「${groupName}」及其下 ${cnt} 个标签？（仅移除标签，绝不删除任何图片）`)) {
+      return;
+    }
+    try {
+      await api.deleteTagGroup(groupName);
+      if (groupBy === groupName) setGroupBy('none');
+      reloadSelectedAssets();
+      onRefreshTags?.();
+      onNotify(`已删除标签组「${groupName}」`);
+    } catch (err: any) {
+      onNotify(`删除标签组失败: ${err?.message || err}`);
+    }
+  };
+
+  const handleDeleteTagInline = async (tag: TagItem) => {
     if (!window.confirm(`确认删除标签「${tag.name}」？（仅移除标签本身，绝不删图）`)) return;
     try {
       await api.deleteTag(tag.id);
@@ -1005,7 +1063,11 @@ export const RosterView: React.FC<Props> = ({
         {renderSidebar()}
         <div
           style={{ flex: 1, minWidth: 0, height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
-          onClick={() => showMoreMenu && setShowMoreMenu(false)}
+          onClick={() => {
+            if (showMoreMenu) setShowMoreMenu(false);
+            if (showGroupMenu) setShowGroupMenu(false);
+            if (showTagFilterMenu) setShowTagFilterMenu(false);
+          }}
         >
           {/* Pinned Minimal Top Header (never scrolls away) */}
           <div
@@ -1542,70 +1604,190 @@ export const RosterView: React.FC<Props> = ({
                     justifyContent: 'space-between',
                     flexWrap: 'wrap',
                     gap: 8,
-                    padding: '8px 10px',
+                    padding: '6px 10px',
                     borderRadius: 10,
                     background: 'var(--surface)',
                     border: '1px solid var(--border)',
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-                    <span style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>分组方式</span>
-                    <select
-                      className="select"
-                      value={effectiveGroup}
-                      onChange={(e) => setGroupBy(e.target.value)}
-                      style={{ fontSize: 12, padding: '3px 8px' }}
-                    >
-                      {tagGroups.names.map((g) => (
-                        <option key={g} value={g}>
-                          按「{g}」分区
-                        </option>
-                      ))}
-                      <option value="none">不分组（全部平铺）</option>
-                    </select>
-
-                    {effectiveGroup !== 'none' && (
-                      <>
-                        <span style={{ width: 1, height: 16, background: 'var(--border)', margin: '0 2px' }} />
-                        <button
-                          className={`btn btn-sm ${activeTagFilter === 'all' ? 'btn-primary' : ''}`}
-                          onClick={() => setActiveTagFilter('all')}
-                          style={{ fontSize: 11, padding: '3px 8px' }}
+                    {/* Compact Group-By Dropdown */}
+                    <div style={{ position: 'relative' }} onClick={(e) => e.stopPropagation()}>
+                      <button
+                        className={`btn btn-sm ${showGroupMenu ? 'btn-primary' : ''}`}
+                        onClick={() => {
+                          setShowGroupMenu((v) => !v);
+                          setShowTagFilterMenu(false);
+                        }}
+                        title={effectiveGroup === 'none' ? '当前：不分组' : `当前：按「${effectiveGroup}」分组`}
+                      >
+                        分组方式 <ChevronDown size={12} />
+                      </button>
+                      {showGroupMenu && (
+                        <div
+                          style={{
+                            position: 'absolute',
+                            left: 0,
+                            top: 'calc(100% + 6px)',
+                            zIndex: 60,
+                            minWidth: 170,
+                            padding: 5,
+                            borderRadius: 10,
+                            background: 'rgba(18, 22, 34, 0.98)',
+                            border: '1px solid var(--border)',
+                            boxShadow: '0 14px 36px rgba(0,0,0,0.65)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 2,
+                          }}
                         >
-                          全部 ({uniqueAssets.length})
+                          {tagGroups.names.map((g) => {
+                            const active = effectiveGroup === g;
+                            return (
+                              <button
+                                key={g}
+                                className="btn btn-sm"
+                                style={{
+                                  justifyContent: 'space-between',
+                                  border: 'none',
+                                  background: active ? 'rgba(103, 232, 249, 0.14)' : 'transparent',
+                                  color: active ? 'var(--accent)' : '#e2e8f0',
+                                }}
+                                onClick={() => setGroupBy(g)}
+                              >
+                                <span>按「{g}」分组</span>
+                                {active && <Check size={12} />}
+                              </button>
+                            );
+                          })}
+                          <button
+                            className="btn btn-sm"
+                            style={{
+                              justifyContent: 'space-between',
+                              border: 'none',
+                              background: effectiveGroup === 'none' ? 'rgba(103, 232, 249, 0.14)' : 'transparent',
+                              color: effectiveGroup === 'none' ? 'var(--accent)' : '#e2e8f0',
+                            }}
+                            onClick={() => setGroupBy('none')}
+                          >
+                            <span>不分组（全部平铺）</span>
+                            {effectiveGroup === 'none' && <Check size={12} />}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Collapsible Multi-Select Tag Filter Dropdown */}
+                    {effectiveGroup !== 'none' && (
+                      <div style={{ position: 'relative' }} onClick={(e) => e.stopPropagation()}>
+                        <button
+                          className={`btn btn-sm ${showTagFilterMenu || selectedFilterKeys.length > 0 ? 'btn-primary' : ''}`}
+                          onClick={() => {
+                            setShowTagFilterMenu((v) => !v);
+                            setShowGroupMenu(false);
+                          }}
+                          title="勾选要展示的标签"
+                        >
+                          筛选标签{selectedFilterKeys.length > 0 ? ` (${selectedFilterKeys.length})` : ''} <ChevronDown size={12} />
                         </button>
-                        {activeGroupTags.map((tg) => {
-                          const cnt = uniqueAssets.filter((a) => (a.tags || []).some((t) => t.id === tg.id)).length;
-                          const active = activeTagFilter === tg.id;
-                          return (
-                            <button
-                              key={tg.id}
-                              className="btn btn-sm"
-                              onClick={() => setActiveTagFilter(active ? 'all' : tg.id)}
+                        {showTagFilterMenu && (
+                          <div
+                            style={{
+                              position: 'absolute',
+                              left: 0,
+                              top: 'calc(100% + 6px)',
+                              zIndex: 60,
+                              minWidth: 196,
+                              maxHeight: 280,
+                              overflowY: 'auto',
+                              padding: 8,
+                              borderRadius: 10,
+                              background: 'rgba(18, 22, 34, 0.98)',
+                              border: '1px solid var(--border)',
+                              boxShadow: '0 14px 36px rgba(0,0,0,0.65)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 4,
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '2px 4px 6px', borderBottom: '1px solid var(--border)', fontSize: 11, color: 'var(--text-dim)' }}>
+                              <span>{effectiveGroup}（勾选显示）</span>
+                              {selectedFilterKeys.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedFilterKeys([])}
+                                  style={{ border: 'none', background: 'transparent', color: 'var(--accent)', cursor: 'pointer', fontSize: 11, padding: 0 }}
+                                >
+                                  全部显示
+                                </button>
+                              )}
+                            </div>
+                            {activeGroupTags.map((tg) => {
+                              const key = `tag:${tg.id}`;
+                              const checked = selectedFilterKeys.includes(key);
+                              const cnt = uniqueAssets.filter((a) => (a.tags || []).some((t) => t.id === tg.id)).length;
+                              return (
+                                <label
+                                  key={tg.id}
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: 8,
+                                    padding: '4px 6px',
+                                    borderRadius: 6,
+                                    cursor: 'pointer',
+                                    fontSize: 12,
+                                    background: checked ? 'rgba(103, 232, 249, 0.1)' : 'transparent',
+                                  }}
+                                >
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() =>
+                                        setSelectedFilterKeys((prev) =>
+                                          prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+                                        )
+                                      }
+                                    />
+                                    <span style={{ width: 7, height: 7, borderRadius: '50%', background: tg.color, display: 'inline-block' }} />
+                                    <span>{tg.name}</span>
+                                  </span>
+                                  <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-dim)' }}>{cnt}</span>
+                                </label>
+                              );
+                            })}
+                            <label
                               style={{
-                                fontSize: 11,
-                                padding: '3px 8px',
-                                borderColor: active ? tg.color : undefined,
-                                background: active ? 'rgba(103, 232, 249, 0.14)' : undefined,
-                                color: active ? '#fff' : cnt > 0 ? 'var(--text-muted)' : 'var(--text-dim)',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 8,
+                                padding: '4px 6px',
+                                borderRadius: 6,
+                                cursor: 'pointer',
+                                fontSize: 12,
+                                background: selectedFilterKeys.includes('untagged') ? 'rgba(103, 232, 249, 0.1)' : 'transparent',
                               }}
                             >
-                              <span style={{ width: 6, height: 6, borderRadius: '50%', background: tg.color, display: 'inline-block' }} />
-                              {tg.name}
-                              {cnt > 0 ? ` (${cnt})` : ''}
-                            </button>
-                          );
-                        })}
-                        {untaggedCount > 0 && (
-                          <button
-                            className={`btn btn-sm ${activeTagFilter === 'untagged' ? 'btn-primary' : ''}`}
-                            onClick={() => setActiveTagFilter(activeTagFilter === 'untagged' ? 'all' : 'untagged')}
-                            style={{ fontSize: 11, padding: '3px 8px' }}
-                          >
-                            未分组 ({untaggedCount})
-                          </button>
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                <input
+                                  type="checkbox"
+                                  checked={selectedFilterKeys.includes('untagged')}
+                                  onChange={() =>
+                                    setSelectedFilterKeys((prev) =>
+                                      prev.includes('untagged') ? prev.filter((k) => k !== 'untagged') : [...prev, 'untagged']
+                                    )
+                                  }
+                                />
+                                <span>未分组</span>
+                              </span>
+                              <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-dim)' }}>{untaggedCount}</span>
+                            </label>
+                          </div>
                         )}
-                      </>
+                      </div>
                     )}
                   </div>
 
@@ -1626,36 +1808,31 @@ export const RosterView: React.FC<Props> = ({
                     <div style={{ color: 'var(--text-dim)', fontSize: 12, padding: '16px 0' }}>暂无关联图片</div>
                   ) : effectiveGroup === 'none' ? (
                     renderGalleryGrid(uniqueAssets)
-                  ) : activeTagFilter === 'all' ? (
-                    <>
-                      {activeGroupTags.map((tg) => {
-                        const list = uniqueAssets.filter((a) => (a.tags || []).some((t) => t.id === tg.id));
-                        return renderSectionDropZone(`tag:${tg.id}`, tg.name, tg.color, list, tg);
-                      })}
-                      {renderSectionDropZone(
-                        'untagged',
-                        '未分组',
-                        null,
-                        uniqueAssets.filter((a) => !(a.tags || []).some((t) => activeGroupTagIds.has(t.id))),
-                        null
-                      )}
-                    </>
-                  ) : activeTagFilter === 'untagged' ? (
-                    renderSectionDropZone(
-                      'untagged',
-                      '未分组',
-                      null,
-                      uniqueAssets.filter((a) => !(a.tags || []).some((t) => activeGroupTagIds.has(t.id))),
-                      null
-                    )
-                  ) : (
-                    (() => {
-                      const tg = activeGroupTags.find((t) => t.id === activeTagFilter);
-                      if (!tg) return renderGalleryGrid(uniqueAssets);
+                  ) : (() => {
+                    const hasFilter = selectedFilterKeys.length > 0;
+                    const untaggedList = uniqueAssets.filter(
+                      (a) => !(a.tags || []).some((t) => activeGroupTagIds.has(t.id))
+                    );
+                    const sectionsToRender: React.ReactNode[] = [];
+                    for (const tg of activeGroupTags) {
+                      const key = `tag:${tg.id}`;
                       const list = uniqueAssets.filter((a) => (a.tags || []).some((t) => t.id === tg.id));
-                      return renderSectionDropZone(`tag:${tg.id}`, tg.name, tg.color, list, tg);
-                    })()
-                  )}
+                      // 未勾选筛选时：只展示有图片的标签分组（空分组不占屏）；显式勾选筛选时展示所选分组
+                      if (hasFilter ? selectedFilterKeys.includes(key) : list.length > 0) {
+                        sectionsToRender.push(renderSectionDropZone(key, tg.name, tg.color, list, tg));
+                      }
+                    }
+                    if (hasFilter ? selectedFilterKeys.includes('untagged') : untaggedList.length > 0) {
+                      sectionsToRender.push(renderSectionDropZone('untagged', '未分组', null, untaggedList, null));
+                    }
+                    return sectionsToRender.length > 0 ? (
+                      sectionsToRender
+                    ) : (
+                      <div style={{ color: 'var(--text-dim)', fontSize: 12, padding: '16px 0', textAlign: 'center' }}>
+                        当前筛选条件下暂无图片
+                      </div>
+                    );
+                  })()}
                 </div>
               </>
             );
@@ -1663,9 +1840,13 @@ export const RosterView: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Collapsible Right Tag Panel (Drag tags -> images, Drag tags -> other tag groups) */}
+        {/* Collapsible Right Tag Panel (No duplicate collapse button, no ×, no +, pure right-click management) */}
         {tagPanelOpen && (
           <aside
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setPanelCtxMenu({ kind: 'bg', x: e.clientX, y: e.clientY });
+            }}
             style={{
               width: 244,
               flexShrink: 0,
@@ -1675,6 +1856,8 @@ export const RosterView: React.FC<Props> = ({
               flexDirection: 'column',
               height: '100%',
               minHeight: 0,
+              userSelect: 'none',
+              WebkitUserSelect: 'none',
             }}
           >
             <div
@@ -1690,32 +1873,13 @@ export const RosterView: React.FC<Props> = ({
               <span style={{ fontSize: 12.5, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <Tag size={13} color="var(--accent)" /> 标签面板
               </span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                <button
-                  className={`btn btn-sm ${creatingTag ? 'btn-primary' : ''}`}
-                  style={{ fontSize: 11, padding: '2px 7px' }}
-                  onClick={() => setCreatingTag((v) => !v)}
-                  title="新建标签或新建标签组"
-                >
-                  <Plus size={12} /> 新建
-                </button>
-                <button
-                  className="icon-btn"
-                  style={{ width: 24, height: 24 }}
-                  onClick={() => setTagPanelOpen(false)}
-                  title="收起标签面板"
-                >
-                  <PanelRightClose size={14} />
-                </button>
-              </div>
-            </div>
-
-            <div style={{ padding: '6px 10px', fontSize: 11, color: 'var(--text-dim)', borderBottom: '1px solid var(--border)' }}>
-              拖标签到图片打标 · 拖标签到其他组可换组
+              <span style={{ fontSize: 10.5, color: 'var(--text-dim)' }}>右键管理</span>
             </div>
 
             {creatingTag && (
               <div
+                onClick={(e) => e.stopPropagation()}
+                onContextMenu={(e) => e.stopPropagation()}
                 style={{
                   padding: 10,
                   borderBottom: '1px solid var(--border)',
@@ -1745,7 +1909,9 @@ export const RosterView: React.FC<Props> = ({
                   onChange={(e) => setNewTagName(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') void handleCreateTagInline();
+                    if (e.key === 'Escape') setCreatingTag(false);
                   }}
+                  autoFocus
                   style={{ fontSize: 11.5, padding: '4px 8px' }}
                 />
                 <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
@@ -1786,6 +1952,11 @@ export const RosterView: React.FC<Props> = ({
                 return (
                   <div
                     key={gName}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setPanelCtxMenu({ kind: 'group', x: e.clientX, y: e.clientY, groupName: gName });
+                    }}
                     onDragOver={(e) => {
                       if (e.dataTransfer.types.includes('text/roster-tag-id')) {
                         e.preventDefault();
@@ -1816,21 +1987,8 @@ export const RosterView: React.FC<Props> = ({
                       border: isGroupOver ? '1.5px dashed var(--accent)' : '1px solid var(--border)',
                     }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-muted)' }}>
-                        {gName}
-                      </span>
-                      <button
-                        className="icon-btn"
-                        style={{ width: 20, height: 20 }}
-                        title={`在「${gName}」下新建标签`}
-                        onClick={() => {
-                          setNewTagGroup(gName);
-                          setCreatingTag(true);
-                        }}
-                      >
-                        <Plus size={11} />
-                      </button>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-muted)' }}>
+                      {gName}
                     </div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
                       {list.map((tg) => {
@@ -1839,6 +1997,11 @@ export const RosterView: React.FC<Props> = ({
                           <div
                             key={tg.id}
                             draggable
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setPanelCtxMenu({ kind: 'tag', x: e.clientX, y: e.clientY, tag: tg });
+                            }}
                             onDragStart={(e) => {
                               e.dataTransfer.setData('text/roster-tag-id', String(tg.id));
                               e.dataTransfer.effectAllowed = 'copyMove';
@@ -1874,22 +2037,20 @@ export const RosterView: React.FC<Props> = ({
                                 void handleApplyTag(checkedIds, tg, replace);
                               } else {
                                 setGroupBy(gName);
-                                setActiveTagFilter(tg.id);
+                                setSelectedFilterKeys([`tag:${tg.id}`]);
                               }
                             }}
-                            title={
-                              checkedIds.length > 0
-                                ? `点击给已选 ${checkedIds.length} 张图打上「${tg.name}」，或拖到图片/其他标签组`
-                                : `拖到图片打标 · 拖到其他标签组换组 · 点击筛选「${tg.name}」`
-                            }
+                            title="拖到图片打标 · 拖到其他标签组换组 · 右键重命名/删除"
                             style={{
                               display: 'inline-flex',
                               alignItems: 'center',
-                              gap: 4,
-                              padding: '3px 7px',
+                              gap: 5,
+                              padding: '3px 9px',
                               borderRadius: 999,
                               fontSize: 11.5,
                               cursor: 'grab',
+                              userSelect: 'none',
+                              WebkitUserSelect: 'none',
                               background: isTagDropOver ? 'rgba(103, 232, 249, 0.22)' : 'var(--bg)',
                               border: `1px solid ${isTagDropOver ? 'var(--accent)' : 'var(--border)'}`,
                               color: '#e2e8f0',
@@ -1897,23 +2058,6 @@ export const RosterView: React.FC<Props> = ({
                           >
                             <span style={{ width: 6, height: 6, borderRadius: '50%', background: tg.color, flexShrink: 0 }} />
                             <span>{tg.name}</span>
-                            <button
-                              type="button"
-                              onClick={(e) => void handleDeleteTagInline(tg, e)}
-                              title={`删除标签「${tg.name}」`}
-                              style={{
-                                border: 'none',
-                                background: 'transparent',
-                                color: 'var(--text-dim)',
-                                cursor: 'pointer',
-                                padding: 0,
-                                marginLeft: 1,
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                              }}
-                            >
-                              <X size={10} />
-                            </button>
                           </div>
                         );
                       })}
@@ -1924,6 +2068,103 @@ export const RosterView: React.FC<Props> = ({
             </div>
           </aside>
         )}
+
+        {/* Right-Click Context Menu for Tag Panel (Tag / Tag Group / Panel Background) */}
+        {panelCtxMenu && (() => {
+          let header = '标签面板';
+          let items: ContextMenuItem[] = [];
+          if (panelCtxMenu.kind === 'tag') {
+            const tg = panelCtxMenu.tag;
+            header = `标签：${tg.name}`;
+            items = [
+              {
+                id: 'rename-tag',
+                label: '重命名标签…',
+                icon: '✏️',
+                onClick: () => void handleRenameTag(tg),
+              },
+              {
+                id: 'move-tag-group',
+                label: '移动到标签组',
+                icon: '📦',
+                submenu: tagGroups.names
+                  .filter((g) => g !== (tg.group_name || '通用'))
+                  .map((g) => ({
+                    id: `mv-grp-${g}`,
+                    label: g,
+                    onClick: () => void handleMoveTagToGroup(tg.id, g),
+                  })),
+              },
+              {
+                id: 'delete-tag',
+                label: '删除标签',
+                icon: '🗑️',
+                danger: true,
+                dividerBefore: true,
+                onClick: () => void handleDeleteTagInline(tg),
+              },
+            ];
+          } else if (panelCtxMenu.kind === 'group') {
+            const gName = panelCtxMenu.groupName;
+            header = `标签组：${gName}`;
+            items = [
+              {
+                id: 'new-tag-in-group',
+                label: '在此组新建标签…',
+                icon: '➕',
+                onClick: () => {
+                  setNewTagGroup(gName);
+                  setCreatingTag(true);
+                },
+              },
+              {
+                id: 'rename-group',
+                label: '重命名标签组…',
+                icon: '✏️',
+                onClick: () => void handleRenameTagGroup(gName),
+              },
+              {
+                id: 'delete-group',
+                label: '删除标签组',
+                icon: '🗑️',
+                danger: true,
+                dividerBefore: true,
+                onClick: () => void handleDeleteTagGroup(gName),
+              },
+            ];
+          } else {
+            header = '标签面板';
+            items = [
+              {
+                id: 'new-tag-bg',
+                label: '新建标签…',
+                icon: '➕',
+                onClick: () => {
+                  setNewTagGroup(tagGroups.names[0] || '角色设定');
+                  setCreatingTag(true);
+                },
+              },
+              {
+                id: 'new-group-bg',
+                label: '新建标签组…',
+                icon: '📁',
+                onClick: () => {
+                  setNewTagGroup('');
+                  setCreatingTag(true);
+                },
+              },
+            ];
+          }
+          return (
+            <ContextMenu
+              x={panelCtxMenu.x}
+              y={panelCtxMenu.y}
+              header={header}
+              items={items}
+              onClose={() => setPanelCtxMenu(null)}
+            />
+          );
+        })()}
 
         {/* Floating Batch Action Bar */}
         {checkedIds.length > 0 && (() => {

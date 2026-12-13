@@ -136,6 +136,15 @@ export const api = {
       body: JSON.stringify(body),
     }),
   deleteTag: (id: number) => request<{ ok: boolean }>(`/api/tags/${id}`, { method: 'DELETE' }),
+  renameTagGroup: (old_name: string, new_name: string) =>
+    request<{ ok: boolean; updated: number }>('/api/tag-groups', {
+      method: 'PATCH',
+      body: JSON.stringify({ old_name, new_name }),
+    }),
+  deleteTagGroup: (name: string) =>
+    request<{ ok: boolean; deleted: number }>(`/api/tag-groups/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
   getAiTags: () => request<AiTagSummary[]>('/api/ai-tags'),
   triggerAiTag: (assetId: number, body?: { lang?: string; workspace_preset?: string }) =>
     request<{ ok: boolean; asset_id: number; tags: string[] }>(`/api/assets/${assetId}/ai-tag`, {

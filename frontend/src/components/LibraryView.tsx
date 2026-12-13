@@ -79,6 +79,7 @@ interface Props {
   aiTags: AiTagSummary[];
   collections: CollectionItem[];
   lang: string;
+  isActive?: boolean;
   activeTemplate: WorkspaceTemplate | null;
   templateEntities: TemplateEntityItem[];
   onRefreshEntities: () => void;
@@ -131,6 +132,7 @@ export const LibraryView: React.FC<Props> = ({
   aiTags,
   collections,
   lang,
+  isActive = true,
   activeTemplate,
   templateEntities,
   onRefreshEntities,
@@ -236,7 +238,18 @@ export const LibraryView: React.FC<Props> = ({
   const masonryAssignRef = useRef<Map<number, number>>(new Map());
   const masonryColsRef = useRef(0);
   const canvasRef = useRef<HTMLDivElement>(null);
+  const savedScrollTopRef = useRef(0);
   const [canvasWidth, setCanvasWidth] = useState(0);
+
+  useEffect(() => {
+    if (!isActive) return;
+    const saved = savedScrollTopRef.current;
+    if (saved <= 0) return;
+    const raf = requestAnimationFrame(() => {
+      if (canvasRef.current) canvasRef.current.scrollTop = saved;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [isActive]);
   // 本地列表的同步镜像：删除后要按原顺序重建列表，不能依赖异步的 setState updater
   const itemsRef = useRef<AssetItem[]>([]);
   const setItemsSafe = (next: AssetItem[]) => {
@@ -662,8 +675,8 @@ export const LibraryView: React.FC<Props> = ({
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // 任意全屏/操作弹窗或右键菜单打开时，素材库全局快捷键整体让位，避免误操作底层素材
-      if (reviewOpen || showPathSettings || compareAssets || renameTarget || batchRenameAssets || transferModal || ctxMenu) {
+      // 非当前活跃页签，或任意全屏/操作弹窗或右键菜单打开时，素材库全局快捷键整体让位
+      if (!isActive || reviewOpen || showPathSettings || compareAssets || renameTarget || batchRenameAssets || transferModal || ctxMenu) {
         return;
       }
       const el = e.target as HTMLElement | null;
@@ -799,7 +812,7 @@ export const LibraryView: React.FC<Props> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeId, lightboxId, items, checkedIds, detail, showFilterPopover, reviewOpen, showPathSettings, compareAssets, renameTarget, batchRenameAssets, transferModal, ctxMenu]);
+  }, [isActive, activeId, lightboxId, items, checkedIds, detail, showFilterPopover, reviewOpen, showPathSettings, compareAssets, renameTarget, batchRenameAssets, transferModal, ctxMenu]);
 
   const handleAssetContextMenu = (a: AssetItem, e: React.MouseEvent) => {
     e.preventDefault();
@@ -2510,7 +2523,13 @@ export const LibraryView: React.FC<Props> = ({
           </div>
         ) : (
           /* MAIN ARTWORK CANVAS */
-          <div className="dam-canvas" ref={canvasRef}>
+          <div
+            className="dam-canvas"
+            ref={canvasRef}
+            onScroll={(e) => {
+              if (isActive) savedScrollTopRef.current = e.currentTarget.scrollTop;
+            }}
+          >
             {items.length === 0 && !loading ? (
               <div style={{ textAlign: 'center', padding: 60, color: 'var(--text-dim)' }}>
                 没有匹配的素材，请尝试调整筛选条件。

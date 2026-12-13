@@ -663,10 +663,15 @@ export default function App() {
       </header>
 
       <main className="main-body">
-        {tab === 'bridge' && (
-          <BridgeExplorerView lang={lang} onRefreshLibrary={refreshCore} onNotify={notify} />
-        )}
-        {tab === 'library' && (
+        <div style={{ display: tab === 'bridge' ? 'flex' : 'none', flex: 1, width: '100%', height: '100%', minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
+          <BridgeExplorerView
+            lang={lang}
+            isActive={tab === 'bridge'}
+            onRefreshLibrary={refreshCore}
+            onNotify={notify}
+          />
+        </div>
+        <div style={{ display: tab === 'library' ? 'flex' : 'none', flex: 1, width: '100%', height: '100%', minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
           <LibraryView
             summary={summary}
             characters={characters}
@@ -674,6 +679,7 @@ export default function App() {
             aiTags={aiTags}
             collections={collections}
             lang={lang}
+            isActive={tab === 'library'}
             activeTemplate={activeTemplate}
             templateEntities={templateEntities}
             onRefreshEntities={() => refreshEntities(activeSlug)}
@@ -681,19 +687,24 @@ export default function App() {
             onRefreshAll={refreshCore}
             onNotify={notify}
           />
-        )}
-        {tab === 'hub' && activeTemplate && (
-          activeTemplate.slug === 'anime_oc' ? (
+        </div>
+        {activeTemplate && activeTemplate.slug === 'anime_oc' && (
+          <div style={{ display: tab === 'hub' ? 'flex' : 'none', flex: 1, width: '100%', height: '100%', minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
             <RosterView
               characters={characters}
               selectedCharId={rosterCharId}
               onSelectCharId={setRosterCharId}
+              isActive={tab === 'hub'}
+              lastFocusAssetId={focusAssetId}
               onOpenLineage={openLineage}
               onRefresh={handleQuickScan}
               refreshing={scanning}
               onNotify={notify}
             />
-          ) : activeTemplate.slug === 'scenes' ? (
+          </div>
+        )}
+        {tab === 'hub' && activeTemplate && activeTemplate.slug !== 'anime_oc' && (
+          activeTemplate.slug === 'scenes' ? (
             <ScenesHubView onOpenLineage={openLineage} onNotify={notify} />
           ) : (
             <TemplateHubView

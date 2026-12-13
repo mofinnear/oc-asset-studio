@@ -41,6 +41,7 @@ import { ASSET_STATUS_ORDER, statusColor, statusLabel } from '../statusMeta';
 
 interface Props {
   lang: Lang;
+  isActive?: boolean;
   onRefreshLibrary: () => void;
   onNotify: (msg: string) => void;
 }
@@ -59,7 +60,7 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, onNotify }) => {
+export const BridgeExplorerView: React.FC<Props> = ({ lang, isActive = true, onRefreshLibrary, onNotify }) => {
   const [roots, setRoots] = useState<{ name: string; path: string; kind: string }[]>([]);
   const [currentPath, setCurrentPath] = useState<string>('');
   const [pathInput, setPathInput] = useState<string>('');
@@ -139,6 +140,18 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
 
   const shiftAnchorRef = useRef<string | null>(null);
   const navSeqRef = useRef(0);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+  const savedScrollTopRef = useRef(0);
+
+  useEffect(() => {
+    if (!isActive) return;
+    const saved = savedScrollTopRef.current;
+    if (saved <= 0) return;
+    const raf = requestAnimationFrame(() => {
+      if (canvasRef.current) canvasRef.current.scrollTop = saved;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [isActive]);
 
   const handleFileClick = (f: FsEntry, e: React.MouseEvent) => {
     setSelected(f);
@@ -166,8 +179,8 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // 双栏模式或弹窗/右键菜单打开时，单栏全局快捷键整体让位，杜绝幽灵误删
-      if (dualPane || renameTarget || batchRenameEntries || transferModal || ctxMenu) return;
+      // 非当前活跃页签、双栏模式或弹窗/右键菜单打开时，单栏全局快捷键整体让位
+      if (!isActive || dualPane || renameTarget || batchRenameEntries || transferModal || ctxMenu) return;
       const el = e.target as HTMLElement | null;
       const tag = el?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
@@ -245,7 +258,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selected, selectedPaths, visibleFiles, currentPath, dualPane, renameTarget, batchRenameEntries, transferModal, ctxMenu]);
+  }, [isActive, selected, selectedPaths, visibleFiles, currentPath, dualPane, renameTarget, batchRenameEntries, transferModal, ctxMenu]);
 
   const openFileCtx = (f: FsEntry, e: React.MouseEvent) => {
     e.preventDefault();
@@ -898,7 +911,14 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
             </table>
           </div>
         ) : (
-          <div className="dam-canvas" onContextMenu={openBgCtx}>
+          <div
+            ref={canvasRef}
+            className="dam-canvas"
+            onContextMenu={openBgCtx}
+            onScroll={(e) => {
+              if (isActive) savedScrollTopRef.current = e.currentTarget.scrollTop;
+            }}
+          >
             <div style={{ fontSize: 11.5, color: 'var(--text-dim)', marginBottom: 10 }}>
               {loading ? '读取中...' : `${visibleFolders.length} ${t(lang, 'folders_count')} · ${visibleFiles.length} ${t(lang, 'files_count')}`}
               {selectedPaths.length > 1 && ` · 已多选 ${selectedPaths.length} 项`}

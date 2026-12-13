@@ -72,6 +72,8 @@ interface Props {
   characters: CharacterItem[];
   selectedCharId?: number | null;
   onSelectCharId?: (id: number | null) => void;
+  isActive?: boolean;
+  lastFocusAssetId?: number | null;
   onOpenLineage: (assetId: number, compareId?: number, navIds?: number[]) => void;
   onRefresh?: () => Promise<void> | void;
   refreshing?: boolean;
@@ -82,6 +84,8 @@ export const RosterView: React.FC<Props> = ({
   characters,
   selectedCharId,
   onSelectCharId,
+  isActive = true,
+  lastFocusAssetId = null,
   onOpenLineage,
   onRefresh,
   refreshing = false,
@@ -120,6 +124,8 @@ export const RosterView: React.FC<Props> = ({
   const [tileSize, setTileSizeState] = useState<number>(readTileSize);
   const [canvasWidth, setCanvasWidth] = useState<number>(1000);
   const canvasRef = useRef<HTMLDivElement | null>(null);
+  const scrollMapRef = useRef<Record<string, number>>({});
+  const prevActiveRef = useRef<boolean>(isActive);
 
   const setLayoutMode = (next: 'masonry' | 'grid') => {
     setLayoutModeState(next);
@@ -204,6 +210,33 @@ export const RosterView: React.FC<Props> = ({
 
   // World / Series view state
   const [viewMode, setViewMode] = useState<'characters' | 'worlds'>('characters');
+  const scrollKey = selected ? `char:${selected.id}` : `list:${viewMode}`;
+
+  const handleCanvasScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    if (!isActive) return;
+    scrollMapRef.current[scrollKey] = e.currentTarget.scrollTop;
+  };
+
+  useEffect(() => {
+    const justReturned = !prevActiveRef.current && isActive;
+    prevActiveRef.current = isActive;
+    if (!isActive) return;
+    const saved = scrollMapRef.current[scrollKey];
+    const raf = requestAnimationFrame(() => {
+      const el = canvasRef.current;
+      if (!el) return;
+      if (typeof saved === 'number' && saved > 0) {
+        el.scrollTop = saved;
+      }
+      if (justReturned && selected && lastFocusAssetId) {
+        const card = el.querySelector(`[data-asset-id="${lastFocusAssetId}"]`) as HTMLElement | null;
+        if (card) {
+          card.scrollIntoView({ block: 'nearest' });
+        }
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [isActive, scrollKey, lastFocusAssetId]);
   const [worlds, setWorlds] = useState<WorldSummary[]>([]);
   const [activeWorldId, setActiveWorldId] = useState<number | null>(null);
   const [showNewWorld, setShowNewWorld] = useState(false);
@@ -529,7 +562,7 @@ export const RosterView: React.FC<Props> = ({
   };
 
   useEffect(() => {
-    if (!selected || showAttachModal || renameTarget || batchRenameAssets || transferModal || ctxMenu) return;
+    if (!isActive || !selected || showAttachModal || renameTarget || batchRenameAssets || transferModal || ctxMenu) return;
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement | null;
       const tag = el?.tagName;
@@ -590,6 +623,7 @@ export const RosterView: React.FC<Props> = ({
     ctxMenu,
     checkedIds,
     orderedGalleryAssets,
+    isActive,
   ]);
 
   if (selected) {
@@ -775,6 +809,7 @@ export const RosterView: React.FC<Props> = ({
           ref={canvasRef}
           className="scroll-area"
           style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 14 }}
+          onScroll={handleCanvasScroll}
           onClick={() => showMoreMenu && setShowMoreMenu(false)}
         >
           {/* Minimal Top Header */}
@@ -1087,6 +1122,7 @@ export const RosterView: React.FC<Props> = ({
               return (
                 <div
                   key={a.id}
+                  data-asset-id={a.id}
                   className={`dam-tile ${isChecked ? 'checked' : ''}`}
                   onClick={(e) => handleGalleryCardClick(a, e)}
                   onContextMenu={(e) => handleAssetContextMenu(a, e)}
@@ -1154,6 +1190,7 @@ export const RosterView: React.FC<Props> = ({
                 return (
                   <div
                     key={a.id}
+                    data-asset-id={a.id}
                     className={`dam-tile ${isChecked ? 'checked' : ''}`}
                     onClick={(e) => handleGalleryCardClick(a, e)}
                     onContextMenu={(e) => handleAssetContextMenu(a, e)}
@@ -1363,7 +1400,12 @@ export const RosterView: React.FC<Props> = ({
   return (
     <div style={{ display: 'flex', flex: 1, width: '100%', minWidth: 0, height: '100%', minHeight: 0, overflow: 'hidden' }}>
       {renderSidebar()}
-      <div ref={canvasRef} className="scroll-area" style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div
+        ref={canvasRef}
+        className="scroll-area"
+        onScroll={handleCanvasScroll}
+        style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 14 }}
+      >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             {renderExpandBtn()}

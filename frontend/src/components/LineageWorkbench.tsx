@@ -2,11 +2,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowLeftRight,
+  BookOpen,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Columns,
   Copy,
+  FileText,
   FolderPlus,
   Image as ImageIcon,
   Link2,
@@ -23,7 +25,7 @@ import { api } from '../api';
 import { notifyAssetsChanged } from '../dragdrop';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu';
 import { ProcessAttachModal } from './ProcessAttachModal';
-import type { AssetDetail, AssetItem, LineageGraph, TagItem } from '../types';
+import type { AssetDetail, AssetItem, AssetTopicDetail, LineageGraph, TagItem } from '../types';
 
 const COMPARE_STORAGE_KEY = 'studio.lineage.compareEnabled';
 
@@ -104,6 +106,8 @@ export const LineageWorkbench: React.FC<Props> = ({
 }) => {
   const [graph, setGraph] = useState<LineageGraph | null>(null);
   const [detail, setDetail] = useState<AssetDetail | null>(null);
+  const [assetTopics, setAssetTopics] = useState<AssetTopicDetail[]>([]);
+  const loadSeqRef = useRef(0);
 
   const [leftId, setLeftId] = useState<number | null>(null);
   const [rightId, setRightId] = useState<number | null>(null);
@@ -160,12 +164,18 @@ export const LineageWorkbench: React.FC<Props> = ({
     }
   };
 
+  const topicNavIds =
+    assetTopics.length > 0 && assetTopics[0].entries.length > 1
+      ? assetTopics[0].entries.map((e) => e.asset_id)
+      : [];
   const navList =
     navAssetIds && navAssetIds.length > 1
       ? navAssetIds
-      : graph?.nodes && graph.nodes.length > 1
-        ? graph.nodes.map((n) => n.id)
-        : [];
+      : topicNavIds.length > 1
+        ? topicNavIds
+        : graph?.nodes && graph.nodes.length > 1
+          ? graph.nodes.map((n) => n.id)
+          : [];
   const curNavIdx = focusAssetId !== null ? navList.indexOf(focusAssetId) : -1;
   const prevAssetId = curNavIdx > 0 ? navList[curNavIdx - 1] : null;
   const nextAssetId = curNavIdx >= 0 && curNavIdx < navList.length - 1 ? navList[curNavIdx + 1] : null;
@@ -215,10 +225,17 @@ export const LineageWorkbench: React.FC<Props> = ({
   }, []);
 
   const loadAll = async (id: number) => {
+    const seq = ++loadSeqRef.current;
     try {
-      const [g, d] = await Promise.all([api.getLineage(id), api.getAssetDetail(id)]);
+      const [g, d, topics] = await Promise.all([
+        api.getLineage(id),
+        api.getAssetDetail(id),
+        api.getAssetTopics(id).catch(() => [] as AssetTopicDetail[]),
+      ]);
+      if (seq !== loadSeqRef.current) return;
       setGraph(g);
       setDetail(d);
+      setAssetTopics(topics);
       setRightId(id);
 
       if (initialCompareId && initialCompareId !== id) {
@@ -230,10 +247,16 @@ export const LineageWorkbench: React.FC<Props> = ({
       } else if (d.stack_siblings.length > 1) {
         const other = d.stack_siblings.find((s) => s.id !== id);
         setLeftId(other ? other.id : id);
+      } else if (topics.length > 0 && topics[0].entries.length > 1) {
+        const entries = topics[0].entries;
+        const curIdx = entries.findIndex((e) => e.asset_id === id);
+        const prevEntry = curIdx > 0 ? entries[curIdx - 1] : entries.find((e) => e.asset_id !== id);
+        setLeftId(prevEntry ? prevEntry.asset_id : id);
       } else {
         setLeftId(id);
       }
     } catch (e: any) {
+      if (seq !== loadSeqRef.current) return;
       onNotify(`加载演进树失败: ${e.message}`);
     }
   };
@@ -245,6 +268,44 @@ export const LineageWorkbench: React.FC<Props> = ({
   }, [focusAssetId]);
 
   const nodeMap = new Map<number, AssetItem>();
+  for (const tp of assetTopics) {
+    for (const ent of tp.entries) {
+      if (!nodeMap.has(ent.asset_id)) {
+        nodeMap.set(ent.asset_id, {
+          id: ent.asset_id,
+          sha256: ent.sha256 || '',
+          primary_path: ent.primary_path || '',
+          filename: ent.filename,
+          folder_name: '',
+          width: ent.width || 0,
+          height: ent.height || 0,
+          aspect_ratio: '',
+          file_size: 0,
+          media_kind: 'image',
+          asset_type: 'wallpaper',
+          style_line: '',
+          engine: '',
+          status: 'active',
+          rating: 0,
+          stack_key: '',
+          version_num: ent.version_num,
+          stack_count: tp.entries.length,
+          iteration_note: ent.note || '',
+          dominant_colors: [],
+          thumb_url: ent.thumb_url,
+          raw_url: ent.raw_url,
+          alias_count: 1,
+          has_prompt: false,
+          characters: [],
+          tags: [],
+          ai_tags: [],
+          collection_ids: [],
+          created_at: ent.created_at || ent.added_at || '',
+          reviewed: 0,
+        });
+      }
+    }
+  }
   if (graph) {
     for (const n of graph.nodes) nodeMap.set(n.id, n);
   }
@@ -742,9 +803,194 @@ export const LineageWorkbench: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Right Inspector (collapsible, unified tag-group focused) */}
+      {/* Right Inspector (collapsible, topics + unified tag-group focused) */}
       {inspectorOpen && (
       <aside className="inspector-pane">
+        {/* 所属题材与 V1→Vn 演进模块 */}
+        <div className="section-box" style={{ gap: 8 }}>
+          <div className="section-label">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <BookOpen size={13} style={{ color: 'var(--accent)' }} />
+              所属题材与演进（{assetTopics.length}）
+            </span>
+          </div>
+          {assetTopics.length === 0 ? (
+            <div style={{ fontSize: 11.5, color: 'var(--text-dim)', lineHeight: 1.5 }}>
+              暂未归入题材（可在角色图鉴右侧「题材」面板归类，或由 AI 对话通过 oc-studio 归档）
+            </div>
+          ) : (
+            assetTopics.map((topic) => (
+              <div
+                key={topic.id}
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  padding: 8,
+                  borderRadius: 8,
+                  background: 'var(--bg)',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 6 }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--text)', lineHeight: 1.35 }}>
+                      {topic.name}
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>
+                      共 {topic.entries.length} 版演进记录
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ flexShrink: 0, padding: '3px 7px', fontSize: 11 }}
+                    onClick={() => window.open(`/api/topics/${topic.id}/export-report`, '_blank', 'noopener')}
+                    title="打开可打印/另存为 PDF 的 V1→Vn 原创证明报告"
+                  >
+                    <FileText size={11} /> 导出证明
+                  </button>
+                </div>
+
+                {topic.description && (
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: 'var(--text-muted)',
+                      lineHeight: 1.45,
+                      padding: '5px 7px',
+                      borderRadius: 6,
+                      background: 'rgba(255,255,255,0.03)',
+                      border: '1px solid rgba(255,255,255,0.05)',
+                    }}
+                  >
+                    {topic.description}
+                  </div>
+                )}
+
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 5,
+                    maxHeight: 340,
+                    overflowY: 'auto',
+                    paddingRight: 2,
+                  }}
+                >
+                  {topic.entries.map((entry) => {
+                    const isCurrent = entry.asset_id === detail.asset.id;
+                    const isCompareLeft = compareEnabled && leftId === entry.asset_id && !isCurrent;
+                    return (
+                      <div
+                        key={entry.asset_id}
+                        onClick={() => {
+                          if (!isCurrent) goNav(entry.asset_id);
+                        }}
+                        style={{
+                          display: 'flex',
+                          gap: 8,
+                          padding: 6,
+                          borderRadius: 6,
+                          cursor: isCurrent ? 'default' : 'pointer',
+                          border: `1px solid ${
+                            isCurrent
+                              ? 'var(--accent)'
+                              : isCompareLeft
+                                ? 'rgba(167, 139, 250, 0.7)'
+                                : 'var(--border)'
+                          }`,
+                          background: isCurrent
+                            ? 'rgba(103, 232, 249, 0.10)'
+                            : isCompareLeft
+                              ? 'rgba(167, 139, 250, 0.10)'
+                              : 'rgba(255, 255, 255, 0.02)',
+                        }}
+                        title={isCurrent ? '当前正在查看的版本' : `点击切换到 V${entry.version_num}`}
+                      >
+                        <img
+                          src={entry.thumb_url}
+                          alt={entry.filename}
+                          style={{
+                            width: 46,
+                            height: 36,
+                            objectFit: 'cover',
+                            borderRadius: 4,
+                            flexShrink: 0,
+                            background: '#0b0e14',
+                          }}
+                        />
+                        <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 700,
+                                padding: '1px 5px',
+                                borderRadius: 4,
+                                background: isCurrent ? 'var(--accent)' : 'rgba(103, 232, 249, 0.16)',
+                                color: isCurrent ? '#071018' : 'var(--accent)',
+                                flexShrink: 0,
+                              }}
+                            >
+                              V{entry.version_num}
+                            </span>
+                            {isCurrent && (
+                              <span style={{ fontSize: 10, color: 'var(--accent)', fontWeight: 600, flexShrink: 0 }}>
+                                当前
+                              </span>
+                            )}
+                            <span
+                              style={{
+                                fontSize: 11,
+                                color: 'var(--text-muted)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                                flex: 1,
+                              }}
+                            >
+                              {entry.filename}
+                            </span>
+                            {!isCurrent && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                style={{ padding: '1px 6px', fontSize: 10.5, flexShrink: 0 }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setLeftId(entry.asset_id);
+                                  setRightId(detail.asset.id);
+                                  toggleCompareEnabled(true);
+                                }}
+                                title={`将 V${entry.version_num} 与当前图并排/滑块对比`}
+                              >
+                                对比
+                              </button>
+                            )}
+                          </div>
+                          {entry.note && (
+                            <div
+                              style={{
+                                fontSize: 11.5,
+                                color: isCurrent ? 'var(--text)' : 'var(--text-muted)',
+                                lineHeight: 1.4,
+                                wordBreak: 'break-word',
+                              }}
+                            >
+                              {entry.note}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
         {/* Clean Tag-Group Tagger */}
         <div className="section-box" style={{ gap: 10 }}>
           <div className="section-label">

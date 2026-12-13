@@ -29,6 +29,7 @@ import type {
   ReconcileReport,
   TopicItem,
   TopicAssetEntry,
+  AssetTopicDetail,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -71,6 +72,8 @@ export const api = {
     request<{ ok: boolean }>(`/api/topics/${topicId}`, { method: 'DELETE' }),
   getTopicAssets: (topicId: number) =>
     request<TopicAssetEntry[]>(`/api/topics/${topicId}/assets`),
+  getAssetTopics: (assetId: number) =>
+    request<AssetTopicDetail[]>(`/api/assets/${assetId}/topics`),
   addTopicAssets: (topicId: number, asset_ids: number[]) =>
     request<{ ok: boolean; added: number }>(`/api/topics/${topicId}/assets`, {
       method: 'POST',

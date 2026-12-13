@@ -522,3 +522,13 @@ export interface TopicAssetEntry {
   sha256: string;
   created_at: string;
 }
+
+export interface AssetTopicDetail {
+  id: number;
+  character_id: number;
+  name: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+  entries: TopicAssetEntry[];
+}

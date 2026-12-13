@@ -264,6 +264,85 @@ async fn api_delete_topic(AxumPath(id): AxumPath<i64>) -> Response {
     }
 }
 
+async fn api_asset_topics(AxumPath(asset_id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
+        let conn = open_conn()?;
+        let mut t_stmt = conn.prepare(
+            r#"
+            SELECT t.id, t.character_id, t.name, t.description, t.created_at, t.updated_at
+            FROM topic_assets ta
+            JOIN topics t ON t.id = ta.topic_id
+            WHERE ta.asset_id = ?1
+            ORDER BY t.updated_at DESC, t.id DESC
+            "#,
+        )?;
+        let mut t_rows = t_stmt.query([asset_id])?;
+        let mut topic_list: Vec<(i64, i64, String, String, String, String)> = Vec::new();
+        while let Some(r) = t_rows.next()? {
+            topic_list.push((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ));
+        }
+
+        let mut e_stmt = conn.prepare(
+            r#"
+            SELECT ta.asset_id, ta.version_num, ta.note, ta.added_at,
+                   a.filename, a.primary_path, a.thumb_rel, a.width, a.height,
+                   COALESCE(a.sha256, ''), COALESCE(a.created_at, '')
+            FROM topic_assets ta
+            JOIN assets a ON a.id = ta.asset_id
+            WHERE ta.topic_id = ?1 AND a.is_removed = 0 AND a.on_disk = 1
+            ORDER BY ta.version_num ASC, ta.added_at ASC, ta.asset_id ASC
+            "#,
+        )?;
+
+        let mut out = Vec::new();
+        for (tid, cid, name, desc, created_at, updated_at) in topic_list {
+            let mut e_rows = e_stmt.query([tid])?;
+            let mut entries = Vec::new();
+            while let Some(er) = e_rows.next()? {
+                let aid: i64 = er.get(0)?;
+                let thumb_rel: String = er.get::<_, Option<String>>(6)?.unwrap_or_default();
+                entries.push(json!({
+                    "asset_id": aid,
+                    "version_num": er.get::<_, i64>(1)?,
+                    "note": er.get::<_, String>(2)?,
+                    "added_at": er.get::<_, String>(3)?,
+                    "filename": er.get::<_, String>(4)?,
+                    "primary_path": er.get::<_, String>(5)?,
+                    "thumb_url": if thumb_rel.is_empty() { format!("/media/raw/{}", aid) } else { format!("/media/thumb/{}", thumb_rel) },
+                    "raw_url": format!("/media/raw/{}", aid),
+                    "width": er.get::<_, i64>(7)?,
+                    "height": er.get::<_, i64>(8)?,
+                    "sha256": er.get::<_, String>(9)?,
+                    "created_at": er.get::<_, String>(10)?,
+                }));
+            }
+            out.push(json!({
+                "id": tid,
+                "character_id": cid,
+                "name": name,
+                "description": desc,
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "entries": entries,
+            }));
+        }
+        Ok(out)
+    })
+    .await
+    {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 async fn api_list_topic_assets(AxumPath(topic_id): AxumPath<i64>) -> Response {
     match tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
         let conn = open_conn()?;
@@ -733,14 +812,14 @@ async fn api_agent_ingest_topic(Json(body): Json<AgentIngestTopicBody>) -> Respo
                 if !ptxt.is_empty() {
                     let exists: Option<i64> = conn
                         .query_row(
-                            "SELECT id FROM prompts WHERE asset_id = ?1 AND prompt_text = ?2 LIMIT 1",
+                            "SELECT id FROM prompt_records WHERE asset_id = ?1 AND prompt_text = ?2 LIMIT 1",
                             params![aid, ptxt],
                             |r| r.get(0),
                         )
                         .ok();
                     if exists.is_none() {
                         conn.execute(
-                            "INSERT INTO prompts (asset_id, prompt_text, negative_prompt, model_name, seed, source_doc, created_at) VALUES (?1, ?2, '', 'ai-agent', '', 'agent-ingest', ?3)",
+                            "INSERT INTO prompt_records (asset_id, prompt_text, negative_prompt, model_name, seed, params_json, source_doc, created_at) VALUES (?1, ?2, '', 'ai-agent', '', '{}', 'agent-ingest', ?3)",
                             params![aid, ptxt, now],
                         )?;
                     }
@@ -798,13 +877,9 @@ async fn api_agent_ingest_topic(Json(body): Json<AgentIngestTopicBody>) -> Respo
             let cp = PathBuf::from(cover_path.trim());
             if cp.exists() {
                 if let Ok(cover_aid) = oc_asset_studio::scanner::ensure_single_file_indexed(&cp) {
-                    let canon_str = std::fs::canonicalize(&cp)
-                        .unwrap_or(cp)
-                        .to_string_lossy()
-                        .to_string();
                     conn.execute(
-                        "UPDATE characters SET canonical_asset_id = ?1, canonical_path = ?2 WHERE id = ?3",
-                        params![cover_aid, canon_str, cid],
+                        "UPDATE characters SET canonical_asset_id = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![cover_aid, now, cid],
                     )?;
                 }
             }
@@ -3360,6 +3435,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/assets/{id}/safe-remove", post(api_safe_remove))
         .route("/api/assets/{id}/reveal", post(api_reveal_in_finder))
         .route("/api/assets/{id}/copy-image", post(api_copy_asset_image))
+        .route("/api/assets/{id}/topics", get(api_asset_topics))
         .route("/api/agent/providers", get(api_list_agent_providers))
         .route("/api/agent/providers", post(api_save_agent_provider))
         .route("/api/agent/providers/{id}", delete(api_delete_agent_provider))

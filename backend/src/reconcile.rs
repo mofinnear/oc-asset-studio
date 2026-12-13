@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::db::{init_db, open_conn};
 use crate::models::ReconcileReport;
+use crate::scanner::sha256_file;
 
 /// 手动点「核对磁盘」时的最长等待时间。超过就整轮放弃，不写任何数据。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -174,15 +175,27 @@ struct Plan {
 /// 只读地算出一轮对账的改动计划。这期间不写库。
 fn compute_plan() -> Result<Plan> {
     let conn = open_conn()?;
+    compute_plan_with_conn(&conn)
+}
 
-    // 读素材：(id, primary_path, 当前 on_disk)
-    let mut assets: Vec<(i64, String, i64)> = Vec::new();
+fn compute_plan_with_conn(conn: &rusqlite::Connection) -> Result<Plan> {
+    // 读素材：(id, primary_path, sha256, 当前 on_disk, is_removed)
+    let mut assets: Vec<(i64, String, String, i64, i64)> = Vec::new();
     {
-        let mut stmt = conn
-            .prepare("SELECT id, COALESCE(primary_path, ''), COALESCE(on_disk, 1) FROM assets")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, COALESCE(primary_path, ''), COALESCE(sha256, ''), COALESCE(on_disk, 1), COALESCE(is_removed, 0) FROM assets",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            assets.push((row.get(0)?, row.get(1)?, row.get(2)?));
+            assets.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?));
+        }
+    }
+
+    // 统计同一 primary_path 下存在多少条未移除资产（用于检测原地覆写留下的多哈希幽灵行）
+    let mut primary_path_counts: HashMap<String, usize> = HashMap::new();
+    for (_, primary_path, _, _, is_removed) in &assets {
+        if *is_removed == 0 && !primary_path.is_empty() {
+            *primary_path_counts.entry(primary_path.clone()).or_insert(0) += 1;
         }
     }
 
@@ -198,7 +211,9 @@ fn compute_plan() -> Result<Plan> {
     }
 
     let mut alias_by_asset: HashMap<i64, Vec<(i64, String, i64)>> = HashMap::new();
+    let mut alias_owner_by_path: HashMap<String, i64> = HashMap::new();
     for (alias_id, asset_id, path, exists) in aliases {
+        alias_owner_by_path.insert(path.clone(), asset_id);
         alias_by_asset
             .entry(asset_id)
             .or_default()
@@ -206,6 +221,14 @@ fn compute_plan() -> Result<Plan> {
     }
 
     let mut prober = Prober::new();
+    let mut disk_sha256_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut get_disk_sha256 = |path: &str| -> Option<String> {
+        disk_sha256_cache
+            .entry(path.to_string())
+            .or_insert_with(|| sha256_file(Path::new(path)).ok())
+            .clone()
+    };
+
     let mut asset_updates: Vec<(i64, i64)> = Vec::new();
     let mut alias_updates: Vec<(i64, i64)> = Vec::new();
     let mut hidden = 0i64;
@@ -214,7 +237,7 @@ fn compute_plan() -> Result<Plan> {
     let mut aliases_marked_present = 0i64;
     let scanned_assets = assets.len() as i64;
 
-    for (asset_id, primary_path, cur_on_disk) in assets {
+    for (asset_id, primary_path, asset_sha256, cur_on_disk, _) in assets {
         let mut any_alive = false;
         let mut any_unknown = false;
 
@@ -222,10 +245,21 @@ fn compute_plan() -> Result<Plan> {
             for (alias_id, path, cur_exists) in list {
                 match prober.probe(path) {
                     PathState::Alive => {
-                        any_alive = true;
-                        if *cur_exists != 1 {
-                            alias_updates.push((*alias_id, 1));
-                            aliases_marked_present += 1;
+                        let collided = primary_path_counts.get(path).copied().unwrap_or(0) > 1;
+                        let hash_stale = collided
+                            && !asset_sha256.is_empty()
+                            && matches!(get_disk_sha256(path).as_deref(), Some(h) if h != asset_sha256.as_str());
+                        if hash_stale {
+                            if *cur_exists != 0 {
+                                alias_updates.push((*alias_id, 0));
+                                aliases_marked_missing += 1;
+                            }
+                        } else {
+                            any_alive = true;
+                            if *cur_exists != 1 {
+                                alias_updates.push((*alias_id, 1));
+                                aliases_marked_present += 1;
+                            }
                         }
                     }
                     PathState::Missing => {
@@ -242,11 +276,29 @@ fn compute_plan() -> Result<Plan> {
         }
 
         // 副本全不在时，再看主路径本身：
-        // 有些素材的主路径文件还在（路径被另一条同内容的素材占用了别名行），
-        // 这种一律按「还在」处理，宁可多显示也不误藏。
+        // 若该主路径上有多条不同 sha256 的记录、或别名行已归属另一条资产，则必须校验磁盘真实 sha256，
+        // 只保留与当前磁盘文件哈希一致的记录，隐藏原地覆写留下的陈旧幽灵行。
         if !any_alive && !primary_path.is_empty() {
             match prober.probe(&primary_path) {
-                PathState::Alive => any_alive = true,
+                PathState::Alive => {
+                    let multi_at_path = primary_path_counts.get(&primary_path).copied().unwrap_or(0) > 1;
+                    let owned_by_other = alias_owner_by_path
+                        .get(&primary_path)
+                        .map(|owner| *owner != asset_id)
+                        .unwrap_or(false);
+                    if (multi_at_path || owned_by_other) && !asset_sha256.is_empty() {
+                        match get_disk_sha256(&primary_path) {
+                            Some(disk_hash) => {
+                                if disk_hash == asset_sha256 {
+                                    any_alive = true;
+                                }
+                            }
+                            None => any_unknown = true,
+                        }
+                    } else {
+                        any_alive = true;
+                    }
+                }
                 PathState::Missing => {}
                 PathState::Unknown => any_unknown = true,
             }
@@ -401,4 +453,82 @@ pub fn spawn_startup_reconcile() {
             Err(e) => eprintln!("[reconcile] 启动对账未完成：{}", e),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn test_reconcile_hides_stale_hashes_for_overwritten_primary_path() -> Result<()> {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "oc-reconcile-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir)?;
+        let img_path = tmp_dir.join("sheet.png");
+        let backup_path = tmp_dir.join("sheet-v1-copy.png");
+        std::fs::write(&img_path, b"version-3-content")?;
+        std::fs::write(&backup_path, b"version-1-content")?;
+
+        let img_str = img_path.to_string_lossy().to_string();
+        let backup_str = backup_path.to_string_lossy().to_string();
+        let h_v3 = sha256_file(&img_path)?;
+        let h_v1 = sha256_file(&backup_path)?;
+        let h_v2 = "2222222222222222222222222222222222222222222222222222222222222222".to_string();
+
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE assets (
+                id INTEGER PRIMARY KEY,
+                primary_path TEXT,
+                sha256 TEXT,
+                on_disk INTEGER DEFAULT 1,
+                is_removed INTEGER DEFAULT 0
+            );
+            CREATE TABLE asset_aliases (
+                id INTEGER PRIMARY KEY,
+                asset_id INTEGER,
+                file_path TEXT UNIQUE,
+                exists_on_disk INTEGER DEFAULT 1
+            );
+            "#,
+        )?;
+
+        // 3 rows sharing the exact same primary_path:
+        // id=1 (v1): has another alive alias at backup_path -> MUST stay on_disk=1
+        // id=2 (v2): no other alias, stale hash -> MUST be hidden (on_disk=0)
+        // id=3 (v3): matches current disk sha256, owns alias at img_path -> MUST stay on_disk=1
+        conn.execute(
+            "INSERT INTO assets (id, primary_path, sha256, on_disk, is_removed) VALUES (1, ?1, ?2, 1, 0)",
+            rusqlite::params![img_str, h_v1],
+        )?;
+        conn.execute(
+            "INSERT INTO assets (id, primary_path, sha256, on_disk, is_removed) VALUES (2, ?1, ?2, 1, 0)",
+            rusqlite::params![img_str, h_v2],
+        )?;
+        conn.execute(
+            "INSERT INTO assets (id, primary_path, sha256, on_disk, is_removed) VALUES (3, ?1, ?2, 1, 0)",
+            rusqlite::params![img_str, h_v3],
+        )?;
+        conn.execute(
+            "INSERT INTO asset_aliases (id, asset_id, file_path, exists_on_disk) VALUES (10, 1, ?1, 1)",
+            rusqlite::params![backup_str],
+        )?;
+        conn.execute(
+            "INSERT INTO asset_aliases (id, asset_id, file_path, exists_on_disk) VALUES (11, 3, ?1, 1)",
+            rusqlite::params![img_str],
+        )?;
+
+        let plan = compute_plan_with_conn(&conn)?;
+        assert_eq!(plan.hidden, 1, "only stale v2 without other aliases should be hidden");
+        assert_eq!(plan.asset_updates, vec![(2, 0)]);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
 }

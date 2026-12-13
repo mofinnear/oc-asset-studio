@@ -68,7 +68,7 @@ fn aspect_ratio_label(w: u32, h: u32) -> String {
     format!("{}:{}", w / g, h / g)
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 256 * 1024];
@@ -939,59 +939,171 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
                     params![file_str, filename, now, aid],
                 )?;
             }
+            // 若该路径原本被另一条旧哈希记录当作主路径占用，且旧记录已无其他存活副本，则自动隐藏旧幽灵行
+            tx.execute(
+                r#"
+                UPDATE assets
+                SET on_disk = 0, updated_at = ?3
+                WHERE primary_path = ?1
+                  AND id != ?2
+                  AND on_disk = 1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM asset_aliases aa
+                      WHERE aa.asset_id = assets.id
+                        AND aa.exists_on_disk = 1
+                        AND aa.file_path != ?1
+                  )
+                "#,
+                params![file_str, aid, now],
+            )?;
             dedup_aliases += 1;
             aid
         } else {
-            let asset_type = infer_asset_type(&item.path);
-            let style_line = infer_style_line(&item.path);
-            let engine = infer_engine(&item.path);
-            // 文档不进版本栈：stack_key 留空，避免与同名媒体串成版本链
-            let (stack_key, version_num) = if item.media_kind == "document" {
-                (String::new(), 1)
-            } else {
-                infer_version_and_stack(&item.path, &asset_type, &matched_slugs)
-            };
-            let status = if is_final_hint { "final" } else { "draft" };
-            let colors_json = serde_json::to_string(&item.colors)?;
+            // 原地覆写检测：若库中已有相同 primary_path 的存活资产（新 sha256 不存在），
+            // 检查该旧资产是否还有其他存活副本路径：
+            // - 若无其他存活副本：直接原地 UPDATE 保留原 asset_id、角色关联、标签、评分与谱系，杜绝重复幽灵卡片；
+            // - 若仍有其他存活副本：把旧资产的 primary_path 切到其存活副本路径，再为当前路径新插一条记录。
+            let same_path_old: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM assets WHERE primary_path = ?1 AND is_removed = 0 ORDER BY on_disk DESC, id DESC LIMIT 1",
+                    [&file_str],
+                    |r| r.get(0),
+                )
+                .ok();
 
-            tx.execute(
-                r#"
-                INSERT INTO assets (
-                    sha256, primary_path, filename, folder_name, width, height, aspect_ratio,
-                    file_size, media_kind, asset_type, style_line, engine, status, rating, stack_key,
-                    version_num, dominant_colors_json, thumb_rel, created_at, updated_at
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?15,?16,?17,?18,?19)
-                "#,
-                params![
-                    item.digest,
-                    file_str,
-                    filename,
-                    folder_name,
-                    item.width as i64,
-                    item.height as i64,
-                    aspect_ratio_label(item.width, item.height),
-                    item.file_size,
-                    item.media_kind,
-                    asset_type,
-                    style_line,
-                    engine,
-                    status,
-                    stack_key,
-                    version_num,
-                    colors_json,
-                    item.thumb_rel,
-                    item.mtime_iso,
-                    now
-                ],
-            )?;
-            let aid = tx.last_insert_rowid();
-            let _ = index_asset_color_buckets(&tx, aid, &item.colors);
-            tx.execute(
-                "INSERT INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at, mtime_secs, file_size) VALUES (?1,?2,?3,?4,1,?5,?6,?7) ON CONFLICT(file_path) DO UPDATE SET asset_id=excluded.asset_id, exists_on_disk=1, mtime_secs=excluded.mtime_secs, file_size=excluded.file_size",
-                params![aid, file_str, folder_name, is_archive, now, item.mtime_secs, item.file_size],
-            )?;
-            new_assets += 1;
-            aid
+            let mut updated_in_place_id: Option<i64> = None;
+            if let Some(old_id) = same_path_old {
+                let other_alive_path: Option<String> = tx
+                    .query_row(
+                        "SELECT file_path FROM asset_aliases WHERE asset_id = ?1 AND exists_on_disk = 1 AND file_path != ?2 LIMIT 1",
+                        params![old_id, file_str],
+                        |r| r.get(0),
+                    )
+                    .ok();
+
+                if let Some(alt_path) = other_alive_path {
+                    let alt_name = Path::new(&alt_path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| filename.clone());
+                    tx.execute(
+                        "UPDATE assets SET primary_path = ?1, filename = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![alt_path, alt_name, now, old_id],
+                    )?;
+                } else {
+                    let colors_json = serde_json::to_string(&item.colors)?;
+                    tx.execute(
+                        r#"
+                        UPDATE assets
+                        SET sha256 = ?1,
+                            filename = ?2,
+                            folder_name = ?3,
+                            width = ?4,
+                            height = ?5,
+                            aspect_ratio = ?6,
+                            file_size = ?7,
+                            media_kind = ?8,
+                            dominant_colors_json = ?9,
+                            thumb_rel = ?10,
+                            on_disk = 1,
+                            updated_at = ?11
+                        WHERE id = ?12
+                        "#,
+                        params![
+                            item.digest,
+                            filename,
+                            folder_name,
+                            item.width as i64,
+                            item.height as i64,
+                            aspect_ratio_label(item.width, item.height),
+                            item.file_size,
+                            item.media_kind,
+                            colors_json,
+                            item.thumb_rel,
+                            now,
+                            old_id
+                        ],
+                    )?;
+                    let _ = index_asset_color_buckets(&tx, old_id, &item.colors);
+                    tx.execute(
+                        "INSERT INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at, mtime_secs, file_size) VALUES (?1,?2,?3,?4,1,?5,?6,?7) ON CONFLICT(file_path) DO UPDATE SET asset_id=excluded.asset_id, exists_on_disk=1, mtime_secs=excluded.mtime_secs, file_size=excluded.file_size",
+                        params![old_id, file_str, folder_name, is_archive, now, item.mtime_secs, item.file_size],
+                    )?;
+                    // 若历史上已经积累了更早的同路径幽灵行且无其他存活副本，一并隐藏
+                    tx.execute(
+                        r#"
+                        UPDATE assets
+                        SET on_disk = 0, updated_at = ?3
+                        WHERE primary_path = ?1
+                          AND id != ?2
+                          AND on_disk = 1
+                          AND NOT EXISTS (
+                              SELECT 1 FROM asset_aliases aa
+                              WHERE aa.asset_id = assets.id
+                                AND aa.exists_on_disk = 1
+                                AND aa.file_path != ?1
+                          )
+                        "#,
+                        params![file_str, old_id, now],
+                    )?;
+                    updated_in_place_id = Some(old_id);
+                }
+            }
+
+            if let Some(aid) = updated_in_place_id {
+                aid
+            } else {
+                let asset_type = infer_asset_type(&item.path);
+                let style_line = infer_style_line(&item.path);
+                let engine = infer_engine(&item.path);
+                // 文档不进版本栈：stack_key 留空，避免与同名媒体串成版本链
+                let (stack_key, version_num) = if item.media_kind == "document" {
+                    (String::new(), 1)
+                } else {
+                    infer_version_and_stack(&item.path, &asset_type, &matched_slugs)
+                };
+                let status = if is_final_hint { "final" } else { "draft" };
+                let colors_json = serde_json::to_string(&item.colors)?;
+
+                tx.execute(
+                    r#"
+                    INSERT INTO assets (
+                        sha256, primary_path, filename, folder_name, width, height, aspect_ratio,
+                        file_size, media_kind, asset_type, style_line, engine, status, rating, stack_key,
+                        version_num, dominant_colors_json, thumb_rel, created_at, updated_at
+                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?15,?16,?17,?18,?19)
+                    "#,
+                    params![
+                        item.digest,
+                        file_str,
+                        filename,
+                        folder_name,
+                        item.width as i64,
+                        item.height as i64,
+                        aspect_ratio_label(item.width, item.height),
+                        item.file_size,
+                        item.media_kind,
+                        asset_type,
+                        style_line,
+                        engine,
+                        status,
+                        stack_key,
+                        version_num,
+                        colors_json,
+                        item.thumb_rel,
+                        item.mtime_iso,
+                        now
+                    ],
+                )?;
+                let aid = tx.last_insert_rowid();
+                let _ = index_asset_color_buckets(&tx, aid, &item.colors);
+                tx.execute(
+                    "INSERT INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at, mtime_secs, file_size) VALUES (?1,?2,?3,?4,1,?5,?6,?7) ON CONFLICT(file_path) DO UPDATE SET asset_id=excluded.asset_id, exists_on_disk=1, mtime_secs=excluded.mtime_secs, file_size=excluded.file_size",
+                    params![aid, file_str, folder_name, is_archive, now, item.mtime_secs, item.file_size],
+                )?;
+                new_assets += 1;
+                aid
+            }
         };
 
         path_to_asset_id.insert(file_str, asset_id);

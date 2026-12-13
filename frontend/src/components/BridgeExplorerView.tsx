@@ -355,6 +355,14 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, onRefreshLibrary, on
     });
   }, []);
 
+  useEffect(() => {
+    const onAssetsChanged = () => {
+      if (currentPath) void navigateTo(currentPath, false);
+    };
+    window.addEventListener('studio:assets-changed', onAssetsChanged);
+    return () => window.removeEventListener('studio:assets-changed', onAssetsChanged);
+  }, [currentPath]);
+
   const handleBack = () => {
     if (histIdx > 0) {
       const ni = histIdx - 1;

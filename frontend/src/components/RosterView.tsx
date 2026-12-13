@@ -14,6 +14,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   Users,
@@ -60,6 +61,8 @@ interface Props {
   selectedCharId?: number | null;
   onSelectCharId?: (id: number | null) => void;
   onOpenLineage: (assetId: number, compareId?: number) => void;
+  onRefresh?: () => Promise<void> | void;
+  refreshing?: boolean;
   onNotify: (msg: string) => void;
 }
 
@@ -68,6 +71,8 @@ export const RosterView: React.FC<Props> = ({
   selectedCharId,
   onSelectCharId,
   onOpenLineage,
+  onRefresh,
+  refreshing = false,
   onNotify,
 }) => {
   const [internalSelected, setInternalSelected] = useState<CharacterItem | null>(null);
@@ -126,6 +131,17 @@ export const RosterView: React.FC<Props> = ({
 
   const renderLayoutControls = () => (
     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+      {onRefresh && (
+        <button
+          className="icon-btn"
+          onClick={() => void onRefresh()}
+          disabled={refreshing}
+          title="刷新并扫描新放入的图片"
+          aria-label="刷新并扫描新放入的图片"
+        >
+          <RefreshCw size={14} className={refreshing ? 'spin' : undefined} />
+        </button>
+      )}
       <div className="segmented">
         <button
           className={layoutMode === 'masonry' ? 'active' : ''}
@@ -213,27 +229,35 @@ export const RosterView: React.FC<Props> = ({
       return;
     }
     let cancelled = false;
+    const fetchCharDetail = () => {
+      setLoadingAssets(true);
+      api
+        .getAssets({ character_id: selected.id, limit: 200 })
+        .then((res) => {
+          if (!cancelled) setCharAssets(res.items);
+        })
+        .catch((e) => {
+          if (!cancelled) onNotify(`加载角色资产失败: ${e.message}`);
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingAssets(false);
+        });
+      api
+        .getCharacterWorldContext(selected.id)
+        .then((ctx) => {
+          if (!cancelled) setCharWorldCtx(ctx);
+        })
+        .catch(() => {});
+    };
     setCharAssets([]);
-    setLoadingAssets(true);
-    api
-      .getAssets({ character_id: selected.id, limit: 200 })
-      .then((res) => {
-        if (!cancelled) setCharAssets(res.items);
-      })
-      .catch((e) => {
-        if (!cancelled) onNotify(`加载角色资产失败: ${e.message}`);
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingAssets(false);
-      });
-    api
-      .getCharacterWorldContext(selected.id)
-      .then((ctx) => {
-        if (!cancelled) setCharWorldCtx(ctx);
-      })
-      .catch(() => {});
+    fetchCharDetail();
+    const onAssetsChanged = () => {
+      if (!cancelled) fetchCharDetail();
+    };
+    window.addEventListener('studio:assets-changed', onAssetsChanged);
     return () => {
       cancelled = true;
+      window.removeEventListener('studio:assets-changed', onAssetsChanged);
     };
   }, [selected?.id]);
 

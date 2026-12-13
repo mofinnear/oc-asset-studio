@@ -41,7 +41,7 @@ const TOPBAR_KEYS = [
 const modTopbarKey = (slug: string) => `nav_mod_${slug}`;
 
 /** 默认显示「文件浏览 + 素材库 + 角色图鉴」，其余可按需在顶栏设置中开关 */
-const TOPBAR_DEFAULT_KEYS: string[] = ['nav_bridge', 'nav_library', 'nav_mod_anime_oc'];
+const TOPBAR_DEFAULT_KEYS: string[] = ['nav_bridge', 'nav_library', 'nav_mod_anime_oc', 'btn_refresh'];
 
 const TOPBAR_STORE_KEY = 'studio_topbar_items';
 
@@ -253,13 +253,15 @@ export default function App() {
   };
 
   const handleQuickScan = async () => {
+    if (scanning) return;
     setScanning(true);
     try {
       const st = await api.triggerScan();
-      notify(`扫描完成 (${st.elapsed_ms}ms)：${st.scanned_files} 文件`);
       await refreshCore();
+      notifyAssetsChanged();
+      notify(`刷新完成 (${st.elapsed_ms}ms)：已扫描 ${st.scanned_files} 个文件`);
     } catch (e: any) {
-      notify(`扫描失败: ${e.message}`);
+      notify(`刷新扫描失败: ${e.message}`);
     } finally {
       setScanning(false);
     }
@@ -511,16 +513,15 @@ export default function App() {
               {lang === 'zh-CN' ? '中' : lang === 'en' ? 'EN' : '日'}
             </button>
           )}
-          {showTop('btn_refresh') && (
-            <button
-              className="icon-btn"
-              onClick={handleQuickScan}
-              disabled={scanning}
-              title="增量扫描本地目录"
-            >
-              <RefreshCw size={14} />
-            </button>
-          )}
+          <button
+            className="icon-btn"
+            onClick={handleQuickScan}
+            disabled={scanning}
+            title="刷新并扫描新放入的图片"
+            aria-label="刷新并扫描新放入的图片"
+          >
+            <RefreshCw size={14} className={scanning ? 'spin' : undefined} />
+          </button>
 
           <button
             className={`icon-btn ${topbarOpen ? 'active' : ''}`}
@@ -686,6 +687,8 @@ export default function App() {
               selectedCharId={rosterCharId}
               onSelectCharId={setRosterCharId}
               onOpenLineage={openLineage}
+              onRefresh={handleQuickScan}
+              refreshing={scanning}
               onNotify={notify}
             />
           ) : activeTemplate.slug === 'scenes' ? (

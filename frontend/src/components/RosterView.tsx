@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Copy,
+  FolderInput,
   FolderPlus,
   GitBranch,
   Globe,
@@ -19,9 +21,18 @@ import {
   Search,
   Trash2,
   Users,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
+import { notifyAssetsChanged } from '../dragdrop';
 import type { AssetItem, CharacterItem, CharacterWorldContext, WorldSummary } from '../types';
+import {
+  BatchRenameModal,
+  ContextMenu,
+  FolderTransferModal,
+  RenameModal,
+  type ContextMenuItem,
+} from './ContextMenu';
 import { ProcessAttachModal } from './ProcessAttachModal';
 import { WorldDetailView } from './WorldDetailView';
 
@@ -201,6 +212,28 @@ export const RosterView: React.FC<Props> = ({
   const [wEnv, setWEnv] = useState('');
   const [wArt, setWArt] = useState('');
   const [showAttachModal, setShowAttachModal] = useState(false);
+  const [checkedIds, setCheckedIds] = useState<number[]>([]);
+  const shiftAnchorIdRef = useRef<number | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; asset: AssetItem } | null>(null);
+  const [renameTarget, setRenameTarget] = useState<AssetItem | null>(null);
+  const [batchRenameAssets, setBatchRenameAssets] = useState<AssetItem[] | null>(null);
+  const [transferModal, setTransferModal] = useState<{ mode: 'move' | 'copy'; assets: AssetItem[] } | null>(null);
+  const [quickDirs, setQuickDirs] = useState<{ label: string; path: string }[]>([]);
+
+  useEffect(() => {
+    api
+      .getFsRoots()
+      .then((roots) => {
+        setQuickDirs(roots.map((r) => ({ label: r.name, path: r.path })));
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    setCheckedIds([]);
+    shiftAnchorIdRef.current = null;
+    setCtxMenu(null);
+  }, [selected?.id]);
 
   useEffect(() => {
     const el = canvasRef.current;
@@ -448,13 +481,94 @@ export const RosterView: React.FC<Props> = ({
       ? characters[selectedCharIdx + 1]
       : null;
 
+  const uniqueAssets = useMemo(
+    () => Array.from(new Map(charAssets.map((a) => [a.id, a])).values()),
+    [charAssets]
+  );
+  const sheets = useMemo(
+    () => uniqueAssets.filter((a) => a.asset_type === 'sheet').sort((a, b) => a.version_num - b.version_num),
+    [uniqueAssets]
+  );
+  const scenes = useMemo(
+    () => uniqueAssets.filter((a) => a.asset_type !== 'sheet'),
+    [uniqueAssets]
+  );
+  const orderedGalleryAssets = useMemo(() => [...sheets, ...scenes], [sheets, scenes]);
+  const checkedIdSet = useMemo(() => new Set(checkedIds), [checkedIds]);
+
+  const reloadSelectedAssets = () => {
+    if (!selected) return;
+    api
+      .getAssets({ character_id: selected.id, limit: 200 })
+      .then((res) => setCharAssets(res.items))
+      .catch(() => {});
+    notifyAssetsChanged();
+  };
+
+  const handleStageDeleteAssets = async (targetAssets: AssetItem[]) => {
+    if (targetAssets.length === 0) return;
+    const ids = targetAssets.map((a) => a.id);
+    const label = targetAssets.length === 1 ? `「${targetAssets[0].filename}」` : `选中的 ${targetAssets.length} 张图片`;
+    if (
+      !window.confirm(
+        `确认将${label}安全移入回收站（待删除区）？\n（不会直接真删除，可在素材库「待删除审阅」一键还原）`
+      )
+    ) {
+      return;
+    }
+    try {
+      await api.stagePendingDelete(ids, '角色图鉴移入待删除区', 'user');
+      const removed = new Set(ids);
+      setCharAssets((prev) => prev.filter((a) => !removed.has(a.id)));
+      setCheckedIds((prev) => prev.filter((id) => !removed.has(id)));
+      notifyAssetsChanged();
+      onNotify(`已将 ${ids.length} 张图片安全移入待删除区`);
+    } catch (e: any) {
+      onNotify(`移入待删除区失败: ${e?.message || e}`);
+    }
+  };
+
   useEffect(() => {
-    if (!selected || showAttachModal) return;
+    if (!selected || showAttachModal || renameTarget || batchRenameAssets || transferModal || ctxMenu) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const el = e.target as HTMLElement | null;
       const tag = el?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
+        if (orderedGalleryAssets.length > 0) {
+          e.preventDefault();
+          setCheckedIds(orderedGalleryAssets.map((a) => a.id));
+        }
+        return;
+      }
+
+      if (e.key === 'Escape' && checkedIds.length > 0) {
+        e.preventDefault();
+        setCheckedIds([]);
+        return;
+      }
+
+      if (
+        checkedIds.length > 0 &&
+        (e.key === 'Delete' || (e.key === 'Backspace' && (e.metaKey || e.ctrlKey)))
+      ) {
+        e.preventDefault();
+        const targets = orderedGalleryAssets.filter((a) => checkedIdSet.has(a.id));
+        void handleStageDeleteAssets(targets);
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === 'F2' && checkedIds.length > 0) {
+        e.preventDefault();
+        const targets = orderedGalleryAssets.filter((a) => checkedIdSet.has(a.id));
+        if (targets.length === 1) setRenameTarget(targets[0]);
+        else if (targets.length > 1) setBatchRenameAssets(targets);
+        return;
+      }
+
       if (e.key === 'ArrowLeft' && prevChar) {
         e.preventDefault();
         setSelected(prevChar);
@@ -465,13 +579,20 @@ export const RosterView: React.FC<Props> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selected?.id, prevChar?.id, nextChar?.id, showAttachModal]);
+  }, [
+    selected?.id,
+    prevChar?.id,
+    nextChar?.id,
+    showAttachModal,
+    renameTarget,
+    batchRenameAssets,
+    transferModal,
+    ctxMenu,
+    checkedIds,
+    orderedGalleryAssets,
+  ]);
 
   if (selected) {
-    // Deduplicate by asset id so cards never appear twice
-    const uniqueAssets = Array.from(new Map(charAssets.map((a) => [a.id, a])).values());
-    const sheets = uniqueAssets.filter((a) => a.asset_type === 'sheet').sort((a, b) => a.version_num - b.version_num);
-    const scenes = uniqueAssets.filter((a) => a.asset_type !== 'sheet');
     const orderedAssetIds = Array.from(
       new Set([
         ...(selected.canonical_asset_id ? [selected.canonical_asset_id] : []),
@@ -479,6 +600,173 @@ export const RosterView: React.FC<Props> = ({
         ...scenes.map((a) => a.id),
       ])
     );
+    const canonicalAsset = selected.canonical_asset_id
+      ? uniqueAssets.find((a) => a.id === selected.canonical_asset_id) || null
+      : null;
+
+    const handleToggleCheck = (id: number, e: React.MouseEvent) => {
+      e.stopPropagation();
+      shiftAnchorIdRef.current = id;
+      setCheckedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    };
+
+    const handleGalleryCardClick = (a: AssetItem, e: React.MouseEvent) => {
+      if (e.metaKey || e.ctrlKey) {
+        shiftAnchorIdRef.current = a.id;
+        setCheckedIds((prev) => (prev.includes(a.id) ? prev.filter((x) => x !== a.id) : [...prev, a.id]));
+        return;
+      }
+      if (e.shiftKey && shiftAnchorIdRef.current !== null) {
+        const i1 = orderedGalleryAssets.findIndex((x) => x.id === shiftAnchorIdRef.current);
+        const i2 = orderedGalleryAssets.findIndex((x) => x.id === a.id);
+        if (i1 >= 0 && i2 >= 0) {
+          const [s, en] = i1 < i2 ? [i1, i2] : [i2, i1];
+          setCheckedIds(orderedGalleryAssets.slice(s, en + 1).map((x) => x.id));
+          return;
+        }
+      }
+      if (checkedIds.length > 0) {
+        setCheckedIds([]);
+      }
+      onOpenLineage(a.id, undefined, orderedAssetIds);
+    };
+
+    const handleAssetContextMenu = (a: AssetItem, e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setCtxMenu({ x: e.clientX, y: e.clientY, asset: a });
+    };
+
+    const buildContextMenu = (asset: AssetItem) => {
+      const targetAssets =
+        checkedIds.length > 1 && checkedIdSet.has(asset.id)
+          ? orderedGalleryAssets.filter((it) => checkedIdSet.has(it.id))
+          : [asset];
+      const targetIds = targetAssets.map((x) => x.id);
+      const isMulti = targetAssets.length > 1;
+      const header = isMulti ? `已选中 ${targetAssets.length} 张图片` : asset.filename;
+
+      const items: ContextMenuItem[] = [
+        {
+          id: 'preview',
+          label: '查看大图与演进对比',
+          icon: '🔍',
+          disabled: isMulti,
+          onClick: () => onOpenLineage(asset.id, undefined, orderedAssetIds),
+        },
+        {
+          id: 'open-os',
+          label: '用系统默认应用打开',
+          icon: '↗',
+          disabled: isMulti,
+          onClick: async () => {
+            try {
+              await api.openFsFile(asset.primary_path);
+            } catch (err: any) {
+              onNotify(`打开失败: ${err?.message || err}`);
+            }
+          },
+        },
+        {
+          id: 'reveal',
+          label: '在访达中显示',
+          icon: '📂',
+          disabled: isMulti,
+          onClick: async () => {
+            try {
+              await api.revealInFinder(asset.id);
+            } catch (err: any) {
+              onNotify(`定位失败: ${err?.message || err}`);
+            }
+          },
+        },
+        {
+          id: 'copy-img',
+          label: '复制图片',
+          icon: '🖼️',
+          disabled: isMulti,
+          dividerBefore: true,
+          onClick: async () => {
+            try {
+              await api.copyAssetImage(asset.id);
+              onNotify('已复制图片到剪贴板');
+            } catch (err: any) {
+              onNotify(`复制图片失败: ${err?.message || err}`);
+            }
+          },
+        },
+        {
+          id: 'copy-path',
+          label: isMulti ? `复制 ${targetAssets.length} 个文件地址` : '复制地址',
+          icon: '📋',
+          onClick: () => {
+            navigator.clipboard.writeText(targetAssets.map((x) => x.primary_path).join('\n'));
+            onNotify(isMulti ? `已复制 ${targetAssets.length} 个文件地址` : '已复制文件地址');
+          },
+        },
+        {
+          id: 'rename',
+          label: isMulti ? `批量重命名 (${targetAssets.length} 项)…` : '重命名…',
+          icon: '✏️',
+          shortcut: isMulti ? '' : 'F2',
+          dividerBefore: true,
+          onClick: () => {
+            if (isMulti) setBatchRenameAssets(targetAssets);
+            else setRenameTarget(asset);
+          },
+        },
+        {
+          id: 'move-to',
+          label: isMulti ? `移动 ${targetAssets.length} 张到文件夹…` : '移动到文件夹…',
+          icon: '📦',
+          onClick: () => setTransferModal({ mode: 'move', assets: targetAssets }),
+        },
+        {
+          id: 'copy-to',
+          label: isMulti ? `复制 ${targetAssets.length} 张到文件夹…` : '复制到文件夹…',
+          icon: '📄',
+          onClick: () => setTransferModal({ mode: 'copy', assets: targetAssets }),
+        },
+        {
+          id: 'delete',
+          label: isMulti ? `安全移入待删除区 (${targetAssets.length} 张)` : '安全移入待删除区',
+          icon: '🗑️',
+          shortcut: '⌘⌫',
+          danger: true,
+          dividerBefore: true,
+          onClick: () => void handleStageDeleteAssets(targetAssets),
+        },
+      ];
+
+      return {
+        header,
+        items,
+        ratingBar: {
+          current: asset.rating || 0,
+          onRate: async (r: number) => {
+            try {
+              await Promise.all(targetIds.map((id) => api.updateAsset(id, { rating: r })));
+              reloadSelectedAssets();
+              onNotify(r > 0 ? `已评 ${r} ★` : '已清除星级');
+            } catch (err: any) {
+              onNotify(`打星失败: ${err?.message || err}`);
+            }
+          },
+        },
+        colorLabelBar: {
+          current: asset.color_label || '',
+          onSelect: async (label: string) => {
+            try {
+              await Promise.all(targetIds.map((id) => api.updateAsset(id, { color_label: label })));
+              reloadSelectedAssets();
+              onNotify(label ? '已设置颜色标签' : '已清除颜色标签');
+            } catch (err: any) {
+              onNotify(`标色失败: ${err?.message || err}`);
+            }
+          },
+        },
+      };
+    };
 
     return (
       <div style={{ display: 'flex', flex: 1, width: '100%', minWidth: 0, height: '100%', minHeight: 0, overflow: 'hidden' }}>
@@ -629,7 +917,10 @@ export const RosterView: React.FC<Props> = ({
               borderRadius: 12,
             }}
             onClick={() => selected.canonical_asset_id && onOpenLineage(selected.canonical_asset_id, undefined, orderedAssetIds)}
-            title={selected.canonical_asset_id ? '点击查看大图预览' : undefined}
+            onContextMenu={(e) => {
+              if (canonicalAsset) handleAssetContextMenu(canonicalAsset, e);
+            }}
+            title={selected.canonical_asset_id ? '点击查看大图预览 · 右键打开操作菜单' : undefined}
           >
             <div
               className="thumb-wrap"
@@ -791,23 +1082,36 @@ export const RosterView: React.FC<Props> = ({
 
           {/* Clean Sheet Iterations */}
           {sheets.length > 0 && (() => {
-            const renderSheetCard = (a: AssetItem) => (
-              <div
-                key={a.id}
-                className="dam-tile"
-                onClick={() => onOpenLineage(a.id, undefined, orderedAssetIds)}
-                style={{ cursor: 'pointer', overflow: 'hidden' }}
-              >
-                <div className="dam-tile-media">
-                  <img src={a.thumb_url} alt={a.filename} loading="lazy" />
-                  <div className="thumb-badges">
-                    <span className="chip chip-accent" style={{ background: 'rgba(10,12,18,0.75)', backdropFilter: 'blur(4px)' }}>
-                      V{a.version_num}
-                    </span>
+            const renderSheetCard = (a: AssetItem) => {
+              const isChecked = checkedIdSet.has(a.id);
+              return (
+                <div
+                  key={a.id}
+                  className={`dam-tile ${isChecked ? 'checked' : ''}`}
+                  onClick={(e) => handleGalleryCardClick(a, e)}
+                  onContextMenu={(e) => handleAssetContextMenu(a, e)}
+                  style={{ cursor: 'pointer', overflow: 'hidden' }}
+                >
+                  <div className="dam-tile-media">
+                    <img src={a.thumb_url} alt={a.filename} loading="lazy" draggable={false} />
+                    <button
+                      type="button"
+                      className="dam-tile-check"
+                      onClick={(e) => handleToggleCheck(a.id, e)}
+                      title={isChecked ? '取消选择' : '多选此图'}
+                      aria-label={isChecked ? '取消选择' : '多选此图'}
+                    >
+                      {isChecked && <Check size={12} />}
+                    </button>
+                    <div className="thumb-badges">
+                      <span className="chip chip-accent" style={{ background: 'rgba(10,12,18,0.75)', backdropFilter: 'blur(4px)' }}>
+                        V{a.version_num}
+                      </span>
+                    </div>
                   </div>
                 </div>
-              </div>
-            );
+              );
+            };
             const cols: AssetItem[][] = Array.from({ length: colCount }, () => []);
             sheets.forEach((a, i) => cols[i % colCount].push(a));
             return (
@@ -836,7 +1140,7 @@ export const RosterView: React.FC<Props> = ({
           })()}
 
           {/* Clean Related Scenes Gallery */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingBottom: checkedIds.length > 0 ? 64 : 16 }}>
             <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-muted)' }}>
               关联壁纸与场景（{scenes.length}）
             </div>
@@ -845,25 +1149,38 @@ export const RosterView: React.FC<Props> = ({
             ) : scenes.length === 0 ? (
               <div style={{ color: 'var(--text-dim)', fontSize: 12, padding: '8px 0' }}>暂无关联场景图</div>
             ) : (() => {
-              const renderSceneCard = (a: AssetItem) => (
-                <div
-                  key={a.id}
-                  className="dam-tile"
-                  onClick={() => onOpenLineage(a.id, undefined, orderedAssetIds)}
-                  style={{ cursor: 'pointer', overflow: 'hidden' }}
-                >
-                  <div className="dam-tile-media">
-                    <img src={a.thumb_url} alt={a.filename} loading="lazy" />
-                    {a.version_num > 1 && (
-                      <div className="thumb-badges">
-                        <span className="chip chip-violet" style={{ background: 'rgba(10,12,18,0.75)', backdropFilter: 'blur(4px)' }}>
-                          V{a.version_num}
-                        </span>
-                      </div>
-                    )}
+              const renderSceneCard = (a: AssetItem) => {
+                const isChecked = checkedIdSet.has(a.id);
+                return (
+                  <div
+                    key={a.id}
+                    className={`dam-tile ${isChecked ? 'checked' : ''}`}
+                    onClick={(e) => handleGalleryCardClick(a, e)}
+                    onContextMenu={(e) => handleAssetContextMenu(a, e)}
+                    style={{ cursor: 'pointer', overflow: 'hidden' }}
+                  >
+                    <div className="dam-tile-media">
+                      <img src={a.thumb_url} alt={a.filename} loading="lazy" draggable={false} />
+                      <button
+                        type="button"
+                        className="dam-tile-check"
+                        onClick={(e) => handleToggleCheck(a.id, e)}
+                        title={isChecked ? '取消选择' : '多选此图'}
+                        aria-label={isChecked ? '取消选择' : '多选此图'}
+                      >
+                        {isChecked && <Check size={12} />}
+                      </button>
+                      {a.version_num > 1 && (
+                        <div className="thumb-badges">
+                          <span className="chip chip-violet" style={{ background: 'rgba(10,12,18,0.75)', backdropFilter: 'blur(4px)' }}>
+                            V{a.version_num}
+                          </span>
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
-              );
+                );
+              };
               if (layoutMode === 'masonry') {
                 const cols: AssetItem[][] = Array.from({ length: colCount }, () => []);
                 scenes.forEach((a, i) => cols[i % colCount].push(a));
@@ -888,6 +1205,142 @@ export const RosterView: React.FC<Props> = ({
             })()}
           </div>
         </div>
+
+        {/* Floating Batch Action Bar */}
+        {checkedIds.length > 0 && (() => {
+          const selectedAssets = orderedGalleryAssets.filter((a) => checkedIdSet.has(a.id));
+          return (
+            <div
+              style={{
+                position: 'fixed',
+                bottom: 18,
+                left: '50%',
+                transform: 'translateX(-50%)',
+                zIndex: 420,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                padding: '8px 14px',
+                borderRadius: 12,
+                background: 'rgba(18, 22, 34, 0.96)',
+                border: '1px solid rgba(103, 232, 249, 0.38)',
+                backdropFilter: 'blur(16px)',
+                boxShadow: '0 16px 40px rgba(0, 0, 0, 0.65)',
+              }}
+            >
+              <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--accent)' }}>
+                已选 {selectedAssets.length} 张
+              </span>
+              <button
+                className="btn btn-sm"
+                onClick={() => setCheckedIds(orderedGalleryAssets.map((a) => a.id))}
+                title="全选当前角色所有图片（⌘A）"
+              >
+                全选 ({orderedGalleryAssets.length})
+              </button>
+              <button
+                className="btn btn-sm"
+                onClick={() => setTransferModal({ mode: 'move', assets: selectedAssets })}
+              >
+                <FolderInput size={13} /> 移动到…
+              </button>
+              <button
+                className="btn btn-sm"
+                onClick={() => setTransferModal({ mode: 'copy', assets: selectedAssets })}
+              >
+                <Copy size={13} /> 复制到…
+              </button>
+              <button
+                className="btn btn-sm"
+                onClick={() => {
+                  if (selectedAssets.length === 1) setRenameTarget(selectedAssets[0]);
+                  else if (selectedAssets.length > 1) setBatchRenameAssets(selectedAssets);
+                }}
+              >
+                {selectedAssets.length > 1 ? '批量重命名' : '重命名'}
+              </button>
+              <button
+                className="btn btn-sm"
+                style={{ color: 'var(--danger)', borderColor: 'rgba(251, 113, 133, 0.35)' }}
+                onClick={() => void handleStageDeleteAssets(selectedAssets)}
+              >
+                <Trash2 size={13} /> 移入待删除区
+              </button>
+              <button
+                className="icon-btn"
+                style={{ width: 24, height: 24 }}
+                onClick={() => setCheckedIds([])}
+                title="取消多选（Esc）"
+                aria-label="取消多选"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          );
+        })()}
+
+        {ctxMenu && (() => {
+          const cfg = buildContextMenu(ctxMenu.asset);
+          return (
+            <ContextMenu
+              x={ctxMenu.x}
+              y={ctxMenu.y}
+              header={cfg.header}
+              items={cfg.items}
+              ratingBar={cfg.ratingBar}
+              colorLabelBar={cfg.colorLabelBar}
+              onClose={() => setCtxMenu(null)}
+            />
+          );
+        })()}
+
+        {renameTarget && (
+          <RenameModal
+            currentName={renameTarget.filename}
+            onConfirm={async (newName) => {
+              await api.renameFs(renameTarget.primary_path, newName);
+              onNotify(`已重命名为：${newName}`);
+              reloadSelectedAssets();
+            }}
+            onClose={() => setRenameTarget(null)}
+          />
+        )}
+
+        {batchRenameAssets && (
+          <BatchRenameModal
+            items={batchRenameAssets.map((a) => ({ path: a.primary_path, filename: a.filename }))}
+            onConfirm={async (pairs) => {
+              const res = await api.batchRenameFs(pairs);
+              onNotify(`批量重命名完成：成功 ${res.renamed_count} 项${res.errors.length ? `，失败 ${res.errors.length} 项` : ''}`);
+              setCheckedIds([]);
+              reloadSelectedAssets();
+            }}
+            onClose={() => setBatchRenameAssets(null)}
+          />
+        )}
+
+        {transferModal && (
+          <FolderTransferModal
+            mode={transferModal.mode}
+            itemCount={transferModal.assets.length}
+            defaultDir={transferModal.assets[0]?.primary_path.split('/').slice(0, -1).join('/') || ''}
+            quickDirs={quickDirs}
+            onConfirm={async (destDir) => {
+              const paths = transferModal.assets.map((a) => a.primary_path);
+              if (transferModal.mode === 'move') {
+                const res = await api.moveFs(paths, destDir);
+                onNotify(`已移动 ${res.moved_count} 个文件${res.errors.length ? `（${res.errors.length} 项失败）` : ''}`);
+              } else {
+                const res = await api.copyFs(paths, destDir);
+                onNotify(`已复制 ${res.copied_count} 个文件${res.errors.length ? `（${res.errors.length} 项失败）` : ''}`);
+              }
+              setCheckedIds([]);
+              reloadSelectedAssets();
+            }}
+            onClose={() => setTransferModal(null)}
+          />
+        )}
+
         {showAttachModal && (
           <ProcessAttachModal
             characterId={selected.id}

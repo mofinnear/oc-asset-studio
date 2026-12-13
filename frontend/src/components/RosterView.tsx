@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronDown,
@@ -7,7 +7,9 @@ import {
   FolderPlus,
   GitBranch,
   Globe,
+  Grid,
   Layers,
+  LayoutGrid,
   MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
@@ -22,6 +24,8 @@ import { ProcessAttachModal } from './ProcessAttachModal';
 import { WorldDetailView } from './WorldDetailView';
 
 const ROSTER_SIDEBAR_KEY = 'studio.roster.sidebarOpen';
+const ROSTER_LAYOUT_KEY = 'studio.roster.layoutMode';
+const ROSTER_TILE_SIZE_KEY = 'studio.roster.tileSize';
 
 function readSidebarOpen(): boolean {
   try {
@@ -30,6 +34,25 @@ function readSidebarOpen(): boolean {
   } catch {
     return true;
   }
+}
+
+function readLayoutMode(): 'masonry' | 'grid' {
+  try {
+    const v = localStorage.getItem(ROSTER_LAYOUT_KEY);
+    return v === 'grid' ? 'grid' : 'masonry';
+  } catch {
+    return 'masonry';
+  }
+}
+
+function readTileSize(): number {
+  try {
+    const n = Number(localStorage.getItem(ROSTER_TILE_SIZE_KEY));
+    if (Number.isFinite(n) && n >= 150 && n <= 420) return n;
+  } catch {
+    // ignore
+  }
+  return 240;
 }
 
 interface Props {
@@ -76,6 +99,61 @@ export const RosterView: React.FC<Props> = ({
   // Collapsible left sidebar state (persisted)
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(readSidebarOpen);
   const [sidebarQuery, setSidebarQuery] = useState<string>('');
+  const [layoutMode, setLayoutModeState] = useState<'masonry' | 'grid'>(readLayoutMode);
+  const [tileSize, setTileSizeState] = useState<number>(readTileSize);
+  const [canvasWidth, setCanvasWidth] = useState<number>(1000);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+
+  const setLayoutMode = (next: 'masonry' | 'grid') => {
+    setLayoutModeState(next);
+    try {
+      localStorage.setItem(ROSTER_LAYOUT_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const setTileSize = (next: number) => {
+    setTileSizeState(next);
+    try {
+      localStorage.setItem(ROSTER_TILE_SIZE_KEY, String(next));
+    } catch {
+      // ignore
+    }
+  };
+
+  const colCount = Math.max(2, Math.floor((canvasWidth + 12) / (tileSize + 12)));
+
+  const renderLayoutControls = () => (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+      <div className="segmented">
+        <button
+          className={layoutMode === 'masonry' ? 'active' : ''}
+          onClick={() => setLayoutMode('masonry')}
+          title="瀑布流（保持原图比例）"
+        >
+          <LayoutGrid size={13} />
+        </button>
+        <button
+          className={layoutMode === 'grid' ? 'active' : ''}
+          onClick={() => setLayoutMode('grid')}
+          title="规整网格"
+        >
+          <Grid size={13} />
+        </button>
+      </div>
+      <input
+        type="range"
+        min={150}
+        max={420}
+        value={tileSize}
+        onChange={(e) => setTileSize(Number(e.target.value))}
+        style={{ width: 68, accentColor: 'var(--accent)' }}
+        title={`调整图片大小（当前 ${tileSize}px）`}
+        aria-label="调整图片大小"
+      />
+    </div>
+  );
   const toggleSidebar = (next: boolean) => {
     setSidebarOpen(next);
     try {
@@ -106,6 +184,19 @@ export const RosterView: React.FC<Props> = ({
   const [wEnv, setWEnv] = useState('');
   const [wArt, setWArt] = useState('');
   const [showAttachModal, setShowAttachModal] = useState(false);
+
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.clientWidth;
+      if (w > 120) setCanvasWidth(w - 32);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [selected?.id, sidebarOpen, viewMode, activeWorldId]);
 
   const loadWorlds = () => {
     api.getWorlds().then(setWorlds).catch(() => {});
@@ -335,6 +426,7 @@ export const RosterView: React.FC<Props> = ({
       <div style={{ display: 'flex', flex: 1, width: '100%', minWidth: 0, height: '100%', minHeight: 0, overflow: 'hidden' }}>
         {renderSidebar()}
         <div
+          ref={canvasRef}
           className="scroll-area"
           style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 14 }}
           onClick={() => showMoreMenu && setShowMoreMenu(false)}
@@ -357,8 +449,9 @@ export const RosterView: React.FC<Props> = ({
               </h2>
             </div>
 
-            {/* Actions: Direct Process Draft Drop + Folded More Menu */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+            {/* Actions: Layout Controls + Direct Process Draft Drop + Folded More Menu */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+              {renderLayoutControls()}
               <button
                 className="btn btn-sm"
                 onClick={() => setShowAttachModal(true)}
@@ -617,27 +710,50 @@ export const RosterView: React.FC<Props> = ({
           </div>
 
           {/* Clean Sheet Iterations */}
-          {sheets.length > 0 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-muted)' }}>
-                定妆设定表（{sheets.length}）
-              </div>
-              <div className="grid-cards">
-                {sheets.map((a) => (
-                  <div key={a.id} className="card" onClick={() => onOpenLineage(a.id)} style={{ cursor: 'pointer', overflow: 'hidden' }}>
-                    <div className="thumb-wrap">
-                      <img src={a.thumb_url} alt={a.filename} loading="lazy" />
-                      <div className="thumb-badges">
-                        <span className="chip chip-accent" style={{ background: 'rgba(10,12,18,0.75)', backdropFilter: 'blur(4px)' }}>
-                          V{a.version_num}
-                        </span>
-                      </div>
-                    </div>
+          {sheets.length > 0 && (() => {
+            const renderSheetCard = (a: AssetItem) => (
+              <div
+                key={a.id}
+                className="dam-tile"
+                onClick={() => onOpenLineage(a.id)}
+                style={{ cursor: 'pointer', overflow: 'hidden' }}
+              >
+                <div className="dam-tile-media">
+                  <img src={a.thumb_url} alt={a.filename} loading="lazy" />
+                  <div className="thumb-badges">
+                    <span className="chip chip-accent" style={{ background: 'rgba(10,12,18,0.75)', backdropFilter: 'blur(4px)' }}>
+                      V{a.version_num}
+                    </span>
                   </div>
-                ))}
+                </div>
               </div>
-            </div>
-          )}
+            );
+            const cols: AssetItem[][] = Array.from({ length: colCount }, () => []);
+            sheets.forEach((a, i) => cols[i % colCount].push(a));
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-muted)' }}>
+                  定妆设定表（{sheets.length}）
+                </div>
+                {layoutMode === 'masonry' ? (
+                  <div className="dam-masonry">
+                    {cols.map((col, ci) => (
+                      <div key={ci} className="dam-masonry-col">
+                        {col.map(renderSheetCard)}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div
+                    className="dam-grid"
+                    style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))` }}
+                  >
+                    {sheets.map(renderSheetCard)}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Clean Related Scenes Gallery */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -648,24 +764,48 @@ export const RosterView: React.FC<Props> = ({
               <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>加载中…</div>
             ) : scenes.length === 0 ? (
               <div style={{ color: 'var(--text-dim)', fontSize: 12, padding: '8px 0' }}>暂无关联场景图</div>
-            ) : (
-              <div className="grid-cards">
-                {scenes.map((a) => (
-                  <div key={a.id} className="card" onClick={() => onOpenLineage(a.id)} style={{ cursor: 'pointer', overflow: 'hidden' }}>
-                    <div className="thumb-wrap">
-                      <img src={a.thumb_url} alt={a.filename} loading="lazy" />
-                      {a.version_num > 1 && (
-                        <div className="thumb-badges">
-                          <span className="chip chip-violet" style={{ background: 'rgba(10,12,18,0.75)', backdropFilter: 'blur(4px)' }}>
-                            V{a.version_num}
-                          </span>
-                        </div>
-                      )}
-                    </div>
+            ) : (() => {
+              const renderSceneCard = (a: AssetItem) => (
+                <div
+                  key={a.id}
+                  className="dam-tile"
+                  onClick={() => onOpenLineage(a.id)}
+                  style={{ cursor: 'pointer', overflow: 'hidden' }}
+                >
+                  <div className="dam-tile-media">
+                    <img src={a.thumb_url} alt={a.filename} loading="lazy" />
+                    {a.version_num > 1 && (
+                      <div className="thumb-badges">
+                        <span className="chip chip-violet" style={{ background: 'rgba(10,12,18,0.75)', backdropFilter: 'blur(4px)' }}>
+                          V{a.version_num}
+                        </span>
+                      </div>
+                    )}
                   </div>
-                ))}
-              </div>
-            )}
+                </div>
+              );
+              if (layoutMode === 'masonry') {
+                const cols: AssetItem[][] = Array.from({ length: colCount }, () => []);
+                scenes.forEach((a, i) => cols[i % colCount].push(a));
+                return (
+                  <div className="dam-masonry">
+                    {cols.map((col, ci) => (
+                      <div key={ci} className="dam-masonry-col">
+                        {col.map(renderSceneCard)}
+                      </div>
+                    ))}
+                  </div>
+                );
+              }
+              return (
+                <div
+                  className="dam-grid"
+                  style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))` }}
+                >
+                  {scenes.map(renderSceneCard)}
+                </div>
+              );
+            })()}
           </div>
         </div>
         {showAttachModal && (
@@ -690,7 +830,7 @@ export const RosterView: React.FC<Props> = ({
   return (
     <div style={{ display: 'flex', flex: 1, width: '100%', minWidth: 0, height: '100%', minHeight: 0, overflow: 'hidden' }}>
       {renderSidebar()}
-      <div className="scroll-area" style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div ref={canvasRef} className="scroll-area" style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             {renderExpandBtn()}
@@ -702,6 +842,7 @@ export const RosterView: React.FC<Props> = ({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {viewMode === 'characters' && renderLayoutControls()}
             {!sidebarOpen && (
               <div className="segmented">
                 <button className={viewMode === 'characters' ? 'active' : ''} onClick={() => setViewMode('characters')}>
@@ -809,16 +950,15 @@ export const RosterView: React.FC<Props> = ({
             </div>
           )}
         </>
-      ) : (
-        <div className="grid-cards">
-        {characters.map((c) => (
+      ) : (() => {
+        const renderCharCard = (c: CharacterItem) => (
           <div
             key={c.id}
-            className="card"
+            className="dam-tile"
             onClick={() => setSelected(c)}
             style={{ cursor: 'pointer', overflow: 'hidden' }}
           >
-            <div className="thumb-wrap">
+            <div className="dam-tile-media">
               {c.canonical_thumb ? (
                 <img src={c.canonical_thumb} alt={c.name_zh} loading="lazy" />
               ) : (
@@ -858,9 +998,31 @@ export const RosterView: React.FC<Props> = ({
               </span>
             </div>
           </div>
-        ))}
-        </div>
-      )}
+        );
+
+        if (layoutMode === 'masonry') {
+          const cols: CharacterItem[][] = Array.from({ length: colCount }, () => []);
+          characters.forEach((c, i) => cols[i % colCount].push(c));
+          return (
+            <div className="dam-masonry">
+              {cols.map((col, ci) => (
+                <div key={ci} className="dam-masonry-col">
+                  {col.map(renderCharCard)}
+                </div>
+              ))}
+            </div>
+          );
+        }
+
+        return (
+          <div
+            className="dam-grid"
+            style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize}px, 1fr))` }}
+          >
+            {characters.map(renderCharCard)}
+          </div>
+        );
+      })()}
       </div>
     </div>
   );

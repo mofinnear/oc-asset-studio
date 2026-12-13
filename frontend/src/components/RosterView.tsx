@@ -806,14 +806,23 @@ export const RosterView: React.FC<Props> = ({
       <div style={{ display: 'flex', flex: 1, width: '100%', minWidth: 0, height: '100%', minHeight: 0, overflow: 'hidden' }}>
         {renderSidebar()}
         <div
-          ref={canvasRef}
-          className="scroll-area"
-          style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 14 }}
-          onScroll={handleCanvasScroll}
+          style={{ flex: 1, minWidth: 0, height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
           onClick={() => showMoreMenu && setShowMoreMenu(false)}
         >
-          {/* Minimal Top Header */}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+          {/* Pinned Minimal Top Header (never scrolls away) */}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              padding: '10px 16px',
+              borderBottom: '1px solid var(--border)',
+              background: 'var(--surface)',
+              flexShrink: 0,
+              zIndex: 20,
+            }}
+          >
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
               {renderExpandBtn()}
               <button className="btn btn-sm" onClick={() => setSelected(null)} title="返回全部主角">
@@ -942,6 +951,13 @@ export const RosterView: React.FC<Props> = ({
             </div>
           </div>
 
+          {/* Scrollable Detail Content */}
+          <div
+            ref={canvasRef}
+            className="scroll-area"
+            onScroll={handleCanvasScroll}
+            style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 14 }}
+          >
           {/* Hero Canonical Sheet (clean, full-bleed focus) */}
           <div
             className="card"
@@ -1241,6 +1257,7 @@ export const RosterView: React.FC<Props> = ({
               );
             })()}
           </div>
+          </div>
         </div>
 
         {/* Floating Batch Action Bar */}
@@ -1400,13 +1417,21 @@ export const RosterView: React.FC<Props> = ({
   return (
     <div style={{ display: 'flex', flex: 1, width: '100%', minWidth: 0, height: '100%', minHeight: 0, overflow: 'hidden' }}>
       {renderSidebar()}
-      <div
-        ref={canvasRef}
-        className="scroll-area"
-        onScroll={handleCanvasScroll}
-        style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 14 }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+      <div style={{ flex: 1, minWidth: 0, height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 10,
+            padding: '10px 16px',
+            borderBottom: '1px solid var(--border)',
+            background: 'var(--surface)',
+            flexShrink: 0,
+            zIndex: 20,
+          }}
+        >
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             {renderExpandBtn()}
             <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>
@@ -1436,6 +1461,12 @@ export const RosterView: React.FC<Props> = ({
           </div>
         </div>
 
+      <div
+        ref={canvasRef}
+        className="scroll-area"
+        onScroll={handleCanvasScroll}
+        style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 14 }}
+      >
       {viewMode === 'worlds' ? (
         <>
           {showNewWorld && (
@@ -1598,6 +1629,7 @@ export const RosterView: React.FC<Props> = ({
           </div>
         );
       })()}
+      </div>
       </div>
     </div>
   );

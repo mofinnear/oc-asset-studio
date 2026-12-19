@@ -2778,8 +2778,27 @@ async fn api_restore_pending_delete(AxumPath(id): AxumPath<i64>) -> Response {
 }
 
 async fn api_open_trash_folder() -> Response {
-    let trash_dir = "/Volumes/JD_SSD/99_待删除";
-    let _ = Command::new("open").arg(trash_dir).spawn();
+    #[cfg(target_os = "windows")]
+    let trash_dir = oc_asset_studio::config::studio_dir()
+        .join("99_待删除")
+        .to_string_lossy()
+        .to_string();
+    #[cfg(not(target_os = "windows"))]
+    let trash_dir = "/Volumes/JD_SSD/99_待删除".to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::fs::create_dir_all(&trash_dir);
+        let _ = Command::new("explorer").arg(&trash_dir).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(&trash_dir).spawn();
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = Command::new("xdg-open").arg(&trash_dir).spawn();
+    }
     Json(json!({ "ok": true, "path": trash_dir })).into_response()
 }
 

@@ -1,13 +1,17 @@
+import fs from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
-const BUILD_BASE = '/Volumes/LQ1000/build-cache.noindex/oc-asset-studio';
+const MAC_BUILD_BASE = '/Volumes/LQ1000/build-cache.noindex/oc-asset-studio';
+const USE_MAC_CACHE = process.platform === 'darwin' && fs.existsSync('/Volumes/LQ1000');
+const OUT_DIR = process.env.OC_STUDIO_DIST_DIR || (USE_MAC_CACHE ? `${MAC_BUILD_BASE}/dist` : 'dist');
+const CACHE_DIR = USE_MAC_CACHE ? `${MAC_BUILD_BASE}/vite-cache` : 'node_modules/.vite';
 
 export default defineConfig({
   plugins: [react()],
-  cacheDir: `${BUILD_BASE}/vite-cache`,
+  cacheDir: CACHE_DIR,
   build: {
-    outDir: `${BUILD_BASE}/dist`,
+    outDir: OUT_DIR,
     emptyOutDir: true,
     sourcemap: false,
   },

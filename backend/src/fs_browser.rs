@@ -1192,6 +1192,7 @@ mod tests {
         fs::create_dir_all(base.join("src/sub")).unwrap();
         fs::write(base.join("src/a.txt"), "a").unwrap();
         fs::write(base.join("src/sub/b.txt"), "b").unwrap();
+        #[cfg(unix)]
         let _ = std::os::unix::fs::symlink(base.join("src/a.txt"), base.join("src/link.txt"));
 
         let dst = base.join("dst");

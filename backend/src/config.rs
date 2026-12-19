@@ -31,7 +31,22 @@ pub fn port() -> u16 {
 pub fn studio_dir() -> PathBuf {
     match env::var("OC_STUDIO_DIR") {
         Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
-        _ => PathBuf::from(STUDIO_DIR),
+        _ => {
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(base) = env::var("LOCALAPPDATA") {
+                    return PathBuf::from(base).join("OC-Asset-Studio");
+                }
+                if let Ok(home) = env::var("USERPROFILE") {
+                    return PathBuf::from(home).join("OC-Asset-Studio");
+                }
+                PathBuf::from("OC-Asset-Studio-Data")
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                PathBuf::from(STUDIO_DIR)
+            }
+        }
     }
 }
 
@@ -49,7 +64,16 @@ pub fn db_path() -> PathBuf {
 pub fn cache_root() -> PathBuf {
     match env::var("OC_STUDIO_CACHE_ROOT") {
         Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
-        _ => PathBuf::from(CACHE_ROOT),
+        _ => {
+            #[cfg(target_os = "windows")]
+            {
+                studio_dir().join("cache")
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                PathBuf::from(CACHE_ROOT)
+            }
+        }
     }
 }
 
@@ -61,10 +85,20 @@ pub fn thumb_dir() -> PathBuf {
 /// 可用 `OC_STUDIO_DIST_DIR` 覆盖，便于测试实例使用独立的前端副本，
 /// 不覆盖业主正在运行的实例所服务的目录。
 pub fn dist_dir() -> PathBuf {
-    match env::var("OC_STUDIO_DIST_DIR") {
-        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
-        _ => cache_root().join("dist"),
+    if let Ok(v) = env::var("OC_STUDIO_DIST_DIR") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v.trim());
+        }
     }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join("dist");
+            if beside.join("index.html").exists() {
+                return beside;
+            }
+        }
+    }
+    cache_root().join("dist")
 }
 
 pub fn roster_md() -> PathBuf {

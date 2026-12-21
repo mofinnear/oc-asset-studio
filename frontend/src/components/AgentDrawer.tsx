@@ -58,6 +58,17 @@ export const AgentDrawer: React.FC<Props> = ({ open, lang, workspacePreset, onCl
     if (open) loadProviders();
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const startEdit = (p: AgentProvider) => {
@@ -175,7 +186,7 @@ curl -s -X POST http://127.0.0.1:8788/api/agent/execute-tool \\
 
   return (
     <div className="agent-drawer-backdrop" onClick={onClose}>
-      <div className="agent-drawer" onClick={(e) => e.stopPropagation()}>
+      <div className="agent-drawer" role="dialog" aria-modal="true" aria-label="AI 资产管家" onClick={(e) => e.stopPropagation()}>
         {/* Header */}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 14px', borderBottom: '1px solid var(--border)' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -212,7 +223,7 @@ curl -s -X POST http://127.0.0.1:8788/api/agent/execute-tool \\
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 14px 4px' }}>
               <select
                 className="select"
-                style={{ flex: 1, fontSize: 12, padding: '5px 8px' }}
+                style={{ flex: 1, minWidth: 0, fontSize: 12, padding: '5px 8px' }}
                 value={selectedProviderId ?? ''}
                 onChange={(e) => setSelectedProviderId(Number(e.target.value))}
               >
@@ -222,7 +233,7 @@ curl -s -X POST http://127.0.0.1:8788/api/agent/execute-tool \\
                   </option>
                 ))}
               </select>
-              <button className="btn btn-sm" onClick={() => setSubTab('providers')}>
+              <button className="btn btn-sm" style={{ flexShrink: 0, whiteSpace: 'nowrap' }} onClick={() => setSubTab('providers')}>
                 <KeyRound size={12} /> 配置 Key
               </button>
             </div>

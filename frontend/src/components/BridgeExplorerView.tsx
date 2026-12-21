@@ -44,13 +44,29 @@ interface Props {
   isActive?: boolean;
   onRefreshLibrary: () => void;
   onNotify: (msg: string) => void;
+  /** 首次挂载时打开的目录路径；为空时沿用默认起始目录。 */
+  initialPath?: string;
+  /** 每次目录导航成功后回调当前目录（用于多标签页标题显示）。 */
+  onPathChange?: (path: string) => void;
+  /** 是否读取 URL 的 ?dualpane= 参数来进入双栏模式（仅首个标签页使用）。 */
+  useUrlDualPane?: boolean;
 }
 
-const PINNED_DEFAULTS = [
-  { name: '壁纸归集总库', path: '/Volumes/JD_SSD/00_Agents/Antigravity/输出/2026-12-03-codex-wallpaper-session-archive' },
-  { name: 'Antigravity 输出', path: '/Volumes/JD_SSD/00_Agents/Antigravity/输出' },
-  { name: 'x-wallpaper-studio', path: '/Volumes/JD_SSD/00_Agents/Antigravity/工作区/x-wallpaper-studio' },
-];
+const IS_WINDOWS = /Windows/i.test(navigator.platform || navigator.userAgent || '');
+const PINNED_DEFAULTS = IS_WINDOWS
+  ? []
+  : [
+      { name: '壁纸归集总库', path: '/Volumes/JD_SSD/00_Agents/Antigravity/输出/2026-12-03-codex-wallpaper-session-archive' },
+      { name: 'Antigravity 输出', path: '/Volumes/JD_SSD/00_Agents/Antigravity/输出' },
+      { name: 'x-wallpaper-studio', path: '/Volumes/JD_SSD/00_Agents/Antigravity/工作区/x-wallpaper-studio' },
+    ];
+
+/** 兜底清理旧后端或外部来源可能带来的 Windows 扩展前缀（\\?\C: / \\?\UNC\...）。 */
+function cleanCrumbLabel(label: string): string {
+  const s = label.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '');
+  if (s === '/' || s === '\\') return s;
+  return s.replace(/[\\/]+$/, '') || s;
+}
 
 function formatBytes(bytes: number): string {
   if (bytes === 0) return '-';
@@ -60,7 +76,18 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export const BridgeExplorerView: React.FC<Props> = ({ lang, isActive = true, onRefreshLibrary, onNotify }) => {
+export const BridgeExplorerView: React.FC<Props> = ({
+  lang,
+  isActive = true,
+  onRefreshLibrary,
+  onNotify,
+  initialPath,
+  onPathChange,
+  useUrlDualPane = true,
+}) => {
+  const onPathChangeRef = useRef(onPathChange);
+  onPathChangeRef.current = onPathChange;
+  const initialPathRef = useRef(initialPath);
   const [roots, setRoots] = useState<{ name: string; path: string; kind: string }[]>([]);
   const [currentPath, setCurrentPath] = useState<string>('');
   const [pathInput, setPathInput] = useState<string>('');
@@ -68,6 +95,15 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, isActive = true, onR
 
   const [history, setHistory] = useState<string[]>([]);
   const [histIdx, setHistIdx] = useState<number>(-1);
+  const historyRef = useRef<string[]>([]);
+  const histIdxRef = useRef<number>(-1);
+  const applyHistory = (list: string[], idx: number) => {
+    historyRef.current = list;
+    histIdxRef.current = idx;
+    setHistory(list);
+    setHistIdx(idx);
+  };
+  const dirtyRef = useRef(false);
 
   const [breadcrumbs, setBreadcrumbs] = useState<[string, string][]>([]);
   const [parentPath, setParentPath] = useState<string | null>(null);
@@ -83,9 +119,13 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, isActive = true, onR
   /** v1.7：并列双栏文件管理 */
   /** URL 参数 ?dualpane=/左栏目录|/右栏目录 可直接打开双栏并指定两栏的初始目录。 */
   const dualParam = (() => {
+    if (!useUrlDualPane) return null;
     try {
-      const raw = new URLSearchParams(window.location.search).get('dualpane');
-      if (!raw) return null;
+      const sp = new URLSearchParams(window.location.search);
+      if (!sp.has('dualpane')) return null;
+      const raw = sp.get('dualpane') || '';
+      // ?dualpane / ?dualpane=1 只作为开关；?dualpane=左目录|右目录 指定两栏初始目录
+      if (raw === '' || raw === '1') return { a: '', b: '' };
       const [a, b] = raw.split('|');
       return { a: a || '', b: b || '' };
     } catch {
@@ -141,7 +181,14 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, isActive = true, onR
   const shiftAnchorRef = useRef<string | null>(null);
   const navSeqRef = useRef(0);
   const canvasRef = useRef<HTMLDivElement | null>(null);
+  const crumbsBarRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef(0);
+
+  // 面包屑过长时自动滚到最右端，保证当前目录始终可见
+  useEffect(() => {
+    const el = crumbsBarRef.current;
+    if (el) el.scrollLeft = el.scrollWidth;
+  }, [breadcrumbs]);
 
   useEffect(() => {
     if (!isActive) return;
@@ -350,6 +397,7 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, isActive = true, onR
       setHasManifest(res.has_manifest);
       setFolders(res.folders);
       setFiles(res.files);
+      onPathChangeRef.current?.(res.current_path);
       setSelected((prev) => {
         if (isSameDir && prev) {
           return res.files.find((f) => f.path === prev.path) ?? null;
@@ -357,12 +405,12 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, isActive = true, onR
         return res.files[0] ?? null;
       });
       if (pushHistory) {
-        setHistory((prev) => {
-          const nextHist = prev.slice(0, histIdx + 1);
+        const prevHist = historyRef.current;
+        const nextHist = prevHist.slice(0, histIdxRef.current + 1);
+        if (nextHist[nextHist.length - 1] !== res.current_path) {
           nextHist.push(res.current_path);
-          setHistIdx(nextHist.length - 1);
-          return nextHist;
-        });
+          applyHistory(nextHist, nextHist.length - 1);
+        }
       }
       return true;
     } catch (e: any) {
@@ -374,44 +422,110 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, isActive = true, onR
   };
 
   useEffect(() => {
-    api.getFsRoots().then(async (r) => {
-      setRoots(r);
-      const start =
-        PINNED_DEFAULTS[0]?.path ||
-        r.find((x) => x.kind === 'volume')?.path ||
-        r[0]?.path;
-      if (start) {
-        const ok = await navigateTo(start);
-        if (!ok && r[0]?.path && r[0].path !== start) {
-          await navigateTo(r[0].path);
+    api
+      .getFsRoots()
+      .then(async (r) => {
+        setRoots(r);
+        const start =
+          initialPathRef.current?.trim() ||
+          PINNED_DEFAULTS[0]?.path ||
+          r.find((x) => x.kind === 'volume')?.path ||
+          r[0]?.path;
+        if (start) {
+          const ok = await navigateTo(start);
+          if (!ok && r[0]?.path && r[0].path !== start) {
+            await navigateTo(r[0].path);
+          }
         }
-      }
-    });
+      })
+      .catch((e: any) => onNotify(`读取磁盘列表失败: ${e?.message || e}`));
   }, []);
 
   useEffect(() => {
     const onAssetsChanged = () => {
+      if (!isActive) {
+        dirtyRef.current = true;
+        return;
+      }
       if (currentPath) void navigateTo(currentPath, false);
     };
     window.addEventListener('studio:assets-changed', onAssetsChanged);
     return () => window.removeEventListener('studio:assets-changed', onAssetsChanged);
-  }, [currentPath]);
+  }, [currentPath, isActive]);
+
+  useEffect(() => {
+    if (isActive && dirtyRef.current && currentPath) {
+      dirtyRef.current = false;
+      void navigateTo(currentPath, false);
+    }
+  }, [isActive]);
 
   const handleBack = () => {
-    if (histIdx > 0) {
-      const ni = histIdx - 1;
-      setHistIdx(ni);
-      navigateTo(history[ni], false);
+    if (histIdxRef.current > 0) {
+      const ni = histIdxRef.current - 1;
+      const target = historyRef.current[ni];
+      applyHistory(historyRef.current, ni);
+      if (target) void navigateTo(target, false);
     }
   };
 
   const handleForward = () => {
-    if (histIdx < history.length - 1) {
-      const ni = histIdx + 1;
-      setHistIdx(ni);
-      navigateTo(history[ni], false);
+    if (histIdxRef.current < historyRef.current.length - 1) {
+      const ni = histIdxRef.current + 1;
+      const target = historyRef.current[ni];
+      applyHistory(historyRef.current, ni);
+      if (target) void navigateTo(target, false);
     }
   };
+
+  useEffect(() => {
+    if (!isActive || dualPane) return;
+
+    const isEditableTarget = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+    };
+
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button === 3 || e.button === 4) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 3) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleBack();
+      } else if (e.button === 4) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleForward();
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isEditableTarget(e.target)) return;
+      if (e.altKey && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleBack();
+      } else if (e.altKey && e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleForward();
+      }
+    };
+
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('mouseup', onMouseUp);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isActive, dualPane]);
 
   const handleMkdir = async () => {
     const name = window.prompt(t(lang, 'new_folder'));
@@ -537,7 +651,16 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, isActive = true, onR
           onNotify={onNotify}
           onRefreshLibrary={onRefreshLibrary}
           initialPaths={dualParam || (currentPath ? { a: currentPath, b: currentPath } : undefined)}
-          onExit={() => setDualPane(false)}
+          onExit={() => {
+            setDualPane(false);
+            try {
+              const url = new URL(window.location.href);
+              url.searchParams.delete('dualpane');
+              window.history.replaceState({}, '', url.toString());
+            } catch {
+              /* 忽略 URL 清理失败 */
+            }
+          }}
         />
       </div>
     );
@@ -571,21 +694,23 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, isActive = true, onR
             )}
           </div>
 
-          <div className="sidebar-section">
-            <div className="sidebar-heading">{t(lang, 'pinned')}</div>
-            {PINNED_DEFAULTS.map((p) => (
-              <button
-                key={p.path}
-                className={`sidebar-item ${currentPath === p.path ? 'active' : ''}`}
-                onClick={() => navigateTo(p.path)}
-              >
-                <span className="sidebar-item-left">
-                  <Folder size={13} color="var(--accent)" />
-                  <span className="sidebar-item-label">{p.name}</span>
-                </span>
-              </button>
-            ))}
-          </div>
+          {PINNED_DEFAULTS.length > 0 && (
+            <div className="sidebar-section">
+              <div className="sidebar-heading">{t(lang, 'pinned')}</div>
+              {PINNED_DEFAULTS.map((p) => (
+                <button
+                  key={p.path}
+                  className={`sidebar-item ${currentPath === p.path ? 'active' : ''}`}
+                  onClick={() => navigateTo(p.path)}
+                >
+                  <span className="sidebar-item-left">
+                    <Folder size={13} color="var(--accent)" />
+                    <span className="sidebar-item-label">{p.name}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
 
           <div className="sidebar-section">
             <div className="sidebar-heading">{t(lang, 'volumes')}</div>
@@ -659,13 +784,15 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, isActive = true, onR
               />
             ) : (
               <div
+                ref={crumbsBarRef}
+                className="crumbs-bar"
                 onClick={() => setEditingPath(true)}
                 style={{
                   flex: 1,
                   minWidth: 0,
                   display: 'flex',
                   alignItems: 'center',
-                  gap: 2,
+                  gap: 1,
                   overflowX: 'auto',
                   padding: '4px 8px',
                   borderRadius: 7,
@@ -675,28 +802,34 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, isActive = true, onR
                 }}
                 title="点击可直接输入任意路径"
               >
-                {breadcrumbs.map(([label, full], i) => (
-                  <React.Fragment key={full}>
-                    {i > 0 && <span style={{ color: 'var(--text-dim)', fontSize: 11 }}>/</span>}
-                    <button
-                      style={{
-                        background: 'none',
-                        border: 'none',
-                        color: i === breadcrumbs.length - 1 ? 'var(--text)' : 'var(--text-muted)',
-                        fontSize: 12,
-                        padding: '1px 4px',
-                        borderRadius: 4,
-                        whiteSpace: 'nowrap',
-                      }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        navigateTo(full);
-                      }}
-                    >
-                      {label === '/' ? 'Root' : label}
-                    </button>
-                  </React.Fragment>
-                ))}
+                {breadcrumbs.map(([rawLabel, full], i) => {
+                  const label = cleanCrumbLabel(rawLabel);
+                  return (
+                    <React.Fragment key={full}>
+                      {i > 0 && (
+                        <span style={{ color: 'var(--text-dim)', fontSize: 11, flexShrink: 0, userSelect: 'none' }}>›</span>
+                      )}
+                      <button
+                        style={{
+                          background: 'none',
+                          border: 'none',
+                          color: i === breadcrumbs.length - 1 ? 'var(--text)' : 'var(--text-muted)',
+                          fontSize: 12,
+                          padding: '1px 5px',
+                          borderRadius: 4,
+                          whiteSpace: 'nowrap',
+                          flexShrink: 0,
+                        }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          navigateTo(full);
+                        }}
+                      >
+                        {label === '/' ? 'Root' : label}
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
               </div>
             )}
 
@@ -930,7 +1063,16 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, isActive = true, onR
                 {visibleFolders.map((f) => (
                   <div
                     key={f.path}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`文件夹 ${f.name}`}
                     onClick={() => navigateTo(f.path)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        void navigateTo(f.path);
+                      }
+                    }}
                     onContextMenu={(e) => openFolderCtx(f, e)}
                     style={{
                       display: 'flex',
@@ -954,8 +1096,17 @@ export const BridgeExplorerView: React.FC<Props> = ({ lang, isActive = true, onR
               const renderBridgeTile = (f: FsEntry) => (
                 <div
                   key={f.path}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`文件 ${f.name}`}
                   className={`dam-tile ${selected?.path === f.path ? 'active' : ''} ${selectedPaths.includes(f.path) ? 'checked' : ''}`}
                   onClick={(e) => handleFileClick(f, e)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handleFileClick(f, e as unknown as React.MouseEvent);
+                    }
+                  }}
                   onDoubleClick={() => api.openFsFile(f.path)}
                   onContextMenu={(e) => openFileCtx(f, e)}
                 >

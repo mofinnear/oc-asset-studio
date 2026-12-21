@@ -57,6 +57,17 @@ export const TemplateHubView: React.FC<Props> = ({
       .catch(() => setEntityAssets([]));
   }, [selected?.id]);
 
+  useEffect(() => {
+    if (!showTplModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing) {
+        setShowTplModal(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showTplModal]);
+
   const handleSaveEntity = async () => {
     if (!entName.trim()) {
       onNotify(`请填写${template.entity_label}名称`);
@@ -330,7 +341,7 @@ export const TemplateHubView: React.FC<Props> = ({
       {/* Custom Template Builder Modal */}
       {showTplModal && (
         <div className="agent-drawer-backdrop" onClick={() => setShowTplModal(false)} style={{ alignItems: 'center', justifyContent: 'center' }}>
-          <div className="section-box" style={{ width: 480, maxWidth: '94vw', background: '#141722', padding: 18, gap: 10 }} onClick={(e) => e.stopPropagation()}>
+          <div className="section-box" role="dialog" aria-modal="true" style={{ width: 480, maxWidth: '94vw', background: '#141722', padding: 18, gap: 10 }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <b style={{ fontSize: 14 }}>{tplEditId ? '编辑工作区模板' : '新建用户自定义模板'}</b>
               <button className="icon-btn" onClick={() => setShowTplModal(false)}><X size={15} /></button>

@@ -47,17 +47,27 @@ interface DragState {
   copyMode: boolean;
 }
 
-/** 路径所在卷的根：/Volumes/xxx → 该卷；其余 → 系统根 /。用于判断「同盘 / 跨盘」。 */
+/** 路径所在卷的根：Windows 盘符 / UNC / macOS /Volumes/xxx；其余 → 系统根 /。 */
 export function volumeRootOf(p: string): string {
+  if (/^[A-Za-z]:[\\/]/.test(p)) return `${p.slice(0, 2).toUpperCase()}\\`;
+  if (p.startsWith('\\\\')) {
+    const parts = p.slice(2).split(/[\\/]/).filter(Boolean);
+    return parts.length >= 2 ? `\\\\${parts[0]}\\${parts[1]}` : p;
+  }
   const parts = p.split('/').filter(Boolean);
   if (parts[0] === 'Volumes' && parts[1]) return `/Volumes/${parts[1]}`;
   return '/';
 }
 
 function dirNameOf(p: string): string {
-  const i = p.lastIndexOf('/');
-  return i > 0 ? p.slice(0, i) : '/';
+  const i = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+  if (i < 0) return p;
+  if (i === 0) return p[0];
+  if (i === 2 && /^[A-Za-z]:/.test(p)) return p.slice(0, 3);
+  return p.slice(0, i);
 }
+
+const IS_MAC_PLATFORM = /Mac/i.test(navigator.platform || navigator.userAgent || '');
 
 function fmtSize(n: number): string {
   if (!n) return '-';
@@ -224,7 +234,7 @@ export function DualPaneView({
       armed: false,
       overPane: null,
       overFolder: null,
-      copyMode: e.metaKey,
+      copyMode: e.metaKey || e.ctrlKey,
     });
   };
 
@@ -247,7 +257,7 @@ export function DualPaneView({
           }
         }
       }
-      setDragState({ ...d, x: e.clientX, y: e.clientY, armed, overPane, overFolder, copyMode: e.metaKey });
+      setDragState({ ...d, x: e.clientX, y: e.clientY, armed, overPane, overFolder, copyMode: e.metaKey || e.ctrlKey });
     };
 
     const onUp = (e: MouseEvent) => {
@@ -255,7 +265,7 @@ export function DualPaneView({
       if (!d) return;
       const targetPane = d.overPane ? panesRef.current[d.overPane] : null;
       const dest = d.overFolder || (targetPane && targetPane.currentPath) || '';
-      const forceCopy = e.metaKey || d.copyMode;
+      const forceCopy = e.metaKey || e.ctrlKey || d.copyMode;
       setDragState(null);
       if (!d.armed || !dest) return;
       if (!d.overFolder && d.overPane === d.from) return;
@@ -265,7 +275,7 @@ export function DualPaneView({
     const onKey = (e: KeyboardEvent) => {
       const d = dragRef.current;
       if (!d) return;
-      if (e.key === 'Meta' || e.key === 'Control') setDragState({ ...d, copyMode: e.metaKey });
+      if (e.key === 'Meta' || e.key === 'Control') setDragState({ ...d, copyMode: e.metaKey || e.ctrlKey });
     };
 
     window.addEventListener('mousemove', onMove);
@@ -444,7 +454,7 @@ export function DualPaneView({
           <Columns2 size={13} /> 双栏文件管理
         </span>
         <span className="dam-dual-hint">
-          按住文件拖到另一栏＝同一磁盘移动 / 跨磁盘复制；按住 ⌘ 一律复制；也可拖到另一栏里的某个文件夹上
+          {`按住文件拖到另一栏＝同一磁盘移动 / 跨磁盘复制；按住 ${IS_MAC_PLATFORM ? '⌘' : 'Ctrl'} 一律复制；也可拖到另一栏里的某个文件夹上`}
         </span>
         <span style={{ flex: 1 }} />
         <button

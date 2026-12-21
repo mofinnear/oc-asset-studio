@@ -135,6 +135,8 @@ interface Props {
   onRefreshTags?: () => void;
   refreshing?: boolean;
   onNotify: (msg: string) => void;
+  onGoLibrary?: () => void;
+  onGoIngest?: () => void;
 }
 
 export const RosterView: React.FC<Props> = ({
@@ -145,6 +147,8 @@ export const RosterView: React.FC<Props> = ({
   isActive = true,
   lastFocusAssetId = null,
   onOpenLineage,
+  onGoLibrary,
+  onGoIngest,
   onRefresh,
   onRefreshTags,
   refreshing = false,
@@ -3399,11 +3403,48 @@ export const RosterView: React.FC<Props> = ({
           )}
         </>
       ) : (() => {
+        if (characters.length === 0) {
+          return (
+            <div className="empty-onboarding">
+              <div className="empty-onboarding-icon"><Users size={28} /></div>
+              <div className="empty-onboarding-title">还没有角色数据</div>
+              <div className="empty-onboarding-desc">
+                角色图鉴会自动同步数据目录下 <code>prompts/anime-protagonist-roster.md</code> 与{' '}
+                <code>final-protagonist-prompts.md</code> 中的角色设定表。
+                你也可以先在素材库整理角色图，或扫描包含角色表的目录。
+              </div>
+              <div className="empty-onboarding-actions">
+                {onGoLibrary && (
+                  <button className="btn btn-primary btn-sm" onClick={onGoLibrary}>
+                    <ImageIcon size={13} /> 去素材库整理素材
+                  </button>
+                )}
+                {onGoIngest && (
+                  <button className="btn btn-sm" onClick={onGoIngest}>
+                    <FolderPlus size={13} /> 去扫描 / 添加目录
+                  </button>
+                )}
+              </div>
+              <div className="empty-onboarding-hint">
+                同步源文件就绪后，点击顶栏刷新按钮即可重新同步角色图鉴。
+              </div>
+            </div>
+          );
+        }
         const renderCharCard = (c: CharacterItem) => (
           <div
             key={c.id}
             className="dam-tile"
+            role="button"
+            tabIndex={0}
+            aria-label={`角色 ${c.name_zh}`}
             onClick={() => setSelected(c)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setSelected(c);
+              }
+            }}
             style={{ cursor: 'pointer', overflow: 'hidden' }}
           >
             <div className="dam-tile-media">

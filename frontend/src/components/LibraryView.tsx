@@ -22,6 +22,7 @@ import {
   Grid,
   HardDrive,
   Images,
+  Inbox,
   Layers,
   LayoutGrid,
   List,
@@ -86,6 +87,8 @@ interface Props {
   onOpenLineage: (assetId: number, compareId?: number) => void;
   onRefreshAll: () => void;
   onNotify: (msg: string) => void;
+  /** 空库引导：跳到扫描打包页添加目录/扫描 */
+  onOpenIngest?: () => void;
 }
 
 /** 文档等非图片资产没有像素尺寸，改用文件体积展示。 */
@@ -139,6 +142,7 @@ export const LibraryView: React.FC<Props> = ({
   onOpenLineage,
   onRefreshAll,
   onNotify,
+  onOpenIngest,
 }) => {
   const isAnimeMode = !activeTemplate || activeTemplate.slug === 'anime_oc';
   const workspacePreset = activeTemplate?.slug || 'anime_oc';
@@ -1430,7 +1434,17 @@ export const LibraryView: React.FC<Props> = ({
         }}
         className={`dam-tile ${isActive ? 'active' : ''} ${isChecked ? 'checked' : ''}`}
         title={showTileCaption ? undefined : a.filename}
+        role="button"
+        tabIndex={0}
+        aria-label={`素材 ${a.filename}`}
+        aria-pressed={isChecked || isActive}
         onClick={(e) => handleTileClick(a, e)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            handleTileClick(a, e as unknown as React.MouseEvent);
+          }
+        }}
         onContextMenu={(e) => handleAssetContextMenu(a, e)}
         onDoubleClick={() => {
           loadDetail(a.id);
@@ -2534,9 +2548,32 @@ export const LibraryView: React.FC<Props> = ({
             }}
           >
             {items.length === 0 && !loading ? (
-              <div style={{ textAlign: 'center', padding: 60, color: 'var(--text-dim)' }}>
-                没有匹配的素材，请尝试调整筛选条件。
-              </div>
+              (summary?.total_assets ?? 0) === 0 ? (
+                <div className="empty-onboarding">
+                  <div className="empty-onboarding-icon"><Images size={28} /></div>
+                  <div className="empty-onboarding-title">素材库还是空的</div>
+                  <div className="empty-onboarding-desc">
+                    添加一个本地素材目录并扫描入库，或者直接把图片 / 文件夹拖进窗口。
+                  </div>
+                  <div className="empty-onboarding-actions">
+                    <button className="btn btn-primary btn-sm" onClick={() => setShowPathSettings(true)}>
+                      <FolderPlus size={13} /> 添加素材目录
+                    </button>
+                    {onOpenIngest && (
+                      <button className="btn btn-sm" onClick={onOpenIngest}>
+                        <Inbox size={13} /> 去扫描入库
+                      </button>
+                    )}
+                  </div>
+                  <div className="empty-onboarding-hint">
+                    添加目录后可扫描图片与文档，并在这里打标签、评分、定稿。
+                  </div>
+                </div>
+              ) : (
+                <div style={{ textAlign: 'center', padding: 60, color: 'var(--text-dim)' }}>
+                  没有匹配的素材，请尝试调整筛选条件或清除搜索。
+                </div>
+              )
             ) : layoutMode === 'masonry' ? (
               <div className="dam-masonry">
                 {masonryColumns.map((colItems, ci) => (

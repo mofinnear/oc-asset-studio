@@ -9,6 +9,8 @@ interface Props {
   onRefreshAll: () => void;
 }
 
+const IS_WINDOWS_PLATFORM = /Windows/i.test(navigator.platform || navigator.userAgent || '');
+
 export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefreshAll }) => {
   const [roots, setRoots] = useState<ScanRoot[]>([]);
   const [newRootPath, setNewRootPath] = useState('');
@@ -42,7 +44,7 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
   const [syncBusy, setSyncBusy] = useState(false);
 
   // Local NAS Scheduled Backup state
-  const [nasTarget, setNasTarget] = useState('/Volumes/NAS_4TB/OC-Asset-Studio-Backup');
+  const [nasTarget, setNasTarget] = useState('');
   const [nasSchedule, setNasSchedule] = useState<'off' | 'hourly' | 'daily' | 'weekly'>('daily');
   const [nasHour, setNasHour] = useState(3);
   const [nasMinute, setNasMinute] = useState(0);
@@ -74,7 +76,7 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
   const loadNasState = async () => {
     try {
       const nas = await api.getNasBackup();
-      setNasTarget(nas.config.target_dir || '/Volumes/NAS_4TB/OC-Asset-Studio-Backup');
+      setNasTarget(nas.config.target_dir || '');
       setNasSchedule(nas.config.enabled ? nas.config.schedule_kind : 'off');
       setNasHour(nas.config.hour ?? 3);
       setNasMinute(nas.config.minute ?? 0);
@@ -217,7 +219,7 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
           <input
             className="input"
             style={{ flex: 1 }}
-            placeholder="追加新的本地扫描目录绝对路径（例如 /Volumes/JD_SSD/00_Agents/Antigravity/输出/2026-12-04-...）"
+            placeholder={IS_WINDOWS_PLATFORM ? '追加新的本地扫描目录绝对路径（例如 D:\\Artworks\\OC-2026）' : '追加新的本地扫描目录绝对路径（例如 /Volumes/JD_SSD/.../2026-12-04-...）'}
             value={newRootPath}
             onChange={(e) => setNewRootPath(e.target.value)}
           />
@@ -264,10 +266,10 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
           </div>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1.8fr 150px auto', gap: 8, alignItems: 'center' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8, alignItems: 'center' }}>
           <input
             className="input mono"
-            placeholder="/Volumes/NAS_4TB/OC-Asset-Studio-Backup"
+            placeholder={IS_WINDOWS_PLATFORM ? 'D:\\Backups\\OC-Asset-Studio-Backup' : '/Volumes/NAS_4TB/OC-Asset-Studio-Backup'}
             value={nasTarget}
             onChange={(e) => setNasTarget(e.target.value)}
             title="本地已挂载 NAS 的备份目标目录"
@@ -581,7 +583,7 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
         )}
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1.35fr 1fr', gap: 16 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 16 }}>
         {/* Batch Claim */}
         <div className="section-box">
           <div className="section-label">
@@ -589,7 +591,7 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
             <span className="chip chip-accent">已选 {selectedIds.length}</span>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 6 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: 6 }}>
             <select className="select" value={claimCharId} onChange={(e) => setClaimCharId(e.target.value)}>
               <option value="">关联主角（可选）</option>
               {characters.map((c) => (
@@ -677,7 +679,7 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
             ))}
           </select>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 6 }}>
             <input
               className="input"
               placeholder="作品标题（如 Summer Morning Nagi）"
@@ -692,7 +694,7 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
             />
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.5fr', gap: 6 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 6 }}>
             <input
               className="input"
               placeholder="品牌署名"

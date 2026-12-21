@@ -10,6 +10,7 @@ import {
   Copy,
   FileText,
   FolderPlus,
+  GitBranch,
   Image as ImageIcon,
   Link2,
   PanelRightClose,
@@ -89,6 +90,7 @@ interface Props {
   onRefreshTags?: () => void;
   returnLabel?: string;
   onBack?: () => void;
+  onGoLibrary?: () => void;
   onSelectFocus: (id: number) => void;
   onNotify: (msg: string) => void;
 }
@@ -101,6 +103,7 @@ export const LineageWorkbench: React.FC<Props> = ({
   onRefreshTags: _onRefreshTags,
   returnLabel,
   onBack,
+  onGoLibrary,
   onSelectFocus,
   onNotify,
 }) => {
@@ -531,7 +534,25 @@ export const LineageWorkbench: React.FC<Props> = ({
   if (!focusAssetId || !detail) {
     return (
       <div className="scroll-area" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-muted)' }}>
-        请先从「角色图鉴」或「资产画廊」任选一张定妆表或壁纸进入演进对比台。
+        <div className="empty-onboarding">
+          <div className="empty-onboarding-icon"><GitBranch size={28} /></div>
+          <div className="empty-onboarding-title">选择一个素材开始对比</div>
+          <div className="empty-onboarding-desc">
+            请先从「素材库」或「角色图鉴」选择一张定妆表或壁纸，再从详情里的演进按钮进入对比台。
+          </div>
+          <div className="empty-onboarding-actions">
+            {onGoLibrary && (
+              <button className="btn btn-primary btn-sm" onClick={onGoLibrary}>
+                去素材库选择素材
+              </button>
+            )}
+            {onBack && (
+              <button className="btn btn-sm" onClick={onBack}>
+                <ArrowLeft size={13} /> {returnLabel || '返回上一页'}
+              </button>
+            )}
+          </div>
+        </div>
       </div>
     );
   }

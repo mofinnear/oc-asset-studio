@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Bot, FileCheck2, FolderTree, GitBranch, Globe, Images, Inbox, Layers, MapPin, Plus, Puzzle, RefreshCw, SlidersHorizontal } from 'lucide-react';
 import { api } from './api';
 import { AgentDrawer } from './components/AgentDrawer';
-import { BridgeExplorerView } from './components/BridgeExplorerView';
+import { BridgeTabs } from './components/BridgeTabs';
 import { IngestPackView } from './components/IngestPackView';
 import { LibraryView } from './components/LibraryView';
 import { LineageWorkbench } from './components/LineageWorkbench';
@@ -40,8 +40,15 @@ const TOPBAR_KEYS = [
 /** 模块页签（角色图鉴 / 场景库 / 自定义模块）各自单独一个 key，slug 决定 */
 const modTopbarKey = (slug: string) => `nav_mod_${slug}`;
 
-/** 默认显示「文件浏览 + 素材库 + 角色图鉴」，其余可按需在顶栏设置中开关 */
-const TOPBAR_DEFAULT_KEYS: string[] = ['nav_bridge', 'nav_library', 'nav_mod_anime_oc', 'btn_refresh'];
+/** 默认显示核心工作流入口：文件浏览 / 素材库 / 角色图鉴 / 演进对比台 / 扫描打包 */
+const TOPBAR_DEFAULT_KEYS: string[] = [
+  'nav_bridge',
+  'nav_library',
+  'nav_mod_anime_oc',
+  'nav_lineage',
+  'nav_ingest',
+  'btn_refresh',
+];
 
 const TOPBAR_STORE_KEY = 'studio_topbar_items';
 
@@ -55,7 +62,13 @@ const readTopbarVisible = (): string[] => {
     if (raw !== null) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        return parsed.filter((k): k is string => typeof k === 'string' && isKnownTopbarKey(k));
+        const filtered = parsed.filter((k): k is string => typeof k === 'string' && isKnownTopbarKey(k));
+        // 旧版本默认集合自动升级到新默认（文件浏览/素材库/角色图鉴/演进/扫描），用户自定义的不动
+        const oldDefault = ['nav_bridge', 'nav_library', 'nav_mod_anime_oc', 'btn_refresh'];
+        if (filtered.length === oldDefault.length && oldDefault.every((k) => filtered.includes(k))) {
+          return TOPBAR_DEFAULT_KEYS;
+        }
+        return filtered;
       }
     }
   } catch {
@@ -99,6 +112,8 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [topbarOpen, setTopbarOpen] = useState(false);
   const [visibleTopbar, setVisibleTopbar] = useState<string[]>(readTopbarVisible);
+  // 首次访问「文件浏览」前不挂载，避免冷启动时后台预取默认目录并弹出无关错误
+  const [bridgeVisited, setBridgeVisited] = useState<boolean>(tab === 'bridge');
 
   const enabledModules = templates.filter((x) => x.enabled);
   const activeTemplate = templates.find((x) => x.slug === activeSlug) || enabledModules[0] || templates[0] || null;
@@ -150,6 +165,10 @@ export default function App() {
     window.addEventListener('studio:assets-changed', onAssetsChanged);
     return () => window.removeEventListener('studio:assets-changed', onAssetsChanged);
   }, []);
+
+  useEffect(() => {
+    if (tab === 'bridge') setBridgeVisited(true);
+  }, [tab]);
 
   useEffect(() => {
     if (!topbarOpen && !modulesOpen) return;
@@ -311,6 +330,31 @@ export default function App() {
     } catch (e: any) {
       notify(`切换模块失败: ${e.message}`);
     }
+  };
+
+  const handleRestoreDefaultTopbar = async () => {
+    try {
+      const anime = templates.find((x) => x.slug === 'anime_oc');
+      if (anime && !anime.enabled) {
+        await api.toggleTemplate(anime.id, true);
+        await refreshCore();
+      }
+    } catch (e: any) {
+      notify(`恢复默认入口失败: ${e.message}`);
+    }
+    setVisibleTopbar([...TOPBAR_DEFAULT_KEYS]);
+  };
+
+  const handleShowAllTopbar = async () => {
+    const disabled = templates.filter((x) => !x.enabled);
+    try {
+      await Promise.all(disabled.map((x) => api.toggleTemplate(x.id, true)));
+      if (disabled.length > 0) await refreshCore();
+    } catch (e: any) {
+      notify(`启用全部模块失败: ${e.message}`);
+    }
+    const allSlugs = templates.map((x) => x.slug);
+    setVisibleTopbar([...TOPBAR_KEYS, ...allSlugs.map((s) => modTopbarKey(s))]);
   };
 
   const handleCreateCustomModule = async () => {
@@ -532,8 +576,10 @@ export default function App() {
               setModulesOpen(false);
             }}
             title="顶栏显示设置：勾选要保留的入口，不需要就先隐藏"
+            aria-label="顶栏显示设置"
+            style={{ width: 'auto', padding: '0 8px', gap: 4, fontSize: 11.5 }}
           >
-            <SlidersHorizontal size={14} />
+            <SlidersHorizontal size={14} /> 顶栏
           </button>
 
           {topbarOpen && (
@@ -636,7 +682,7 @@ export default function App() {
               >
                 <button
                   className="btn btn-sm"
-                  onClick={() => setVisibleTopbar([...TOPBAR_DEFAULT_KEYS])}
+                  onClick={handleRestoreDefaultTopbar}
                   style={{ justifyContent: 'center' }}
                 >
                   恢复默认
@@ -650,7 +696,7 @@ export default function App() {
                 </button>
                 <button
                   className="btn btn-sm"
-                  onClick={() => setVisibleTopbar([...TOPBAR_KEYS, ...enabledModules.map((m) => modTopbarKey(m.slug))])}
+                  onClick={handleShowAllTopbar}
                   style={{ justifyContent: 'center' }}
                 >
                   全部显示
@@ -663,14 +709,16 @@ export default function App() {
       </header>
 
       <main className="main-body">
-        <div style={{ display: tab === 'bridge' ? 'flex' : 'none', flex: 1, width: '100%', height: '100%', minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
-          <BridgeExplorerView
-            lang={lang}
-            isActive={tab === 'bridge'}
-            onRefreshLibrary={refreshCore}
-            onNotify={notify}
-          />
-        </div>
+        {bridgeVisited && (
+          <div style={{ display: tab === 'bridge' ? 'flex' : 'none', flex: 1, width: '100%', height: '100%', minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
+            <BridgeTabs
+              lang={lang}
+              isActive={tab === 'bridge'}
+              onRefreshLibrary={refreshCore}
+              onNotify={notify}
+            />
+          </div>
+        )}
         <div style={{ display: tab === 'library' ? 'flex' : 'none', flex: 1, width: '100%', height: '100%', minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
           <LibraryView
             summary={summary}
@@ -686,6 +734,7 @@ export default function App() {
             onOpenLineage={openLineage}
             onRefreshAll={refreshCore}
             onNotify={notify}
+            onOpenIngest={() => setTab('ingest')}
           />
         </div>
         {activeTemplate && activeTemplate.slug === 'anime_oc' && (
@@ -702,6 +751,8 @@ export default function App() {
               onRefreshTags={refreshCore}
               refreshing={scanning}
               onNotify={notify}
+              onGoLibrary={() => setTab('library')}
+              onGoIngest={() => setTab('ingest')}
             />
           </div>
         )}
@@ -726,6 +777,7 @@ export default function App() {
             focusAssetId={focusAssetId}
             initialCompareId={compareAssetId}
             navAssetIds={lineageNavIds}
+            onGoLibrary={() => setTab('library')}
             tags={tags}
             onRefreshTags={refreshCore}
             returnLabel={lineageBackLabel}
@@ -754,7 +806,11 @@ export default function App() {
         onNotify={notify}
       />
 
-      {toast && <div className="toast">{toast}</div>}
+      {toast && (
+        <div className="toast" role="status" aria-live="polite" title={toast}>
+          {toast}
+        </div>
+      )}
     </div>
   );
 }

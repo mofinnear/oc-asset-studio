@@ -20,6 +20,8 @@ export const ScenesHubView: React.FC<Props> = ({ onOpenLineage, onNotify }) => {
   // Quick add landmark (foreign-keyed to existing `worlds` table — no duplicate world storage!)
   const [showAdd, setShowAdd] = useState(false);
   const [newWorldId, setNewWorldId] = useState<string>('');
+  const [newWorldName, setNewWorldName] = useState<string>('');
+  const [creatingWorld, setCreatingWorld] = useState(false);
   const [newWlCode, setNewWlCode] = useState<string>('WL-I');
   const [newName, setNewName] = useState('');
   const [newAtmos, setNewAtmos] = useState('');
@@ -83,6 +85,27 @@ export const ScenesHubView: React.FC<Props> = ({ onOpenLineage, onNotify }) => {
       );
     });
   }, [sceneAssets, activeWorldId, worlds, filteredLocations, q]);
+
+  const handleCreateWorld = async () => {
+    if (!newWorldName.trim()) return onNotify('请填写作品 / 世界观名称');
+    setCreatingWorld(true);
+    try {
+      const res = await api.saveWorld({
+        name: newWorldName.trim(),
+        era: '',
+        environment_desc: '',
+        art_direction: '',
+      });
+      setNewWorldName('');
+      await loadAll();
+      if (res && (res as any).id) setNewWorldId(String((res as any).id));
+      onNotify('已创建作品世界观，现在可以添加场景地标');
+    } catch (e: any) {
+      onNotify(`创建世界观失败: ${e.message}`);
+    } finally {
+      setCreatingWorld(false);
+    }
+  };
 
   const handleAddLocation = async () => {
     if (!newWorldId || !newName.trim()) return onNotify('请选择所属世界观并填写场景地标名称');
@@ -152,6 +175,21 @@ export const ScenesHubView: React.FC<Props> = ({ onOpenLineage, onNotify }) => {
       {showAdd && (
         <div className="section-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div className="section-label"><span>新增场景地标（外键关联已有世界观）</span></div>
+          {worlds.length === 0 && (
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>还没有世界观，先创建一个：</span>
+              <input
+                className="input"
+                style={{ flex: 1, minWidth: 180 }}
+                placeholder="作品 / 世界观名称（如：海滨胶片物语）"
+                value={newWorldName}
+                onChange={(e) => setNewWorldName(e.target.value)}
+              />
+              <button className="btn btn-sm" disabled={creatingWorld || !newWorldName.trim()} onClick={handleCreateWorld}>
+                <Globe size={12} /> 创建世界观
+              </button>
+            </div>
+          )}
           <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 100px 1.4fr 1.2fr', gap: 8 }}>
             <select className="select" value={newWorldId} onChange={(e) => setNewWorldId(e.target.value)}>
               <option value="">选择所属世界观…</option>
@@ -184,7 +222,9 @@ export const ScenesHubView: React.FC<Props> = ({ onOpenLineage, onNotify }) => {
         </div>
         {filteredLocations.length === 0 ? (
           <div style={{ color: 'var(--text-dim)', padding: '14px 0', fontSize: 12.5 }}>
-            当前筛选条件下暂无地标记录。
+            {locations.length === 0
+              ? '还没有场景地标。点右上角「新增场景地标」开始建立你的世界观地标设定。'
+              : '当前筛选条件下暂无地标记录。'}
           </div>
         ) : (
           <div className="grid-cards">

@@ -1,0 +1,145 @@
+name: Release Windows Desktop (with SignPath)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      enable_signing:
+        description: 'Submit artifact to SignPath Foundation for Authenticode signing'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Windows Desktop Bundle
+    runs-on: windows-latest
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      bundle-name: ${{ steps.pack.outputs.bundle-name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            backend/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('backend/Cargo.toml', 'backend/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build frontend and Windows desktop executables
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_and_run.ps1 -BuildOnly
+
+      - name: Package portable Windows zip
+        id: pack
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          $bundleName = "OC-Asset-Studio-$tag-windows-x64.zip"
+          New-Item -ItemType Directory -Force -Path release-staging | Out-Null
+          $zipPath = Join-Path (Resolve-Path release-staging).Path $bundleName
+          Compress-Archive -Path .\dist-windows\* -DestinationPath $zipPath -Force
+          echo "bundle-name=$bundleName" >> $env:GITHUB_OUTPUT
+
+      - name: Upload unsigned Windows bundle artifact
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-unsigned
+          path: release-staging/*.zip
+          if-no-files-found: error
+
+  sign:
+    name: Sign via SignPath Foundation
+    needs: build
+    runs-on: ubuntu-latest
+    if: >-
+      vars.SIGNPATH_ORGANIZATION_ID != '' &&
+      (github.event_name == 'push' || inputs.enable_signing == true)
+    steps:
+      - name: Submit signing request to SignPath
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'oc-asset-studio' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ needs.build.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-output
+
+      - name: Upload signed Windows bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-signed
+          path: signed-output/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build, sign]
+    runs-on: ubuntu-latest
+    if: >-
+      always() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.build.result == 'success' &&
+      (needs.sign.result == 'success' || needs.sign.result == 'skipped')
+    steps:
+      - name: Download signed artifact (when SignPath is configured)
+        if: needs.sign.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-signed
+          path: dist-release
+
+      - name: Download unsigned artifact (fallback before SignPath is configured)
+        if: needs.sign.result == 'skipped'
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-unsigned
+          path: dist-release
+
+      - name: Normalize release filename and compute SHA256
+        shell: bash
+        run: |
+          cd dist-release
+          BUNDLE="${{ needs.build.outputs.bundle-name }}"
+          if [ ! -f "$BUNDLE" ]; then
+            FIRST_ZIP=$(ls -1 *.zip | head -n 1)
+            if [ -n "$FIRST_ZIP" ] && [ "$FIRST_ZIP" != "$BUNDLE" ]; then
+              mv "$FIRST_ZIP" "$BUNDLE"
+            fi
+          fi
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-release/*.zip
+            dist-release/SHA256SUMS.txt
+          generate_release_notes: true

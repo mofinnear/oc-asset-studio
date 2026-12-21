@@ -15,10 +15,25 @@
 - 编译产物与缓存：`/Volumes/LQ1000/oc-asset-studio-target.noindex/` 与 `/Volumes/LQ1000/build-cache.noindex/oc-asset-studio/`
 
 ## 启动方式
+
+### Windows 桌面客户端（推荐）
+直接运行绿色版目录中的 `OC Asset Studio.exe`（内置原生 WebView2 独立应用窗口，无需命令行与外部浏览器）。本地自行编译打包可执行：
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_and_run.ps1 -BuildOnly
+```
+
+### macOS / 服务端模式
 ```bash
 /Volumes/JD_SSD/10_代码/oc-asset-studio/scripts/start.sh
 ```
 浏览器打开 `http://127.0.0.1:8788`。
+
+## 代码签名政策（Code Signing Policy）
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- 本项目的所有官方 Windows 发行版均通过公开的 GitHub Actions 工作流（`.github/workflows/release-windows.yml`）直接从本仓库源码构建并提交签名；
+- 本项目不会收集或上传用户本地素材与隐私数据；提交、审核与发版权限仅限仓库维护者。
+- 详细配置见 [docs/SIGNPATH_SETUP.md](docs/SIGNPATH_SETUP.md)。
 
 ## Codex / Agent 出图记账 CLI
 ```bash

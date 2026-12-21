@@ -1,24 +1,32 @@
 use anyhow::{bail, Result};
 use base64::Engine as _;
-use regex::Regex;
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::process::Command;
 
-use crate::config::{thumb_dir, SAFE_RM_BIN};
+use crate::config::thumb_dir;
 use crate::db::{
     get_provider_with_secret, get_summary, list_characters, list_collections, list_tags, open_conn,
     query_assets, sync_fts_for_asset, sync_fts_for_assets, utc_now_iso, AssetFilter,
 };
 use crate::models::{AgentChatMessage, AgentChatResp, AgentToolTrace};
+use crate::path_utils::{normalize_stored_path, path_key};
+use crate::trash;
 
-/// Hard safety gate: NEVER hard-delete! Always move via `safe-rm` into `99_待删除/`
-/// and record in `pending_deletes` so the user can review or one-click restore.
+/// Hard safety gate: moves assets to a reviewable quarantine and records restore metadata.
 pub fn stage_assets_for_deletion(
     asset_ids: &[i64],
     reason: &str,
     requested_by: &str,
+) -> Result<Value> {
+    stage_assets_for_deletion_with_options(asset_ids, reason, requested_by, false)
+}
+
+pub fn stage_assets_for_deletion_with_options(
+    asset_ids: &[i64],
+    reason: &str,
+    requested_by: &str,
+    remove_all_aliases: bool,
 ) -> Result<Value> {
     let conn = open_conn()?;
     let now = utc_now_iso();
@@ -32,150 +40,188 @@ pub fn stage_assets_for_deletion(
         }
     );
 
-    let arrow_re = Regex::new(r"已挪：(.+?)\s*→\s*(.+?)(?:（|$)")?;
     let mut staged = Vec::new();
+    let mut staged_ids = Vec::new();
     let mut errors = Vec::new();
 
-    for &aid in asset_ids {
+    for &asset_id in asset_ids {
         let primary_path: Option<String> = conn
             .query_row(
                 "SELECT primary_path FROM assets WHERE id = ?1 AND is_removed = 0",
-                [aid],
+                [asset_id],
                 |r| r.get(0),
             )
             .ok();
-        let Some(orig_path) = primary_path else {
-            errors.push(format!("资产 #{} 不存在或已在待删队列", aid));
+        let Some(raw_path) = primary_path else {
+            errors.push(format!("资产 #{} 不存在或已在待删队列", asset_id));
             continue;
         };
+        let primary_normalized = normalize_stored_path(&raw_path);
 
-        let mut trash_path = String::new();
-        if PathBuf::from(&orig_path).exists() {
-            if PathBuf::from(SAFE_RM_BIN).exists() {
-                let out = Command::new(SAFE_RM_BIN)
-                    .arg("--原因")
-                    .arg(&safe_reason)
-                    .arg(&orig_path)
-                    .output()?;
-                let text = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                if !out.status.success() {
-                    errors.push(format!("safe-rm 拒绝移动 #{}: {}", aid, text.trim()));
-                    continue;
+        let aliases: Vec<(i64, String, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, file_path, exists_on_disk FROM asset_aliases WHERE asset_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map([asset_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .filter_map(|row| row.ok())
+                .collect();
+            rows
+        };
+
+        let mut target_paths: Vec<String> = Vec::new();
+        if remove_all_aliases {
+            let mut seen_keys = std::collections::HashSet::new();
+            for (_alias_id, file_path, exists_on_disk) in &aliases {
+                if *exists_on_disk != 0 {
+                    let norm = normalize_stored_path(file_path);
+                    if seen_keys.insert(path_key(&norm)) {
+                        target_paths.push(norm);
+                    }
                 }
-                if let Some(caps) = arrow_re.captures(&text) {
-                    trash_path = caps[2].trim().to_string();
-                }
-            } else {
-                // Cross-platform quarantine fallback (Windows / Linux / generic macOS): NEVER hard-delete
-                let orig = PathBuf::from(&orig_path);
-                let parent = orig.parent().unwrap_or_else(|| std::path::Path::new("."));
-                let day = chrono::Local::now().format("%Y-%m-%d").to_string();
-                let qdir = parent.join(".studio-trash").join(day);
-                std::fs::create_dir_all(&qdir)?;
-                let fname = orig.file_name().unwrap_or_default();
-                let dst = qdir.join(fname);
-                std::fs::rename(&orig, &dst)?;
-                trash_path = dst.to_string_lossy().to_string();
             }
+            if seen_keys.insert(path_key(&primary_normalized)) {
+                target_paths.push(primary_normalized.clone());
+            }
+        } else {
+            target_paths.push(primary_normalized.clone());
         }
 
-        conn.execute(
-            "UPDATE asset_aliases SET exists_on_disk = 0 WHERE file_path = ?1",
-            [&orig_path],
-        )?;
-        conn.execute(
-            "INSERT INTO pending_deletes (asset_id, original_path, trash_path, reason, requested_by, restored, created_at) VALUES (?1,?2,?3,?4,?5,0,?6)",
-            params![aid, orig_path, trash_path, reason.trim(), requested_by, now],
-        )?;
+        let mut asset_staged_any = false;
+        for original_path in target_paths {
+            let trash_path = match trash::move_to_trash(&PathBuf::from(&original_path), &safe_reason) {
+                Ok(path) => normalize_stored_path(&path),
+                Err(error) => {
+                    errors.push(format!("资产 #{} 移入待删除区失败: {}", asset_id, error));
+                    continue;
+                }
+            };
+
+            let target_key = path_key(&original_path);
+            for (alias_id, file_path, _) in &aliases {
+                if path_key(file_path) == target_key {
+                    conn.execute(
+                        "UPDATE asset_aliases SET exists_on_disk = 0 WHERE id = ?1",
+                        [*alias_id],
+                    )?;
+                }
+            }
+            conn.execute(
+                "INSERT INTO pending_deletes (asset_id, original_path, trash_path, reason, requested_by, restored, created_at) VALUES (?1,?2,?3,?4,?5,0,?6)",
+                params![asset_id, original_path, trash_path, reason.trim(), requested_by, now],
+            )?;
+
+            asset_staged_any = true;
+            staged.push(json!({
+                "asset_id": asset_id,
+                "original_path": original_path,
+                "trash_path": trash_path
+            }));
+        }
+
+        if !asset_staged_any {
+            continue;
+        }
 
         let remaining: i64 = conn.query_row(
             "SELECT COUNT(*) FROM asset_aliases WHERE asset_id = ?1 AND exists_on_disk = 1",
-            [aid],
+            [asset_id],
             |r| r.get(0),
         )?;
         if remaining == 0 {
             conn.execute(
-                "UPDATE assets SET is_removed = 1, updated_at = ?1 WHERE id = ?2",
-                params![now, aid],
+                "UPDATE assets SET is_removed = 1, on_disk = 0, updated_at = ?1 WHERE id = ?2",
+                params![now, asset_id],
             )?;
         } else if let Ok(next_primary) = conn.query_row::<String, _, _>(
             "SELECT file_path FROM asset_aliases WHERE asset_id = ?1 AND exists_on_disk = 1 LIMIT 1",
-            [aid],
+            [asset_id],
             |r| r.get(0),
         ) {
+            let path = PathBuf::from(&next_primary);
+            let filename = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let folder_name = path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             conn.execute(
-                "UPDATE assets SET primary_path = ?1, updated_at = ?2 WHERE id = ?3",
-                params![next_primary, now, aid],
+                "UPDATE assets SET primary_path = ?1, filename = ?2, folder_name = ?3, is_removed = 0, on_disk = 1, updated_at = ?4 WHERE id = ?5",
+                params![normalize_stored_path(&next_primary), filename, folder_name, now, asset_id],
             )?;
         }
 
-        staged.push(json!({
-            "asset_id": aid,
-            "original_path": orig_path,
-            "trash_path": trash_path
-        }));
+        staged_ids.push(asset_id);
     }
 
-    sync_fts_for_assets(&conn, asset_ids)?;
+    sync_fts_for_assets(&conn, &staged_ids)?;
     Ok(json!({
         "ok": true,
         "staged_count": staged.len(),
         "staged": staged,
         "errors": errors,
-        "notice": "所有文件均已通过 safe-rm 安全移入 99_待删除/，未经用户亲自确认不会真删除。"
+        "notice": format!(
+            "已安全移入待删除区（{}），未经用户亲自确认不会真删除，可在待删除审阅中一键还原。",
+            trash::quarantine_root().display()
+        )
     }))
 }
 
 pub fn restore_pending_delete(pending_id: i64) -> Result<Value> {
-    let conn = open_conn()?;
+    let (asset_id, raw_original_path, trash_path): (i64, String, String) = {
+        let conn = open_conn()?;
+        conn.query_row(
+            "SELECT asset_id, original_path, trash_path FROM pending_deletes WHERE id = ?1 AND restored = 0",
+            [pending_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
+    };
+    let original_path = normalize_stored_path(&raw_original_path);
+    trash::restore_from_trash(&trash_path, &original_path)?;
+
+    let mut conn = open_conn()?;
+    let tx = conn.transaction()?;
     let now = utc_now_iso();
-    let (asset_id, orig_path, trash_path): (i64, String, String) = conn.query_row(
-        "SELECT asset_id, original_path, trash_path FROM pending_deletes WHERE id = ?1 AND restored = 0",
-        [pending_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-
-    if !trash_path.is_empty() && PathBuf::from(&trash_path).exists() {
-        if PathBuf::from(SAFE_RM_BIN).exists() && !trash_path.contains(".studio-trash") {
-            let out = Command::new(SAFE_RM_BIN)
-                .arg("--撤销")
-                .arg(&trash_path)
-                .output()?;
-            if !out.status.success() {
-                bail!(
-                    "safe-rm --撤销 失败: {}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
-        } else {
-            let orig = PathBuf::from(&orig_path);
-            if let Some(p) = orig.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            std::fs::rename(&trash_path, &orig)?;
-        }
+    let existing_alias: Option<i64> = {
+        let mut stmt = tx.prepare("SELECT id, file_path FROM asset_aliases WHERE asset_id = ?1")?;
+        let rows = stmt
+            .query_map([asset_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(|row| row.ok())
+            .find(|(_, path)| path_key(path) == path_key(&original_path))
+            .map(|(id, _)| id);
+        rows
+    };
+    if let Some(alias_id) = existing_alias {
+        tx.execute(
+            "UPDATE asset_aliases SET file_path = ?1, folder_name = ?2, exists_on_disk = 1 WHERE id = ?3",
+            params![
+                original_path,
+                PathBuf::from(&original_path).parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                alias_id
+            ],
+        )?;
+    } else {
+        let path = PathBuf::from(&original_path);
+        let folder_name = path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        tx.execute(
+            "INSERT OR IGNORE INTO asset_aliases (asset_id, file_path, folder_name, is_archived_copy, exists_on_disk, discovered_at) VALUES (?1,?2,?3,0,1,?4)",
+            params![asset_id, original_path, folder_name, now],
+        )?;
     }
-
-    conn.execute("UPDATE pending_deletes SET restored = 1 WHERE id = ?1", [pending_id])?;
-    conn.execute(
-        "UPDATE asset_aliases SET exists_on_disk = 1 WHERE file_path = ?1",
-        [&orig_path],
+    tx.execute(
+        "UPDATE assets SET is_removed = 0, on_disk = 1, primary_path = ?1, filename = ?2, folder_name = ?3, updated_at = ?4 WHERE id = ?5",
+        params![
+            original_path,
+            PathBuf::from(&original_path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            PathBuf::from(&original_path).parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            now,
+            asset_id
+        ],
     )?;
-    conn.execute(
-        "UPDATE assets SET is_removed = 0, on_disk = 1, primary_path = ?1, updated_at = ?2 WHERE id = ?3",
-        params![orig_path, now, asset_id],
-    )?;
-    sync_fts_for_asset(&conn, asset_id)?;
+    tx.execute("UPDATE pending_deletes SET restored = 1 WHERE id = ?1", [pending_id])?;
+    sync_fts_for_asset(&tx, asset_id)?;
+    tx.commit()?;
 
     Ok(json!({
         "ok": true,
         "asset_id": asset_id,
-        "restored_path": orig_path
+        "restored_path": original_path
     }))
 }
 

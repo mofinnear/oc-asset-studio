@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8788;
@@ -77,6 +78,22 @@ pub fn cache_root() -> PathBuf {
     }
 }
 
+pub fn output_root() -> PathBuf {
+    if let Ok(value) = env::var("OC_STUDIO_OUTPUT_ROOT") {
+        if !value.trim().is_empty() {
+            return PathBuf::from(value.trim());
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        studio_dir().join("output")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        PathBuf::from(OUTPUT_ROOT)
+    }
+}
+
 pub fn thumb_dir() -> PathBuf {
     cache_root().join("thumbs")
 }
@@ -110,7 +127,67 @@ pub fn final_prompts_md() -> PathBuf {
 }
 
 pub fn build_pack_script() -> PathBuf {
-    studio_dir().join("scripts/build_pack.py")
+    if let Ok(value) = env::var("OC_STUDIO_BUILD_PACK_SCRIPT") {
+        if !value.trim().is_empty() {
+            return PathBuf::from(value.trim());
+        }
+    }
+
+    let studio_script = studio_dir().join("scripts/build_pack.py");
+    let mut candidates = vec![studio_script.clone()];
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("scripts/build_pack.py"));
+            if let Some(parent) = exe_dir.parent() {
+                candidates.push(parent.join("scripts/build_pack.py"));
+            }
+        }
+    }
+    candidates.push(cache_root().join("scripts/build_pack.py"));
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .unwrap_or(studio_script)
+}
+
+pub fn find_python() -> Option<(String, Vec<String>)> {
+    if let Ok(value) = env::var("OC_STUDIO_PYTHON") {
+        if !value.trim().is_empty() {
+            let command = value.trim().to_string();
+            if python_command_works(&command, &[]) {
+                return Some((command, Vec::new()));
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    let candidates: Vec<(&str, Vec<&str>)> = vec![
+        ("py", vec!["-3"]),
+        ("python", vec![]),
+        ("python3", vec![]),
+    ];
+    #[cfg(not(target_os = "windows"))]
+    let candidates: Vec<(&str, Vec<&str>)> = vec![("python3", vec![]), ("python", vec![])];
+
+    candidates.into_iter().find_map(|(command, args)| {
+        if python_command_works(command, &args) {
+            Some((
+                command.to_string(),
+                args.into_iter().map(str::to_string).collect(),
+            ))
+        } else {
+            None
+        }
+    })
+}
+
+fn python_command_works(command: &str, args: &[&str]) -> bool {
+    Command::new(command)
+        .args(args)
+        .arg("--version")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
 }
 
 pub fn ensure_runtime_dirs() -> anyhow::Result<()> {
@@ -179,9 +256,9 @@ pub fn is_supported_media_ext(path: &Path) -> bool {
 }
 
 pub fn discover_default_scan_roots() -> Vec<(String, String)> {
-    let root = Path::new(OUTPUT_ROOT);
+    let root = output_root();
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(root) else {
+    let Ok(entries) = fs::read_dir(&root) else {
         return out;
     };
     let mut dirs: Vec<PathBuf> = entries

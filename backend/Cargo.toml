@@ -12,6 +12,10 @@ name = "oc-asset-studio"
 path = "src/main.rs"
 
 [[bin]]
+name = "oc-asset-studio-desktop"
+path = "src/bin/desktop.rs"
+
+[[bin]]
 name = "studio-log"
 path = "src/bin/studio_log.rs"
 
@@ -40,3 +44,10 @@ sha2 = "0.10"
 tokio = { version = "1.43", features = ["full"] }
 tower-http = { version = "0.6", features = ["fs", "cors"] }
 walkdir = "2.5"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tao = "0.37"
+wry = "0.57"
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+tauri-winres = "0.3"

@@ -21,6 +21,7 @@ use crate::config::{
 use crate::db::{index_asset_color_buckets, init_db, open_conn, rebuild_fts, utc_now_iso};
 use crate::fs_browser::{classify_media_kind, parse_directory_manifest, ManifestEntry};
 use crate::models::ScanStats;
+use crate::path_utils::canonicalize_clean;
 
 fn hex_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -969,7 +970,17 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
         // v1.10：不穿透子文件夹时只看本层（max_depth 1 = 根目录 + 直接子项）。
         let walker = WalkDir::new(root_path);
         let walker = if *recursive { walker } else { walker.max_depth(1) };
-        for entry in walker.into_iter().filter_map(|e| e.ok()) {
+        for entry in walker
+            .into_iter()
+            .filter_entry(|entry| {
+                if entry.depth() == 0 || !entry.file_type().is_dir() {
+                    return true;
+                }
+                let name = entry.file_name().to_string_lossy();
+                !name.starts_with('.') && name != "99_待删除" && name != ".studio-trash" && name != "__pycache__"
+            })
+            .filter_map(|e| e.ok())
+        {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -1617,7 +1628,7 @@ pub fn run_scan(only_root_id: Option<i64>) -> Result<ScanStats> {
 /// can attach tags, ratings, notes, or stage-delete it without scanning an entire drive.
 pub fn ensure_single_file_indexed(path: &Path) -> Result<i64> {
     init_db()?;
-    let canon = fs::canonicalize(path)?;
+    let canon = canonicalize_clean(path)?;
     let file_str = canon.to_string_lossy().to_string();
     let conn = open_conn()?;
 

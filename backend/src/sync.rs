@@ -453,7 +453,7 @@ pub async fn push_encrypted_sync(profile_id: i64, passphrase: String) -> Result<
             if !cli_path.exists() {
                 bail!("未找到夸克网盘 CLI: {}", cli_path.display());
             }
-            let stage_dir = PathBuf::from(crate::config::CACHE_ROOT).join("cloud-backups");
+            let stage_dir = crate::config::cache_root().join("cloud-backups");
             fs::create_dir_all(&stage_dir)?;
             let day = chrono::Local::now().format("%Y-%m-%d").to_string();
             let file_path = stage_dir.join(format!("asset-studio-vault-{}.studio-sync.enc", day));
@@ -538,7 +538,7 @@ pub async fn pull_encrypted_sync(profile_id: i64, passphrase: String) -> Result<
             fs::read(&file_path)?
         }
         "quark" => {
-            let stage_dir = PathBuf::from(crate::config::CACHE_ROOT).join("cloud-backups");
+            let stage_dir = crate::config::cache_root().join("cloud-backups");
             let day = chrono::Local::now().format("%Y-%m-%d").to_string();
             let file_path = stage_dir.join(format!("asset-studio-vault-{}.studio-sync.enc", day));
             if !file_path.exists() {
@@ -593,7 +593,22 @@ pub async fn pull_encrypted_sync(profile_id: i64, passphrase: String) -> Result<
 // ---------------------------------------------------------------------------
 
 const NAS_LAUNCHD_LABEL: &str = "studio.local.oc-asset-studio.nas-backup";
+#[cfg(not(target_os = "windows"))]
 const NAS_DEFAULT_TARGET: &str = "/Volumes/NAS_4TB/OC-Asset-Studio-Backup";
+
+fn nas_default_target() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        return crate::config::studio_dir()
+            .join("nas-backup")
+            .to_string_lossy()
+            .to_string();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        NAS_DEFAULT_TARGET.to_string()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NasBackupConfig {
@@ -613,7 +628,7 @@ impl Default for NasBackupConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            target_dir: NAS_DEFAULT_TARGET.to_string(),
+            target_dir: nas_default_target(),
             schedule_kind: "daily".to_string(),
             hour: 3,
             minute: 0,
@@ -633,16 +648,30 @@ fn nas_status_path() -> PathBuf {
 }
 
 fn nas_plist_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/mac".to_string());
-    PathBuf::from(home)
-        .join("Library")
-        .join("LaunchAgents")
-        .join(format!("{}.plist", NAS_LAUNCHD_LABEL))
+    #[cfg(target_os = "windows")]
+    {
+        return crate::config::studio_dir().join(format!("{}.plist", NAS_LAUNCHD_LABEL));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/mac".to_string());
+        PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{}.plist", NAS_LAUNCHD_LABEL))
+    }
 }
 
 fn nas_script_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/mac".to_string());
-    PathBuf::from(home).join(".local/bin/oc-studio-nas-backup")
+    #[cfg(target_os = "windows")]
+    {
+        return crate::config::studio_dir().join("scripts").join("oc-studio-nas-backup");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/mac".to_string());
+        PathBuf::from(home).join(".local/bin/oc-studio-nas-backup")
+    }
 }
 
 fn detect_nas_mount_info(target_dir: &str) -> Value {

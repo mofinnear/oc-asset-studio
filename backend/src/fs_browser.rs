@@ -6,12 +6,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::agent::stage_assets_for_deletion;
-use crate::config::{is_document_ext_str, thumb_dir, SAFE_RM_BIN};
+use crate::config::{is_document_ext_str, thumb_dir};
 use crate::db::{open_conn, sync_fts_for_asset, sync_fts_for_assets, utc_now_iso};
+use crate::path_utils::{
+    canonicalize_clean, join_relative, normalize_stored_path, path_key, path_relative_to,
+    path_starts_with,
+};
 use crate::scanner::ensure_single_file_indexed;
+use crate::trash;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FsRoot {
@@ -192,12 +197,36 @@ pub fn list_os_roots() -> Vec<FsRoot> {
 }
 
 fn build_breadcrumbs(path: &Path) -> Vec<(String, String)> {
-    let mut crumbs = Vec::new();
+    let mut crumbs: Vec<(String, String)> = Vec::new();
     let mut acc = PathBuf::new();
     for comp in path.components() {
-        acc.push(comp);
-        let label = comp.as_os_str().to_string_lossy().to_string();
-        crumbs.push((label, acc.to_string_lossy().to_string()));
+        match comp {
+            Component::Prefix(prefix) => {
+                acc.push(prefix.as_os_str());
+                let raw = prefix.as_os_str().to_string_lossy().to_string();
+                let label = match prefix.kind() {
+                    std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => {
+                        format!("{}:", (d as char).to_ascii_uppercase())
+                    }
+                    _ => raw.trim_end_matches(['\\', '/']).to_string(),
+                };
+                crumbs.push((label, acc.to_string_lossy().to_string()));
+            }
+            Component::RootDir => {
+                acc.push(comp.as_os_str());
+                if let Some(last) = crumbs.last_mut() {
+                    // 有盘符/UNC 前缀时，根目录并入前一项（C: + \ -> C:\），不再单独显示 "\" 或 "/"
+                    last.1 = acc.to_string_lossy().to_string();
+                } else {
+                    crumbs.push(("/".to_string(), acc.to_string_lossy().to_string()));
+                }
+            }
+            other => {
+                acc.push(other.as_os_str());
+                let label = other.as_os_str().to_string_lossy().to_string();
+                crumbs.push((label, acc.to_string_lossy().to_string()));
+            }
+        }
     }
     crumbs
 }
@@ -207,15 +236,14 @@ pub fn browse_directory(dir_str: &str, show_hidden: bool, recursive: bool) -> Re
     if !target.is_dir() {
         bail!("目录不存在或无访问权限: {}", dir_str);
     }
-    let canon = fs::canonicalize(&target).unwrap_or(target);
+    let canon = canonicalize_clean(&target).unwrap_or(target);
     let current_path = canon.to_string_lossy().to_string();
     let parent_path = canon.parent().map(|p| p.to_string_lossy().to_string());
     let has_manifest = canon.join(".studio-index.md").exists();
 
-    // Lookup any indexed metadata for files in this directory
+// Lookup indexed metadata by normalized path so legacy verbatim aliases still match.
     let mut path_meta: HashMap<String, (i64, i64, String, Vec<String>, String)> = HashMap::new();
     if let Ok(conn) = open_conn() {
-        let prefix_like = format!("{}%", current_path);
         if let Ok(mut stmt) = conn.prepare(
             r#"
             SELECT aa.file_path, a.id, a.rating, a.status, a.thumb_rel,
@@ -224,11 +252,11 @@ pub fn browse_directory(dir_str: &str, show_hidden: bool, recursive: bool) -> Re
             JOIN assets a ON a.id = aa.asset_id
             LEFT JOIN asset_tags atg ON atg.asset_id = a.id
             LEFT JOIN tags t ON t.id = atg.tag_id
-            WHERE aa.file_path LIKE ?1 AND a.is_removed = 0
+            WHERE a.is_removed = 0
             GROUP BY aa.file_path
             "#,
         ) {
-            if let Ok(rows) = stmt.query_map([&prefix_like], |r| {
+            if let Ok(rows) = stmt.query_map([], |r| {
                 let tags_str: String = r.get(5)?;
                 let tags: Vec<String> = tags_str
                     .split(',')
@@ -241,11 +269,12 @@ pub fn browse_directory(dir_str: &str, show_hidden: bool, recursive: bool) -> Re
                 ))
             }) {
                 for (fp, info) in rows.flatten() {
-                    path_meta.insert(fp, info);
+                    path_meta.insert(path_key(&fp), info);
                 }
             }
         }
     }
+
 
     let mut folders = Vec::new();
     let mut files = Vec::new();
@@ -294,7 +323,7 @@ pub fn browse_directory(dir_str: &str, show_hidden: bool, recursive: bool) -> Re
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let media_kind = classify_media_kind(&ext).to_string();
-            let indexed = path_meta.get(&p_str);
+            let indexed = path_meta.get(&path_key(&p_str));
 
             let thumb_url = if media_kind == "image" {
                 if let Some((_, _, _, _, thumb_rel)) = indexed {
@@ -365,7 +394,17 @@ pub fn build_tree_summary(root: &Path, show_hidden: bool) -> FsTreeSummary {
     let walker = walkdir::WalkDir::new(root)
         .max_depth(MAX_DEPTH)
         .follow_links(false)
-        .into_iter();
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 || !entry.file_type().is_dir() {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !name.starts_with('.')
+                && name != "99_待删除"
+                && name != ".studio-trash"
+                && name != "__pycache__"
+        });
     for entry in walker {
         let Ok(entry) = entry else { continue };
         let p = entry.path();
@@ -402,12 +441,16 @@ pub fn build_tree_summary(root: &Path, show_hidden: bool) -> FsTreeSummary {
     let folders: Vec<FsTreeFolder> = dir_paths
         .iter()
         .map(|(path, name, depth)| {
-            let prefix = format!("{}/", path);
-            let recursive_count = file_paths.iter().filter(|f| f.starts_with(&prefix)).count() as i64;
+            let recursive_count = file_paths
+                .iter()
+                .filter(|file| path_relative_to(file, path).is_some())
+                .count() as i64;
             let direct_count = file_paths
                 .iter()
-                .filter(|f| {
-                    f.starts_with(&prefix) && !f[prefix.len()..].contains('/')
+                .filter(|file| {
+                    path_relative_to(file, path)
+                        .map(|relative| !relative.contains('/'))
+                        .unwrap_or(false)
                 })
                 .count() as i64;
             FsTreeFolder {
@@ -419,6 +462,7 @@ pub fn build_tree_summary(root: &Path, show_hidden: bool) -> FsTreeSummary {
             }
         })
         .collect();
+
 
     let mut kind_items: Vec<(String, i64)> = by_kind.into_iter().collect();
     kind_items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -482,10 +526,9 @@ pub fn get_or_create_fs_thumb(path_str: &str) -> Result<Vec<u8>> {
 /// Write a human- and AI-readable `.studio-index.md` sidecar manifest inside a directory
 /// without touching or renaming a single original file!
 pub fn export_directory_manifest(dir_str: &str) -> Result<(String, usize)> {
-    let canon = fs::canonicalize(PathBuf::from(dir_str.trim()))?;
+    let canon = canonicalize_clean(Path::new(dir_str.trim()))?;
     let dir_path = canon.to_string_lossy().to_string();
     let conn = open_conn()?;
-    let prefix = format!("{}%", dir_path);
     let mut stmt = conn.prepare(
         r#"
         SELECT aa.file_path, a.filename, a.width, a.height, a.status, a.rating, a.iteration_note,
@@ -497,7 +540,7 @@ pub fn export_directory_manifest(dir_str: &str) -> Result<(String, usize)> {
         LEFT JOIN tags t ON t.id = atg.tag_id
         LEFT JOIN asset_characters ac ON ac.asset_id = a.id
         LEFT JOIN characters c ON c.id = ac.character_id
-        WHERE aa.file_path LIKE ?1 AND a.is_removed = 0
+        WHERE a.is_removed = 0
         GROUP BY aa.file_path
         ORDER BY aa.file_path ASC
         "#,
@@ -513,7 +556,7 @@ pub fn export_directory_manifest(dir_str: &str) -> Result<(String, usize)> {
     ];
 
     let mut count = 0usize;
-    let rows = stmt.query_map([&prefix], |r| {
+    let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -528,16 +571,20 @@ pub fn export_directory_manifest(dir_str: &str) -> Result<(String, usize)> {
     })?;
 
     for row in rows.flatten() {
-        let p = Path::new(&row.0);
-        if p.parent() != Some(canon.as_path()) {
-            continue;
-        }
-        let fname = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(row.1);
-        let stars = if row.5 > 0 { "★".repeat(row.5 as usize) } else { "-" .to_string() };
+        let relative = match path_relative_to(&row.0, &dir_path) {
+            Some(relative) if !relative.is_empty() && !relative.contains('/') => relative,
+            _ => continue,
+        };
+        let clean_path = PathBuf::from(normalize_stored_path(&row.0));
+        let fname = clean_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| row.1.clone());
+        let stars = if row.5 > 0 { "★".repeat(row.5 as usize) } else { "-".to_string() };
         let note = row.6.replace('|', "/");
         lines.push(format!(
             "| `{}` | {}×{} | {} | {} | {} | {} | {} |",
-            fname,
+            if relative.is_empty() { fname.as_str() } else { fname.as_str() },
             row.2,
             row.3,
             row.4,
@@ -554,6 +601,59 @@ pub fn export_directory_manifest(dir_str: &str) -> Result<(String, usize)> {
     Ok((manifest_path.to_string_lossy().to_string(), count))
 }
 
+#[cfg(target_os = "windows")]
+fn windows_shell_execute(file: &str, params: Option<&str>) {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    let to_wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+
+    let open_wide = to_wide("open");
+    let file_wide = to_wide(file);
+    let params_wide = params.map(to_wide);
+
+    std::thread::spawn(move || unsafe {
+        let hr = CoInitializeEx(std::ptr::null_mut(), 0x2 | 0x4);
+        let params_ptr = params_wide
+            .as_ref()
+            .map(|v| v.as_ptr())
+            .unwrap_or(std::ptr::null());
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            open_wide.as_ptr(),
+            file_wide.as_ptr(),
+            params_ptr,
+            std::ptr::null(),
+            1,
+        );
+        if hr >= 0 {
+            CoUninitialize();
+        }
+    });
+}
+
 /// Cross-platform "Reveal in Finder / Explorer / Linux File Manager"
 pub fn reveal_path_in_os(path_str: &str) {
     #[cfg(target_os = "macos")]
@@ -562,9 +662,8 @@ pub fn reveal_path_in_os(path_str: &str) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path_str))
-            .spawn();
+        let norm = normalize_stored_path(path_str.trim());
+        windows_shell_execute("explorer.exe", Some(&format!("/select,\"{}\"", norm)));
     }
     #[cfg(target_os = "linux")]
     {
@@ -588,8 +687,8 @@ pub fn open_path_with_os(path_str: &str) {
     }
     #[cfg(target_os = "windows")]
     {
-        // Use explorer directly (never `cmd /C start`) to prevent shell metacharacter injection
-        let _ = std::process::Command::new("explorer").arg(&target).spawn();
+        let norm = normalize_stored_path(&target.to_string_lossy());
+        windows_shell_execute(&norm, None);
     }
     #[cfg(target_os = "linux")]
     {
@@ -599,19 +698,42 @@ pub fn open_path_with_os(path_str: &str) {
 
 /// Add a browsed directory to scan_roots so user can quickly index it
 pub fn add_folder_to_library(dir_str: &str) -> Result<i64> {
-    let canon = fs::canonicalize(PathBuf::from(dir_str.trim()))?;
+    let canon = canonicalize_clean(Path::new(dir_str.trim()))?;
     let p_str = canon.to_string_lossy().to_string();
+    let path = path_key(&p_str);
     let label = canon
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| p_str.clone());
     let conn = open_conn()?;
+    let roots: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare("SELECT id, path FROM scan_roots ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|row| row.ok())
+            .collect();
+        rows
+    };
+    if let Some((id, _)) = roots.into_iter().find(|(_, existing)| path_key(existing) == path) {
+        return Ok(id);
+    }
     conn.execute(
         "INSERT OR IGNORE INTO scan_roots (path, label, enabled) VALUES (?1, ?2, 1)",
         params![p_str, label],
     )?;
-    let id: i64 = conn.query_row("SELECT id FROM scan_roots WHERE path = ?1", [&p_str], |r| r.get(0))?;
-    Ok(id)
+    let roots: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare("SELECT id, path FROM scan_roots ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|row| row.ok())
+            .collect();
+        rows
+    };
+    roots
+        .into_iter()
+        .find(|(_, existing)| path_key(existing) == path)
+        .map(|(id, _)| id)
+        .ok_or_else(|| anyhow::anyhow!("无法读取新增的扫描根"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -630,7 +752,7 @@ pub struct FsAnnotateReq {
 /// Annotate ANY file directly from Bridge Explorer without moving/renaming it.
 /// Auto-registers the file in SQLite if not yet indexed, and updates `.studio-index.md` if present or requested.
 pub fn annotate_fs_file(req: FsAnnotateReq) -> Result<serde_json::Value> {
-    let target = fs::canonicalize(PathBuf::from(req.path.trim()))?;
+    let target = canonicalize_clean(Path::new(req.path.trim()))?;
     if !target.is_file() {
         bail!("文件不存在: {}", req.path);
     }
@@ -710,7 +832,7 @@ pub fn annotate_fs_file(req: FsAnnotateReq) -> Result<serde_json::Value> {
 
 /// Safely move any browsed file OR folder into `99_待删除/` (or `.studio-trash/`) — NEVER hard-delete!
 pub fn stage_delete_fs_file(path_str: &str, reason: &str) -> Result<serde_json::Value> {
-    let target = fs::canonicalize(PathBuf::from(path_str.trim()))?;
+    let target = canonicalize_clean(Path::new(path_str.trim()))?;
     if target.is_file() {
         let asset_id = ensure_single_file_indexed(&target)?;
         return stage_assets_for_deletion(&[asset_id], reason, "Bridge文件浏览");
@@ -721,69 +843,81 @@ pub fn stage_delete_fs_file(path_str: &str, reason: &str) -> Result<serde_json::
             "[Bridge文件夹移入待删] {}",
             if reason.trim().is_empty() { "用户右键移入待删" } else { reason.trim() }
         );
-        let trash_path = safe_move_to_trash(&target, &safe_reason)?;
+        let trash_path = trash::move_to_trash(&target, &safe_reason)?;
+        let mut conn = open_conn()?;
+        let tx = conn.transaction()?;
+        let mut affected_ids = std::collections::HashSet::<i64>::new();
 
-        // Mark any indexed assets under this folder as removed (escaped LIKE prefix)
-        let conn = open_conn()?;
-        let escape_like = |s: &str| s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-        let like_unix = format!("{}%", escape_like(&format!("{}/", target_str.trim_end_matches('/'))));
-        let like_win = format!("{}%", escape_like(&format!("{}\\", target_str.trim_end_matches('\\'))));
-        let affected_ids: Vec<i64> = {
-            let mut st = conn.prepare(
-                "SELECT id FROM assets WHERE primary_path LIKE ?1 ESCAPE '\\' OR primary_path LIKE ?2 ESCAPE '\\'",
-            )?;
-            let ids = st
-                .query_map(params![like_unix, like_win], |r| r.get::<_, i64>(0))?
-                .filter_map(|x| x.ok())
+        let aliases: Vec<(i64, i64, String)> = {
+            let mut stmt = tx.prepare("SELECT id, asset_id, file_path FROM asset_aliases")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)))?
+                .filter_map(|row| row.ok())
+                .filter(|(_, _, path)| path_starts_with(path, &target_str))
                 .collect();
-            ids
+            rows
         };
-        let _ = conn.execute(
-            "UPDATE asset_aliases SET exists_on_disk = 0 WHERE file_path LIKE ?1 ESCAPE '\\' OR file_path LIKE ?2 ESCAPE '\\'",
-            params![like_unix, like_win],
-        );
-        let _ = conn.execute(
-            "UPDATE assets SET is_removed = 1, updated_at = ?3 WHERE primary_path LIKE ?1 ESCAPE '\\' OR primary_path LIKE ?2 ESCAPE '\\'",
-            params![like_unix, like_win, utc_now_iso()],
-        );
-        let _ = sync_fts_for_assets(&conn, &affected_ids);
+        for (alias_id, asset_id, _) in aliases {
+            tx.execute("UPDATE asset_aliases SET exists_on_disk = 0 WHERE id = ?1", [alias_id])?;
+            affected_ids.insert(asset_id);
+        }
+
+        let primary_rows: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare("SELECT id, primary_path FROM assets")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(|row| row.ok())
+                .filter(|(_, path)| path_starts_with(path, &target_str))
+                .collect();
+            rows
+        };
+        for (asset_id, _) in primary_rows {
+            affected_ids.insert(asset_id);
+        }
+
+        let now = utc_now_iso();
+        for asset_id in &affected_ids {
+            let remaining: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM asset_aliases WHERE asset_id = ?1 AND exists_on_disk = 1",
+                [asset_id],
+                |r| r.get(0),
+            )?;
+            if remaining == 0 {
+                tx.execute(
+                    "UPDATE assets SET is_removed = 1, on_disk = 0, updated_at = ?1 WHERE id = ?2",
+                    params![now, asset_id],
+                )?;
+            } else {
+                let primary_path: String = tx.query_row(
+                    "SELECT primary_path FROM assets WHERE id = ?1",
+                    [asset_id],
+                    |r| r.get(0),
+                )?;
+                if path_starts_with(&primary_path, &target_str) {
+                    let next_primary: String = tx.query_row(
+                        "SELECT file_path FROM asset_aliases WHERE asset_id = ?1 AND exists_on_disk = 1 LIMIT 1",
+                        [asset_id],
+                        |r| r.get(0),
+                    )?;
+                    tx.execute(
+                        "UPDATE assets SET primary_path = ?1, is_removed = 0, on_disk = 1, updated_at = ?2 WHERE id = ?3",
+                        params![next_primary, now, asset_id],
+                    )?;
+                }
+            }
+        }
+        let ids: Vec<i64> = affected_ids.into_iter().collect();
+        sync_fts_for_assets(&tx, &ids)?;
+        tx.commit()?;
         return Ok(serde_json::json!({
             "ok": true,
             "is_dir": true,
             "original_path": target_str,
             "trash_path": trash_path,
-            "notice": "文件夹已通过 safe-rm 安全移入 99_待删除/，未经用户亲自确认不会真删除。"
+            "notice": format!("文件夹已安全移入待删除区：{}，未真删除。", trash_path)
         }));
     }
     bail!("路径不存在: {}", path_str);
-}
-
-fn safe_move_to_trash(target: &Path, safe_reason: &str) -> Result<String> {
-    let orig_str = target.to_string_lossy().to_string();
-    if PathBuf::from(SAFE_RM_BIN).exists() {
-        let out = std::process::Command::new(SAFE_RM_BIN)
-            .arg("--原因")
-            .arg(safe_reason)
-            .arg(&orig_str)
-            .output()?;
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if !out.status.success() {
-            bail!("safe-rm 拒绝移动: {}", text.trim());
-        }
-        return Ok(text.trim().to_string());
-    }
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let day = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let qdir = parent.join(".studio-trash").join(day);
-    fs::create_dir_all(&qdir)?;
-    let fname = target.file_name().unwrap_or_default().to_string_lossy().to_string();
-    let dst = unique_non_colliding_path(&qdir, &fname);
-    fs::rename(target, &dst)?;
-    Ok(dst.to_string_lossy().to_string())
 }
 
 fn validate_safe_filename(name: &str) -> Result<String> {
@@ -835,98 +969,132 @@ fn parent_folder_name(path_str: &str) -> String {
 }
 
 fn sync_db_path_change(old_path: &Path, new_path: &Path, is_dir: bool) -> Result<usize> {
-    let old_str = old_path.to_string_lossy().to_string();
-    let new_str = new_path.to_string_lossy().to_string();
-    let new_name = new_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_string();
+    let old_str = normalize_stored_path(&old_path.to_string_lossy());
+    let new_str = normalize_stored_path(&new_path.to_string_lossy());
+    let old_key = path_key(&old_str);
+    let new_name = new_path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
     let new_folder_name = parent_folder_name(&new_str);
-    let conn = open_conn()?;
+    let old_name = old_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let mut conn = open_conn()?;
+    let tx = conn.transaction()?;
     let now = utc_now_iso();
     let mut updated = 0usize;
-    let mut affected_ids: Vec<i64> = Vec::new();
+    let mut affected_ids = std::collections::HashSet::<i64>::new();
 
-    if !is_dir {
-        if let Ok(aid) = conn.query_row::<i64, _, _>("SELECT id FROM assets WHERE primary_path = ?1", [&old_str], |r| r.get(0)) {
-            affected_ids.push(aid);
+    let assets: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT id, primary_path FROM assets")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|row| row.ok())
+            .collect();
+        rows
+    };
+    for (asset_id, path) in assets {
+        let relative = if is_dir {
+            path_relative_to(&path, &old_str)
+        } else if path_key(&path) == old_key {
+            Some(String::new())
+        } else {
+            None
+        };
+        let Some(relative) = relative else { continue };
+        let next_path = if is_dir { join_relative(&new_str, &relative) } else { new_str.clone() };
+        if is_dir {
+            updated += tx.execute(
+                "UPDATE assets SET primary_path = ?1, folder_name = ?2, updated_at = ?3 WHERE id = ?4",
+                params![next_path, parent_folder_name(&next_path), now, asset_id],
+            )?;
+        } else {
+            updated += tx.execute(
+                "UPDATE assets SET primary_path = ?1, filename = ?2, folder_name = ?3, updated_at = ?4 WHERE id = ?5",
+                params![next_path, new_name, new_folder_name, now, asset_id],
+            )?;
         }
-        updated += conn.execute(
-            "UPDATE assets SET primary_path = ?1, filename = ?2, folder_name = ?3, updated_at = ?4 WHERE primary_path = ?5",
-            params![new_str, new_name, new_folder_name, now, old_str],
-        )?;
-        // Avoid UNIQUE conflict on asset_aliases.file_path
-        let _ = conn.execute("DELETE FROM asset_aliases WHERE file_path = ?1", params![new_str]);
-        // v1.7 修复：副本行的 folder_name 也要跟着新路径更新，否则移动后仍显示旧目录名
-        updated += conn.execute(
-            "UPDATE asset_aliases SET file_path = ?1, folder_name = ?2 WHERE file_path = ?3",
-            params![new_str, new_folder_name, old_str],
-        )?;
-    } else {
-        let old_prefix = format!("{}/", old_str.trim_end_matches('/'));
-        let new_prefix = format!("{}/", new_str.trim_end_matches('/'));
-        let escaped_prefix = old_prefix
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let like_pat = format!("{}%", escaped_prefix);
+        affected_ids.insert(asset_id);
+    }
 
-        let asset_rows: Vec<(i64, String)> = {
-            let mut st = conn.prepare("SELECT id, primary_path FROM assets WHERE primary_path LIKE ?1 ESCAPE '\\'")?;
-            let rows = st
-                .query_map([&like_pat], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-                .filter_map(|r| r.ok())
+    let aliases: Vec<(i64, i64, String)> = {
+        let mut stmt = tx.prepare("SELECT id, asset_id, file_path FROM asset_aliases")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .filter_map(|row| row.ok())
+            .collect();
+        rows
+    };
+    let mut alias_by_path: std::collections::HashMap<String, Vec<(i64, i64)>> =
+        std::collections::HashMap::with_capacity(aliases.len());
+    for (alias_id, asset_id, path) in &aliases {
+        alias_by_path
+            .entry(path_key(path))
+            .or_default()
+            .push((*alias_id, *asset_id));
+    }
+    let mut deleted_alias_ids = std::collections::HashSet::<i64>::new();
+    for (alias_id, asset_id, path) in &aliases {
+        if deleted_alias_ids.contains(alias_id) {
+            continue;
+        }
+        let relative = if is_dir {
+            path_relative_to(path, &old_str)
+        } else if path_key(path) == old_key {
+            Some(String::new())
+        } else {
+            None
+        };
+        let Some(relative) = relative else { continue };
+        let next_path = if is_dir { join_relative(&new_str, &relative) } else { new_str.clone() };
+        if let Some(matches) = alias_by_path.get(&path_key(&next_path)) {
+            for (other_id, other_asset_id) in matches {
+                if other_id != alias_id && !deleted_alias_ids.contains(other_id) {
+                    tx.execute("DELETE FROM asset_aliases WHERE id = ?1", [other_id])?;
+                    deleted_alias_ids.insert(*other_id);
+                    affected_ids.insert(*other_asset_id);
+                    updated += 1;
+                }
+            }
+        }
+        updated += tx.execute(
+            "UPDATE asset_aliases SET file_path = ?1, folder_name = ?2 WHERE id = ?3",
+            params![next_path, parent_folder_name(&next_path), alias_id],
+        )?;
+        affected_ids.insert(*asset_id);
+    }
+
+    if is_dir {
+        let roots: Vec<(i64, String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, path, label FROM scan_roots")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .filter_map(|row| row.ok())
                 .collect();
             rows
         };
-        for (aid, p) in asset_rows {
-            if let Some(rest) = p.strip_prefix(&old_prefix) {
-                let np = format!("{}{}", new_prefix, rest);
-                affected_ids.push(aid);
-                // v1.7 修复：目录被搬走后，直接父目录可能已变，folder_name 需按新路径重算
-                updated += conn.execute(
-                    "UPDATE assets SET primary_path = ?1, folder_name = ?2, updated_at = ?3 WHERE id = ?4",
-                    params![np, parent_folder_name(&np), now, aid],
-                )?;
-            }
+        for (root_id, path, label) in roots {
+            let Some(rel) = path_relative_to(&path, &old_str) else {
+                continue;
+            };
+            let next_path = join_relative(&new_str, &rel);
+            let next_label = if rel.is_empty() && !old_name.is_empty() && label == old_name {
+                new_name.as_str()
+            } else {
+                label.as_str()
+            };
+            updated += tx.execute(
+                "UPDATE OR IGNORE scan_roots SET path = ?1, label = ?2 WHERE id = ?3",
+                params![next_path, next_label, root_id],
+            )?;
         }
-
-        let alias_rows: Vec<(i64, String)> = {
-            let mut st = conn.prepare("SELECT id, file_path FROM asset_aliases WHERE file_path LIKE ?1 ESCAPE '\\'")?;
-            let rows = st
-                .query_map([&like_pat], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-                .filter_map(|r| r.ok())
-                .collect();
-            rows
-        };
-        for (alid, p) in alias_rows {
-            if let Some(rest) = p.strip_prefix(&old_prefix) {
-                let np = format!("{}{}", new_prefix, rest);
-                let _ = conn.execute("DELETE FROM asset_aliases WHERE file_path = ?1 AND id != ?2", params![np, alid]);
-                // v1.7 修复：同 asset_aliases 文件分支，folder_name 一起更新
-                updated += conn.execute(
-                    "UPDATE asset_aliases SET file_path = ?1, folder_name = ?2 WHERE id = ?3",
-                    params![np, parent_folder_name(&np), alid],
-                )?;
-            }
-        }
-
-        let _ = conn.execute(
-            "UPDATE scan_roots SET path = ?1 WHERE path = ?2",
-            params![new_str, old_str],
-        );
     }
 
-    if !affected_ids.is_empty() {
-        let _ = sync_fts_for_assets(&conn, &affected_ids);
-    }
+    let ids: Vec<i64> = affected_ids.into_iter().collect();
+    sync_fts_for_assets(&tx, &ids)?;
+    tx.commit()?;
     Ok(updated)
 }
 
 /// Safely rename a file or folder on disk and keep SQLite index + `.studio-index.md` in sync.
 pub fn rename_fs_entry(path_str: &str, new_name: &str) -> Result<serde_json::Value> {
-    let src = fs::canonicalize(PathBuf::from(path_str.trim()))?;
+    let src = canonicalize_clean(Path::new(path_str.trim()))?;
     let clean_name = validate_safe_filename(new_name)?;
     let Some(parent) = src.parent() else {
         bail!("无法重命名根目录");
@@ -968,7 +1136,7 @@ pub fn rename_fs_entry(path_str: &str, new_name: &str) -> Result<serde_json::Val
 
 /// Create a non-colliding copy of a file in the same directory and index it.
 pub fn duplicate_fs_entry(path_str: &str) -> Result<serde_json::Value> {
-    let src = fs::canonicalize(PathBuf::from(path_str.trim()))?;
+    let src = canonicalize_clean(Path::new(path_str.trim()))?;
     if !src.is_file() {
         bail!("目前仅支持对文件创建副本");
     }
@@ -1024,14 +1192,14 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<Vec<PathBuf>> {
 
 /// Copy one or more files/folders into a destination directory (never overwrites existing files).
 pub fn copy_fs_entries(paths: &[String], dest_dir: &str) -> Result<serde_json::Value> {
-    let dest = fs::canonicalize(PathBuf::from(dest_dir.trim()))?;
+    let dest = canonicalize_clean(Path::new(dest_dir.trim()))?;
     if !dest.is_dir() {
         bail!("目标文件夹不存在: {}", dest_dir);
     }
     let mut copied = Vec::new();
     let mut errors = Vec::new();
     for p in paths {
-        let src = match fs::canonicalize(PathBuf::from(p.trim())) {
+        let src = match canonicalize_clean(Path::new(p.trim())) {
             Ok(s) => s,
             Err(e) => {
                 errors.push(format!("{}: {}", p, e));
@@ -1095,14 +1263,14 @@ pub fn copy_fs_entries(paths: &[String], dest_dir: &str) -> Result<serde_json::V
 /// Move one or more files/folders into a destination directory and sync SQLite paths.
 /// Cross-volume file moves copy first and move the original via `safe-rm` (NEVER hard-delete).
 pub fn move_fs_entries(paths: &[String], dest_dir: &str) -> Result<serde_json::Value> {
-    let dest = fs::canonicalize(PathBuf::from(dest_dir.trim()))?;
+    let dest = canonicalize_clean(Path::new(dest_dir.trim()))?;
     if !dest.is_dir() {
         bail!("目标文件夹不存在: {}", dest_dir);
     }
     let mut moved = Vec::new();
     let mut errors = Vec::new();
     for p in paths {
-        let src = match fs::canonicalize(PathBuf::from(p.trim())) {
+        let src = match canonicalize_clean(Path::new(p.trim())) {
             Ok(s) => s,
             Err(e) => {
                 errors.push(format!("{}: {}", p, e));
@@ -1127,7 +1295,7 @@ pub fn move_fs_entries(paths: &[String], dest_dir: &str) -> Result<serde_json::V
                 fs::copy(&src, &dst)
                     .map_err(|ce| anyhow::anyhow!("跨卷复制失败({}): {}", e, ce))
                     .and_then(|_| {
-                        safe_move_to_trash(&src, "[Bridge跨卷移动] 已复制到目标目录，旧位置安全移入待删")?;
+                        trash::move_to_trash(&src, "[Bridge跨卷移动] 已复制到目标目录，旧位置安全移入待删")?;
                         Ok(())
                     })
             }

@@ -13,6 +13,7 @@ use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::path_utils::{canonicalize_clean, path_key};
 
 /// 过程档案内建表：创作批次 + 每张过程稿的档案条目。
 ///
@@ -1291,9 +1292,9 @@ pub fn attach_process_entries(
         let summary = crate::drag_import::import_paths(&raw_paths)?;
         for item in &summary.items {
             if let Some(aid) = item.asset_id {
-                path_to_id.insert(item.path.clone(), aid);
-                if let Ok(canon) = std::fs::canonicalize(&item.path) {
-                    path_to_id.insert(canon.to_string_lossy().to_string(), aid);
+                path_to_id.insert(path_key(&item.path), aid);
+                if let Ok(canon) = canonicalize_clean(std::path::Path::new(&item.path)) {
+                    path_to_id.insert(path_key(&canon.to_string_lossy()), aid);
                 }
             } else if !item.reason.is_empty() {
                 warnings.push(format!("{}: {}", item.path, item.reason));
@@ -1351,10 +1352,10 @@ pub fn attach_process_entries(
             id
         } else if let Some(ref p) = it.path {
             let p_trim = p.trim();
-            if let Some(&id) = path_to_id.get(p_trim) {
+            if let Some(&id) = path_to_id.get(&path_key(p_trim)) {
                 id
-            } else if let Ok(canon) = std::fs::canonicalize(p_trim) {
-                if let Some(&id) = path_to_id.get(&canon.to_string_lossy().to_string()) {
+            } else if let Ok(canon) = canonicalize_clean(std::path::Path::new(p_trim)) {
+                if let Some(&id) = path_to_id.get(&path_key(&canon.to_string_lossy())) {
                     id
                 } else {
                     warnings.push(format!("路径未能入库: {}", p_trim));

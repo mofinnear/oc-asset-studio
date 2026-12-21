@@ -8,3 +8,7 @@ dist/
 *.db-wal
 *.db-shm
 backend/target
+dist-windows/
+data/
+frontend/dist/
+.studio-trash/

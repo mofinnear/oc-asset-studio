@@ -13,8 +13,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::{is_supported_media_ext, CACHE_ROOT};
+use crate::config::is_supported_media_ext;
 use crate::db::open_conn;
+use crate::path_utils::canonicalize_clean;
 use crate::scanner::ensure_single_file_indexed;
 
 /// 单次拖放允许的最大目录深度（拖进来的顶层目录算第 0 层）。
@@ -128,7 +129,7 @@ pub fn plan_drop(raw_paths: &[String]) -> DropPlan {
         } else {
             // 顶层是普通文件，或是失效软链
             let target = if ft.is_symlink() {
-                match fs::canonicalize(p) {
+                match canonicalize_clean(p) {
                     Ok(c) => c,
                     Err(_) => {
                         plan.skips.push(PlannedSkip {
@@ -365,7 +366,7 @@ mod tests {
         let base = std::env::var("OC_STUDIO_TEST_TMP")
             .ok()
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(CACHE_ROOT).join("test-scratch"));
+            .unwrap_or_else(|| crate::config::cache_root().join("test-scratch"));
         let dir = base.join(format!("drag-import-{}-{}", std::process::id(), tag));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

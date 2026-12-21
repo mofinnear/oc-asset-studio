@@ -10,6 +10,7 @@ use crate::models::{
     PendingDeleteItem, PromptRecord, ScanRoot, SummaryStats, TagBrief, TagItem, TemplateEntityItem,
     TemplateFieldDef, WorkspaceTemplate,
 };
+use crate::path_utils::{normalize_stored_path, path_key, path_starts_with};
 
 pub fn utc_now_iso() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
@@ -453,8 +454,114 @@ pub fn init_db_on_conn(conn: &Connection) -> Result<()> {
     )?;
     conn.execute("UPDATE workspace_templates SET enabled = 1 WHERE slug = 'anime_oc' AND (SELECT COUNT(*) FROM workspace_templates WHERE enabled = 1) = 0", [])?;
     backfill_color_buckets_if_empty(conn)?;
+    normalize_legacy_paths(conn)?;
     // 创作过程档案表（creation_sessions / asset_process）
     crate::provenance::ensure_schema(conn)?;
+    Ok(())
+}
+
+/// 幂等清理旧版本在 Windows 上写入的扩展前缀与混合分隔符路径。
+fn normalize_legacy_paths(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let asset_paths: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT id, primary_path FROM assets")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|row| row.ok())
+            .collect();
+        rows
+    };
+    for (id, path) in asset_paths {
+        let normalized = normalize_stored_path(&path);
+        if normalized != path {
+            tx.execute("UPDATE assets SET primary_path = ?1 WHERE id = ?2", params![normalized, id])?;
+        }
+    }
+
+    let aliases: Vec<(i64, i64, String)> = {
+        let mut stmt = tx.prepare("SELECT id, asset_id, file_path FROM asset_aliases ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .filter_map(|row| row.ok())
+            .collect();
+        rows
+    };
+    for (id, asset_id, path) in aliases {
+        let normalized = normalize_stored_path(&path);
+        if normalized == path {
+            continue;
+        }
+        tx.execute(
+            "UPDATE OR IGNORE asset_aliases SET file_path = ?1 WHERE id = ?2",
+            params![normalized, id],
+        )?;
+        if tx.changes() == 0 {
+            let existing_asset: Option<i64> = tx
+                .query_row(
+                    "SELECT asset_id FROM asset_aliases WHERE file_path = ?1 AND id != ?2 LIMIT 1",
+                    params![normalized, id],
+                    |r| r.get(0),
+                )
+                .ok();
+            if existing_asset == Some(asset_id) {
+                tx.execute("DELETE FROM asset_aliases WHERE id = ?1", [id])?;
+            } else {
+                // 不同资产争用同一路径时保留旧行但标记为离盘，避免启动迁移撞上 UNIQUE。
+                tx.execute("UPDATE asset_aliases SET exists_on_disk = 0 WHERE id = ?1", [id])?;
+            }
+        }
+    }
+
+    let roots: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT id, path FROM scan_roots ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|row| row.ok())
+            .collect();
+        rows
+    };
+    let mut seen = HashMap::<String, i64>::new();
+    let mut duplicate_ids = Vec::new();
+    let mut normalized_roots = Vec::new();
+    for (id, path) in roots {
+        let normalized = normalize_stored_path(&path);
+        let key = path_key(&normalized);
+        if seen.contains_key(&key) {
+            duplicate_ids.push(id);
+        } else {
+            seen.insert(key, id);
+            normalized_roots.push((id, path, normalized));
+        }
+    }
+    for id in duplicate_ids {
+        // 扫描根只是配置行；保留最早 id，不触碰任何素材文件。
+        tx.execute("DELETE FROM scan_roots WHERE id = ?1", [id])?;
+    }
+    for (id, orig_path, normalized) in normalized_roots {
+        if normalized != orig_path {
+            tx.execute("UPDATE scan_roots SET path = ?1 WHERE id = ?2", params![normalized, id])?;
+        }
+    }
+
+    for column in ["original_path", "trash_path"] {
+        let sql = format!("SELECT id, {} FROM pending_deletes", column);
+        let paths: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .filter_map(|row| row.ok())
+                .collect();
+            rows
+        };
+        for (id, path) in paths {
+            let normalized = normalize_stored_path(&path);
+            if normalized != path {
+                let update = format!("UPDATE pending_deletes SET {} = ?1 WHERE id = ?2", column);
+                tx.execute(&update, params![normalized, id])?;
+            }
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -594,7 +701,8 @@ fn seed_starter_taxonomy(conn: &Connection) -> Result<()> {
     }
 
     let tpl_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM workspace_templates", [], |r| r.get(0))?;
-    if tpl_cnt == 0 {
+    let fresh_templates = tpl_cnt == 0;
+    if fresh_templates {
         let builtins: Vec<(&str, &str, &str, &str, &str, &str, serde_json::Value)> = vec![
             (
                 "anime_oc",
@@ -686,6 +794,14 @@ fn seed_starter_taxonomy(conn: &Connection) -> Result<()> {
                 params![slug, name, hub, entity, cmp, view, fields.to_string(), now],
             )?;
         }
+    }
+    // 全新数据库默认同时启用「动漫 / OC」与「场景与氛围」两个内置模块；
+    // 已有数据库尊重用户此前的插拔选择，不强制改回。
+    if fresh_templates {
+        conn.execute(
+            "UPDATE workspace_templates SET enabled = 1 WHERE slug IN ('anime_oc', 'scenes')",
+            [],
+        )?;
     }
     Ok(())
 }
@@ -1195,28 +1311,24 @@ pub fn extension_counts(conn: &Connection) -> Result<Vec<(String, i64)>> {
 ///
 /// 路径里可能带 `_` / `%`（目录名很常见），LIKE 会把它们当通配符，
 /// 所以先按 `ESCAPE '\'` 的规则把路径里的 `%` `_` `\` 转义掉再拼前缀。
+/// v1.10：某个扫描根下面已经索引了多少素材、按路径边界和类型统计。
 pub fn scan_root_asset_stats(conn: &Connection, root_path: &str) -> Result<(i64, Vec<(String, i64)>)> {
-    let root = root_path.trim_end_matches('/');
-    let escaped = root
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    let prefix = format!("{}/%", escaped);
     let mut stmt = conn.prepare(
-        "SELECT COALESCE(a.media_kind, 'image') AS mk, COUNT(*) FROM assets a \
-         WHERE a.is_removed = 0 AND a.on_disk = 1 AND a.primary_path LIKE ?1 ESCAPE '\\' GROUP BY mk ORDER BY 2 DESC",
+        "SELECT COALESCE(media_kind, 'image'), primary_path FROM assets WHERE is_removed = 0 AND on_disk = 1",
     )?;
-    let mut by_kind: Vec<(String, i64)> = Vec::new();
-    let mut total: i64 = 0;
-    let rows = stmt.query_map([&prefix], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    })?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut counts = HashMap::<String, i64>::new();
+    let mut total = 0i64;
     for row in rows {
-        if let Ok((mk, n)) = row {
-            total += n;
-            by_kind.push((mk, n));
+        if let Ok((kind, path)) = row {
+            if path_starts_with(&path, root_path) {
+                total += 1;
+                *counts.entry(kind).or_insert(0) += 1;
+            }
         }
     }
+    let mut by_kind: Vec<(String, i64)> = counts.into_iter().collect();
+    by_kind.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Ok((total, by_kind))
 }
 

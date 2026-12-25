@@ -40,6 +40,9 @@ pub struct FsEntry {
     pub rating: i64,
     pub status: String,
     pub tags: Vec<String>,
+    /// 穿透子文件夹模式（flatten=true）下相对当前浏览根目录的子目录路径
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rel_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +57,12 @@ pub struct FsBrowseResp {
     /// 不递归浏览时为 None（省略不返回）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tree: Option<FsTreeSummary>,
+    /// 是否处于「穿透子文件夹平铺模式」
+    #[serde(default)]
+    pub flatten: bool,
+    /// 平铺模式下是否触发单次返回数量上限截断
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// v1.10 路径设置：目录树里的一层子文件夹。
@@ -231,7 +240,37 @@ fn build_breadcrumbs(path: &Path) -> Vec<(String, String)> {
     crumbs
 }
 
+const FLATTEN_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "99_待删除",
+    "@Recycle",
+    ".studio-db",
+    "__pycache__",
+    ".venv",
+    "venv",
+];
+
+fn should_skip_flatten_dir(name: &str, show_hidden: bool) -> bool {
+    if !show_hidden && (name.starts_with('.') || name.starts_with("._")) {
+        return true;
+    }
+    FLATTEN_SKIP_DIRS.iter().any(|skip| name.eq_ignore_ascii_case(skip))
+}
+
 pub fn browse_directory(dir_str: &str, show_hidden: bool, recursive: bool) -> Result<FsBrowseResp> {
+    browse_directory_with_options(dir_str, show_hidden, recursive, false, None, 5000)
+}
+
+pub fn browse_directory_with_options(
+    dir_str: &str,
+    show_hidden: bool,
+    recursive: bool,
+    flatten: bool,
+    media_kind_filter: Option<&str>,
+    max_items: usize,
+) -> Result<FsBrowseResp> {
     let target = PathBuf::from(dir_str.trim());
     if !target.is_dir() {
         bail!("目录不存在或无访问权限: {}", dir_str);
@@ -240,6 +279,10 @@ pub fn browse_directory(dir_str: &str, show_hidden: bool, recursive: bool) -> Re
     let current_path = canon.to_string_lossy().to_string();
     let parent_path = canon.parent().map(|p| p.to_string_lossy().to_string());
     let has_manifest = canon.join(".studio-index.md").exists();
+    let kind_filter = media_kind_filter
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let item_cap = max_items.clamp(100, 20000);
 
 // Lookup indexed metadata by normalized path so legacy verbatim aliases still match.
     let mut path_meta: HashMap<String, (i64, i64, String, Vec<String>, String)> = HashMap::new();
@@ -275,65 +318,84 @@ pub fn browse_directory(dir_str: &str, show_hidden: bool, recursive: bool) -> Re
         }
     }
 
-
     let mut folders = Vec::new();
     let mut files = Vec::new();
+    let mut truncated = false;
 
-    for entry in fs::read_dir(&canon)?.filter_map(|e| e.ok()) {
-        let p = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !show_hidden && (name.starts_with('.') || name.starts_with("._")) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let modified_at = meta
-            .modified()
-            .ok()
-            .map(|st| {
-                let dt: DateTime<Utc> = st.into();
-                dt.format("%Y-%m-%d %H:%M").to_string()
-            })
-            .unwrap_or_default();
-
-        let p_str = p.to_string_lossy().to_string();
-        let encoded = urlencoding_path(&p_str);
-
-        if meta.is_dir() {
-            folders.push(FsEntry {
-                name,
-                path: p_str,
-                is_dir: true,
-                size: 0,
-                modified_at,
-                ext: String::new(),
-                media_kind: "folder".to_string(),
-                thumb_url: None,
-                raw_url: String::new(),
-                asset_id: None,
-                rating: 0,
-                status: String::new(),
-                tags: vec![],
+    if flatten {
+        let walker = walkdir::WalkDir::new(&canon)
+            .max_depth(12)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                let name = e.file_name().to_string_lossy();
+                if e.file_type().is_dir() {
+                    return !should_skip_flatten_dir(&name, show_hidden);
+                }
+                if !show_hidden && (name.starts_with('.') || name.starts_with("._")) {
+                    return false;
+                }
+                true
             });
-        } else {
+
+        for entry in walker.filter_map(|e| e.ok()) {
+            if entry.depth() == 0 || !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
             let ext = p
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let media_kind = classify_media_kind(&ext).to_string();
-            let indexed = path_meta.get(&path_key(&p_str));
+            if let Some(ref kf) = kind_filter {
+                if &media_kind != kf {
+                    continue;
+                }
+            }
+            if files.len() >= item_cap {
+                truncated = true;
+                break;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let modified_at = meta
+                .modified()
+                .ok()
+                .map(|st| {
+                    let dt: DateTime<Utc> = st.into();
+                    dt.format("%Y-%m-%d %H:%M").to_string()
+                })
+                .unwrap_or_default();
 
+            let name = entry.file_name().to_string_lossy().to_string();
+            let p_str = p.to_string_lossy().to_string();
+            let encoded = urlencoding_path(&p_str);
+            let indexed = path_meta.get(&path_key(&p_str));
             let thumb_url = if media_kind == "image" {
                 if let Some((_, _, _, _, thumb_rel)) = indexed {
-                    Some(format!("/media/thumb/{}", thumb_rel))
+                    if !thumb_rel.is_empty() {
+                        Some(format!("/media/thumb/{}", thumb_rel))
+                    } else {
+                        Some(format!("/api/fs/thumb?path={}", encoded))
+                    }
                 } else {
                     Some(format!("/api/fs/thumb?path={}", encoded))
                 }
             } else {
                 None
             };
+
+            let rel_dir = p
+                .parent()
+                .and_then(|par| par.strip_prefix(&canon).ok())
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty());
 
             files.push(FsEntry {
                 name,
@@ -349,7 +411,93 @@ pub fn browse_directory(dir_str: &str, show_hidden: bool, recursive: bool) -> Re
                 rating: indexed.map(|x| x.1).unwrap_or(0),
                 status: indexed.map(|x| x.2.clone()).unwrap_or_default(),
                 tags: indexed.map(|x| x.3.clone()).unwrap_or_default(),
+                rel_dir,
             });
+        }
+    } else {
+        for entry in fs::read_dir(&canon)?.filter_map(|e| e.ok()) {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !show_hidden && (name.starts_with('.') || name.starts_with("._")) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let modified_at = meta
+                .modified()
+                .ok()
+                .map(|st| {
+                    let dt: DateTime<Utc> = st.into();
+                    dt.format("%Y-%m-%d %H:%M").to_string()
+                })
+                .unwrap_or_default();
+
+            let p_str = p.to_string_lossy().to_string();
+            let encoded = urlencoding_path(&p_str);
+
+            if meta.is_dir() {
+                folders.push(FsEntry {
+                    name,
+                    path: p_str,
+                    is_dir: true,
+                    size: 0,
+                    modified_at,
+                    ext: String::new(),
+                    media_kind: "folder".to_string(),
+                    thumb_url: None,
+                    raw_url: String::new(),
+                    asset_id: None,
+                    rating: 0,
+                    status: String::new(),
+                    tags: vec![],
+                    rel_dir: None,
+                });
+            } else {
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let media_kind = classify_media_kind(&ext).to_string();
+                if let Some(ref kf) = kind_filter {
+                    if &media_kind != kf {
+                        continue;
+                    }
+                }
+                let indexed = path_meta.get(&path_key(&p_str));
+
+                let thumb_url = if media_kind == "image" {
+                    if let Some((_, _, _, _, thumb_rel)) = indexed {
+                        if !thumb_rel.is_empty() {
+                            Some(format!("/media/thumb/{}", thumb_rel))
+                        } else {
+                            Some(format!("/api/fs/thumb?path={}", encoded))
+                        }
+                    } else {
+                        Some(format!("/api/fs/thumb?path={}", encoded))
+                    }
+                } else {
+                    None
+                };
+
+                files.push(FsEntry {
+                    name,
+                    path: p_str,
+                    is_dir: false,
+                    size: meta.len(),
+                    modified_at,
+                    ext,
+                    media_kind,
+                    thumb_url,
+                    raw_url: format!("/api/fs/raw?path={}", encoded),
+                    asset_id: indexed.map(|x| x.0),
+                    rating: indexed.map(|x| x.1).unwrap_or(0),
+                    status: indexed.map(|x| x.2.clone()).unwrap_or_default(),
+                    tags: indexed.map(|x| x.3.clone()).unwrap_or_default(),
+                    rel_dir: None,
+                });
+            }
         }
     }
 
@@ -371,6 +519,8 @@ pub fn browse_directory(dir_str: &str, show_hidden: bool, recursive: bool) -> Re
         folders,
         files,
         tree,
+        flatten,
+        truncated,
     })
 }
 
@@ -1394,6 +1544,45 @@ mod tests {
         assert!(validate_safe_filename("foo\\bar.png").is_err());
         assert!(validate_safe_filename("._appledouble.png").is_err());
         assert!(validate_safe_filename("bad:name*.png").is_err());
+    }
+
+    #[test]
+    fn test_browse_flatten_images_and_rel_dir() {
+        let base = std::env::temp_dir().join(format!("ocstudio-flatten-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub1/nested")).unwrap();
+        fs::create_dir_all(base.join("99_待删除")).unwrap();
+        fs::create_dir_all(base.join(".git")).unwrap();
+        fs::write(base.join("root.png"), "img").unwrap();
+        fs::write(base.join("notes.txt"), "txt").unwrap();
+        fs::write(base.join("sub1/a.webp"), "img").unwrap();
+        fs::write(base.join("sub1/nested/b.jpg"), "img").unwrap();
+        fs::write(base.join("sub1/nested/doc.md"), "md").unwrap();
+        fs::write(base.join("99_待删除/deleted.png"), "img").unwrap();
+        fs::write(base.join(".git/ignored.png"), "img").unwrap();
+
+        let res = browse_directory_with_options(
+            base.to_str().unwrap(),
+            false,
+            false,
+            true,
+            Some("image"),
+            5000,
+        )
+        .unwrap();
+
+        assert!(res.flatten);
+        assert!(!res.truncated);
+        assert!(res.folders.is_empty());
+        assert_eq!(res.files.len(), 3);
+        let names: Vec<&str> = res.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["a.webp", "b.jpg", "root.png"]);
+        let b_entry = res.files.iter().find(|f| f.name == "b.jpg").unwrap();
+        assert_eq!(b_entry.rel_dir.as_deref(), Some("sub1/nested"));
+        let root_entry = res.files.iter().find(|f| f.name == "root.png").unwrap();
+        assert_eq!(root_entry.rel_dir, None);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
 

@@ -381,8 +381,21 @@ export const api = {
     }),
   openTrashFolder: () => request<{ ok: boolean; path: string }>('/api/pending-deletes/open-trash', { method: 'POST' }),
   getFsRoots: () => request<{ name: string; path: string; kind: string }[]>('/api/fs/roots'),
-  browseFs: (path: string, showHidden = false, recursive = false) =>
-    request<{
+  browseFs: (
+    path: string,
+    showHidden = false,
+    recursive = false,
+    opts?: { flatten?: boolean; mediaKind?: string; maxItems?: number },
+  ) => {
+    const params = new URLSearchParams({
+      path,
+      show_hidden: String(showHidden),
+      recursive: String(recursive),
+    });
+    if (opts?.flatten) params.set('flatten', 'true');
+    if (opts?.mediaKind && opts.mediaKind !== 'all') params.set('media_kind', opts.mediaKind);
+    if (opts?.maxItems) params.set('max_items', String(opts.maxItems));
+    return request<{
       current_path: string;
       parent_path: string | null;
       breadcrumbs: [string, string][];
@@ -404,9 +417,10 @@ export const api = {
         truncated: boolean;
         max_depth: number;
       } | null;
-    }>(
-      `/api/fs/browse?path=${encodeURIComponent(path)}&show_hidden=${showHidden}&recursive=${recursive}`,
-    ),
+      flatten?: boolean;
+      truncated?: boolean;
+    }>(`/api/fs/browse?${params.toString()}`);
+  },
   openFsFile: (path: string) => request<{ ok: boolean }>('/api/fs/open', { method: 'POST', body: JSON.stringify({ path }) }),
   getDocumentText: (path: string) =>
     request<{
@@ -568,4 +582,5 @@ export interface FsEntry {
   rating: number;
   status: string;
   tags: string[];
+  rel_dir?: string;
 }

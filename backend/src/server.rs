@@ -24,7 +24,7 @@ use crate::db::{
 use crate::document_text::extract_document_text;
 use crate::drag_import::import_paths;
 use crate::fs_browser::{
-    add_folder_to_library, annotate_fs_file, batch_rename_fs_entries, browse_directory,
+    add_folder_to_library, annotate_fs_file, batch_rename_fs_entries, browse_directory_with_options,
     copy_fs_entries, duplicate_fs_entry, export_directory_manifest, get_or_create_fs_thumb,
     list_os_roots, move_fs_entries, open_path_with_os, rename_fs_entry, reveal_path_in_os,
     stage_delete_fs_file, BatchRenameItem, FsAnnotateReq,
@@ -2361,6 +2361,12 @@ struct FsPathQuery {
     show_hidden: Option<bool>,
     /// v1.10 路径设置：是否连子文件夹一起统计（默认 false = 只看这一层）。
     recursive: Option<bool>,
+    /// v0.1.46：穿透子文件夹平铺浏览（类似 Adobe Bridge「显示子文件夹中的项目」）
+    flatten: Option<bool>,
+    /// v0.1.46：可选媒体类型过滤（"image" | "video" | "document" | "all"）
+    media_kind: Option<String>,
+    /// v0.1.46：平铺模式单次最大返回数（默认 5000，上限 20000）
+    max_items: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2378,8 +2384,18 @@ async fn api_fs_roots() -> Response {
 
 async fn api_fs_browse(Query(q): Query<FsPathQuery>) -> Response {
     let recursive = q.recursive.unwrap_or(false);
+    let flatten = q.flatten.unwrap_or(false);
+    let max_items = q.max_items.unwrap_or(5000);
+    let media_kind = q.media_kind;
     match tokio::task::spawn_blocking(move || {
-        browse_directory(&q.path, q.show_hidden.unwrap_or(false), recursive)
+        browse_directory_with_options(
+            &q.path,
+            q.show_hidden.unwrap_or(false),
+            recursive,
+            flatten,
+            media_kind.as_deref(),
+            max_items,
+        )
     })
     .await
     {

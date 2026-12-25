@@ -17,6 +17,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  FolderTree,
   Grid,
   HardDrive,
   Home,
@@ -138,6 +139,23 @@ export const BridgeExplorerView: React.FC<Props> = ({
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [filterText, setFilterText] = useState('');
   const [sortBy, setSortBy] = useState<'name' | 'mtime' | 'size' | 'ext' | 'rating'>('name');
+  const [flattenSubfolders, setFlattenSubfolders] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('studio.bridge.flattenSubfolders') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [kindFilter, setKindFilter] = useState<'all' | 'image' | 'video' | 'document'>(() => {
+    try {
+      const v = localStorage.getItem('studio.bridge.kindFilter');
+      if (v === 'image' || v === 'video' || v === 'document') return v;
+      return 'all';
+    } catch {
+      return 'all';
+    }
+  });
+  const [flattenTruncated, setFlattenTruncated] = useState(false);
   const [tagDraft, setTagDraft] = useState<string>('');
 
   // Adobe Bridge-style Context Menu & Modals
@@ -166,6 +184,7 @@ export const BridgeExplorerView: React.FC<Props> = ({
           (f) =>
             f.name.toLowerCase().includes(q) ||
             f.ext.toLowerCase().includes(q) ||
+            (f.rel_dir && f.rel_dir.toLowerCase().includes(q)) ||
             f.tags.some((tg) => tg.toLowerCase().includes(q))
         )
       : [...files];
@@ -338,7 +357,10 @@ export const BridgeExplorerView: React.FC<Props> = ({
     if (!selected) return;
     try {
       await api.annotateFs({ path: selected.path, ...patch, sync_manifest: hasManifest });
-      const res = await api.browseFs(currentPath);
+      const res = await api.browseFs(currentPath, false, false, {
+        flatten: flattenSubfolders,
+        mediaKind: kindFilter === 'all' ? undefined : kindFilter,
+      });
       setFiles(res.files);
       const updated = res.files.find((f) => f.path === selected.path) || selected;
       setSelected(updated);
@@ -383,12 +405,21 @@ export const BridgeExplorerView: React.FC<Props> = ({
     }
   };
 
-  const navigateTo = async (targetPath: string, pushHistory = true): Promise<boolean> => {
+  const navigateTo = async (
+    targetPath: string,
+    pushHistory = true,
+    overrideOpts?: { flatten?: boolean; kind?: 'all' | 'image' | 'video' | 'document' },
+  ): Promise<boolean> => {
     const seq = ++navSeqRef.current;
+    const useFlatten = overrideOpts?.flatten ?? flattenSubfolders;
+    const useKind = overrideOpts?.kind ?? kindFilter;
     const isSameDir = targetPath === currentPath;
-    if (!isSameDir) setLoading(true);
+    if (!isSameDir || overrideOpts) setLoading(true);
     try {
-      const res = await api.browseFs(targetPath);
+      const res = await api.browseFs(targetPath, false, false, {
+        flatten: useFlatten,
+        mediaKind: useKind === 'all' ? undefined : useKind,
+      });
       if (seq !== navSeqRef.current) return false;
       setCurrentPath(res.current_path);
       setPathInput(res.current_path);
@@ -397,6 +428,7 @@ export const BridgeExplorerView: React.FC<Props> = ({
       setHasManifest(res.has_manifest);
       setFolders(res.folders);
       setFiles(res.files);
+      setFlattenTruncated(Boolean(res.truncated));
       onPathChangeRef.current?.(res.current_path);
       setSelected((prev) => {
         if (isSameDir && prev) {
@@ -846,14 +878,49 @@ export const BridgeExplorerView: React.FC<Props> = ({
 
           {/* Row 2: Filter, Sort, Actions & View Switcher */}
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
               <input
                 className="input"
-                style={{ width: 160, padding: '4px 8px', fontSize: 11.5 }}
-                placeholder="过滤当前目录…"
+                style={{ width: 150, padding: '4px 8px', fontSize: 11.5 }}
+                placeholder={flattenSubfolders ? '过滤文件名或子目录…' : '过滤当前目录…'}
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
               />
+              <button
+                type="button"
+                className={`btn btn-sm ${flattenSubfolders ? 'btn-primary' : ''}`}
+                style={{ padding: '4px 9px', fontSize: 11.5, whiteSpace: 'nowrap', flexShrink: 0 }}
+                onClick={() => {
+                  const next = !flattenSubfolders;
+                  setFlattenSubfolders(next);
+                  try {
+                    localStorage.setItem('studio.bridge.flattenSubfolders', next ? '1' : '0');
+                  } catch {}
+                  if (currentPath) void navigateTo(currentPath, false, { flatten: next, kind: kindFilter });
+                }}
+                title="穿透子文件夹：递归平铺显示当前路径下所有子文件夹内的文件（类似 Adobe Bridge「显示子文件夹中的项目」）"
+              >
+                <FolderTree size={13} /> 穿透子文件夹
+              </button>
+              <select
+                className="select"
+                style={{ padding: '4px 8px', fontSize: 11.5, minWidth: 82, whiteSpace: 'nowrap', flexShrink: 0 }}
+                value={kindFilter}
+                onChange={(e) => {
+                  const next = e.target.value as 'all' | 'image' | 'video' | 'document';
+                  setKindFilter(next);
+                  try {
+                    localStorage.setItem('studio.bridge.kindFilter', next);
+                  } catch {}
+                  if (currentPath) void navigateTo(currentPath, false, { flatten: flattenSubfolders, kind: next });
+                }}
+                title="按文件类型筛选"
+              >
+                <option value="all">全部类型</option>
+                <option value="image">仅图片</option>
+                <option value="video">仅视频</option>
+                <option value="document">仅文档</option>
+              </select>
               <select
                 className="select"
                 style={{ padding: '4px 8px', fontSize: 11.5, minWidth: 82, whiteSpace: 'nowrap', flexShrink: 0 }}
@@ -1052,10 +1119,21 @@ export const BridgeExplorerView: React.FC<Props> = ({
               if (isActive) savedScrollTopRef.current = e.currentTarget.scrollTop;
             }}
           >
-            <div style={{ fontSize: 11.5, color: 'var(--text-dim)', marginBottom: 10 }}>
-              {loading ? '读取中...' : `${visibleFolders.length} ${t(lang, 'folders_count')} · ${visibleFiles.length} ${t(lang, 'files_count')}`}
-              {selectedPaths.length > 1 && ` · 已多选 ${selectedPaths.length} 项`}
-              {hasManifest && ' · ✓ 已含目录笔记'}
+            <div style={{ fontSize: 11.5, color: 'var(--text-dim)', marginBottom: 10, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span>
+                {loading
+                  ? '读取中...'
+                  : flattenSubfolders
+                    ? `穿透子文件夹模式 · ${visibleFiles.length} ${kindFilter === 'image' ? '张图片' : t(lang, 'files_count')}`
+                    : `${visibleFolders.length} ${t(lang, 'folders_count')} · ${visibleFiles.length} ${t(lang, 'files_count')}`}
+                {selectedPaths.length > 1 && ` · 已多选 ${selectedPaths.length} 项`}
+                {hasManifest && ' · ✓ 已含目录笔记'}
+              </span>
+              {flattenTruncated && (
+                <span style={{ color: '#fbbf24' }}>
+                  （已达单次显示上限 5000 项，建议进入更具体的子目录）
+                </span>
+              )}
             </div>
 
             {visibleFolders.length > 0 && (
@@ -1124,7 +1202,22 @@ export const BridgeExplorerView: React.FC<Props> = ({
                     <ExportHandle paths={[f.path]} title="按住拖到访达，即可把这个文件导出到访达" />
                   </div>
                   <div className="dam-tile-footer">
-                    <div className="dam-tile-name" title={f.name}>{f.name}</div>
+                    <div className="dam-tile-name" title={f.rel_dir ? `${f.rel_dir}/${f.name}` : f.name}>{f.name}</div>
+                    {f.rel_dir && (
+                      <div
+                        style={{
+                          fontSize: 10.5,
+                          color: 'var(--accent)',
+                          opacity: 0.85,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                        title={f.rel_dir}
+                      >
+                        📁 {f.rel_dir}
+                      </div>
+                    )}
                     <div className="dam-tile-sub">
                       <span>{f.ext.toUpperCase() || f.media_kind}</span>
                       <span>{formatBytes(f.size)}</span>

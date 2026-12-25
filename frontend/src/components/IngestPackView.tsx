@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FolderPlus, Package, RefreshCw, CheckSquare, ShieldCheck, CloudUpload, CloudDownload, Trash2, HardDrive, Clock, Play } from 'lucide-react';
+import { FolderPlus, Package, RefreshCw, CheckSquare, ShieldCheck, CloudUpload, CloudDownload, Trash2, HardDrive, Clock, Play, FileText } from 'lucide-react';
 import { api } from '../api';
 import type { AssetItem, CharacterItem, PackRecord, ScanRoot, ScanStats } from '../types';
 
@@ -640,20 +640,28 @@ export const IngestPackView: React.FC<Props> = ({ characters, onNotify, onRefres
             onChange={(e) => setClaimPrompt(e.target.value)}
           />
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 8, maxHeight: 420, overflowY: 'auto' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 8, maxHeight: 420, overflowY: 'auto', alignContent: 'start' }}>
             {unclaimed.map((a) => {
               const checked = selectedIds.includes(a.id);
+              const hasThumb = a.media_kind === 'image' && Boolean(a.thumb_url) && !a.thumb_url.endsWith('/');
               return (
                 <div
                   key={a.id}
                   className={`card ${checked ? 'selected' : ''}`}
                   onClick={() => toggleSelect(a.id)}
-                  style={{ cursor: 'pointer' }}
+                  style={{ cursor: 'pointer', display: 'flex', flexDirection: 'column', minHeight: 152 }}
                 >
-                  <div className="thumb-wrap" style={{ height: 108, aspectRatio: '16 / 10' }}>
-                    <img src={a.thumb_url} alt={a.filename} loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  <div className="thumb-wrap" style={{ height: 108, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                    {hasThumb ? (
+                      <img src={a.thumb_url} alt={a.filename} loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4, color: 'var(--text-dim)', fontSize: 11 }}>
+                        <FileText size={26} />
+                        <span>{a.media_kind || 'doc'}</span>
+                      </div>
+                    )}
                   </div>
-                  <div className="card-body" style={{ padding: 6 }}>
+                  <div className="card-body" style={{ padding: 6, flexShrink: 0 }}>
                     <div className="card-title" style={{ fontSize: 11 }}>{a.filename}</div>
                     <div className="card-meta" style={{ fontSize: 10 }}>{a.folder_name}</div>
                   </div>

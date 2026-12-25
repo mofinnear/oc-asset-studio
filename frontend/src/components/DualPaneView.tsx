@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeftRight, ChevronRight, Columns2, Folder, FolderOpen, RefreshCw } from 'lucide-react';
 import { api, type FsEntry } from '../api';
+import { notifyAssetsChanged } from '../dragdrop';
 import { ExportHandle } from '../dragdrop';
 
 /**
@@ -212,6 +213,7 @@ export function DualPaneView({
           : `${verb}完成 ${count} 项 → ${destDir}`
       );
       await refreshAll();
+      notifyAssetsChanged();
       onRefreshLibrary();
     } catch (e: any) {
       onNotify(`${mode === 'copy' ? '复制' : '移动'}失败: ${e?.message || e}`);

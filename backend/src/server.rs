@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path as AxumPath, Query, Request},
+    extract::{Path as AxumPath, Query, Request, State},
     http::{header, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -27,7 +27,7 @@ use crate::fs_browser::{
     add_folder_to_library, annotate_fs_file, batch_rename_fs_entries, browse_directory_with_options,
     copy_fs_entries, duplicate_fs_entry, export_directory_manifest, get_or_create_fs_thumb,
     list_os_roots, move_fs_entries, open_path_with_os, rename_fs_entry, reveal_path_in_os,
-    stage_delete_fs_file, BatchRenameItem, FsAnnotateReq,
+    stage_delete_fs_file, validate_safe_filename, BatchRenameItem, FsAnnotateReq,
 };
 use crate::models::{
     AddAiTagReq, AddLineageReq, AddPromptReq, AddScanRootReq, AgentChatReq, BatchAiTagReq,
@@ -745,7 +745,6 @@ struct AgentIngestTopicBody {
 /// 一次调用完成「图片入库 + 关联角色 + 自动建标签/打标签 + 自动建题材 + 按 V1..Vn 写入每版修改思路 + 可选设封面」。
 async fn api_agent_ingest_topic(Json(body): Json<AgentIngestTopicBody>) -> Response {
     match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
-        init_db()?;
         let conn = open_conn()?;
         let now = utc_now_iso();
 
@@ -844,6 +843,11 @@ async fn api_agent_ingest_topic(Json(body): Json<AgentIngestTopicBody>) -> Respo
                 conn.execute(
                     "UPDATE assets SET iteration_note = ?1, version_num = ?2, updated_at = ?3 WHERE id = ?4",
                     params![note, ver, now, aid],
+                )?;
+            } else if item.version_num.is_some() {
+                conn.execute(
+                    "UPDATE assets SET version_num = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![ver, now, aid],
                 )?;
             }
 
@@ -2471,13 +2475,14 @@ async fn api_fs_reveal(Json(body): Json<FsPathBody>) -> Response {
 }
 
 async fn api_fs_mkdir(Json(body): Json<FsPathBody>) -> Response {
-    let Some(name) = body.name.filter(|n| !n.trim().is_empty()) else {
+    let Some(raw_name) = body.name.filter(|n| !n.trim().is_empty()) else {
         return err_resp(StatusCode::BAD_REQUEST, "文件夹名称不能为空");
     };
-    if name.contains('/') || name.contains('\\') || name.contains("..") {
-        return err_resp(StatusCode::BAD_REQUEST, "文件夹名称包含非法字符");
-    }
-    let target = PathBuf::from(body.path.trim()).join(name.trim());
+    let clean_name = match validate_safe_filename(&raw_name) {
+        Ok(n) => n,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let target = PathBuf::from(body.path.trim()).join(&clean_name);
     match tokio::fs::create_dir_all(&target).await {
         Ok(()) => Json(json!({ "ok": true, "path": target.to_string_lossy() })).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
@@ -3473,9 +3478,8 @@ async fn api_character_world_context(AxumPath(id): AxumPath<i64>) -> Response {
     }
 }
 
-fn local_host_allowed(host_header: &str) -> bool {
+fn local_host_allowed(host_header: &str, p: u16) -> bool {
     let h = host_header.trim().to_ascii_lowercase();
-    let p = port();
     let configured = host().trim().to_ascii_lowercase();
     let allowed = [
         format!("127.0.0.1:{}", p),
@@ -3486,9 +3490,8 @@ fn local_host_allowed(host_header: &str) -> bool {
     allowed.iter().any(|x| *x == h)
 }
 
-fn is_allowed_local_origin(origin: &str) -> bool {
+fn is_allowed_local_origin(origin: &str, p: u16) -> bool {
     let o = origin.trim().to_ascii_lowercase();
-    let p = port();
     let allowed = [
         format!("http://127.0.0.1:{}", p),
         format!("http://localhost:{}", p),
@@ -3571,14 +3574,14 @@ fn harden_raw_file_response(resp: Response, path: &std::path::Path) -> Response 
 
 /// Security middleware: strict Host/Origin/Sec-Fetch checks for local-only API access,
 /// plus defensive response headers against MIME sniffing and cross-site framing.
-async fn local_origin_guard(req: Request, next: Next) -> Response {
+async fn local_origin_guard(State(actual_port): State<u16>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let is_sensitive = path.starts_with("/api/") || path.starts_with("/media/");
     let host_ok = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .map(local_host_allowed)
+        .map(|h| local_host_allowed(h, actual_port))
         .unwrap_or(false);
     if !host_ok {
         return err_resp(StatusCode::FORBIDDEN, "安全拦截：Host 头不是本机服务地址");
@@ -3590,7 +3593,7 @@ async fn local_origin_guard(req: Request, next: Next) -> Response {
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
     if let Some(origin) = origin {
-        if !is_allowed_local_origin(&origin) {
+        if !is_allowed_local_origin(&origin, actual_port) {
             return err_resp(
                 StatusCode::FORBIDDEN,
                 format!("安全拦截：拒绝来自外部来源 ({}) 的跨域访问", origin),
@@ -3794,7 +3797,7 @@ pub async fn serve_on_listener(
     }
     // 安全层与 CORS 必须包住静态 fallback，避免 index.html / 前端资源绕过响应头加固。
     let app = app
-        .layer(middleware::from_fn(local_origin_guard))
+        .layer(middleware::from_fn_with_state(actual_port, local_origin_guard))
         .layer(cors);
 
     axum::serve(listener, app).await?;
@@ -3804,7 +3807,12 @@ pub async fn serve_on_listener(
 pub async fn run_cli_server() -> anyhow::Result<()> {
     let p = port();
     let addr: SocketAddr = format!("{}:{}", host(), p).parse()?;
-    println!("OC Asset Studio (Rust/Axum) listening on http://{}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    serve_on_listener(listener, p).await
+    let actual_port = listener.local_addr()?.port();
+    println!(
+        "OC Asset Studio (Rust/Axum) listening on http://{}:{}",
+        host(),
+        actual_port
+    );
+    serve_on_listener(listener, actual_port).await
 }

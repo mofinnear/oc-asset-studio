@@ -659,28 +659,38 @@ export const RosterView: React.FC<Props> = ({
     setTopicEntries([]);
   }, [selected?.id]);
 
+  const topicsSeqRef = useRef(0);
+  const topicEntriesSeqRef = useRef(0);
+
   const reloadTopics = (charId?: number) => {
     const cid = charId ?? selected?.id;
+    const seq = ++topicsSeqRef.current;
     if (!cid) {
       setTopics([]);
       return;
     }
     api
       .getCharacterTopics(cid)
-      .then(setTopics)
+      .then((list) => {
+        if (seq !== topicsSeqRef.current) return;
+        setTopics(list);
+      })
       .catch(() => {});
   };
 
   const reloadTopicEntries = (tid?: number) => {
     const id = tid ?? activeTopicId;
+    const seq = ++topicEntriesSeqRef.current;
     if (!id) {
       setTopicEntries([]);
+      setLoadingTopicEntries(false);
       return;
     }
     setLoadingTopicEntries(true);
     api
       .getTopicAssets(id)
       .then((list) => {
+        if (seq !== topicEntriesSeqRef.current) return;
         setTopicEntries(list);
         const drafts: Record<number, string> = {};
         list.forEach((it) => {
@@ -689,7 +699,9 @@ export const RosterView: React.FC<Props> = ({
         setTopicNoteDrafts(drafts);
       })
       .catch(() => {})
-      .finally(() => setLoadingTopicEntries(false));
+      .finally(() => {
+        if (seq === topicEntriesSeqRef.current) setLoadingTopicEntries(false);
+      });
   };
 
   useEffect(() => {
@@ -1223,7 +1235,12 @@ export const RosterView: React.FC<Props> = ({
 
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (checkedIds.length > 0) {
+        if (panelCtxMenu) {
+          setPanelCtxMenu(null);
+        } else if (showGroupMenu || showTagFilterMenu) {
+          setShowGroupMenu(false);
+          setShowTagFilterMenu(false);
+        } else if (checkedIds.length > 0) {
           setCheckedIds([]);
         } else {
           setSelected(null);
@@ -1270,6 +1287,9 @@ export const RosterView: React.FC<Props> = ({
     batchRenameAssets,
     transferModal,
     ctxMenu,
+    panelCtxMenu,
+    showGroupMenu,
+    showTagFilterMenu,
     checkedIds,
     orderedGalleryAssets,
     isActive,

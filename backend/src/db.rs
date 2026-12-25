@@ -20,8 +20,7 @@ pub fn open_conn() -> Result<Connection> {
     ensure_runtime_dirs()?;
     let conn = Connection::open(db_path())?;
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
-         PRAGMA foreign_keys=ON;
+        "PRAGMA foreign_keys=ON;
          PRAGMA busy_timeout=5000;",
     )?;
     Ok(conn)
@@ -326,6 +325,7 @@ pub fn init_db() -> Result<()> {
 }
 
 pub fn init_db_on_conn(conn: &Connection) -> Result<()> {
+    let _ = conn.execute_batch("PRAGMA journal_mode=WAL;");
     conn.execute_batch(SCHEMA_SQL)?;
     let has_media_kind: bool = conn
         .prepare("PRAGMA table_info(assets)")?

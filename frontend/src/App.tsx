@@ -174,12 +174,14 @@ export default function App() {
     if (!topbarOpen && !modulesOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         setTopbarOpen(false);
         setModulesOpen(false);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [topbarOpen, modulesOpen]);
 
   // v1.6：原生壳把访达拖进来的真实磁盘路径交给页面 → 调导入接口 → 刷新素材库
@@ -559,15 +561,17 @@ export default function App() {
               {lang === 'zh-CN' ? '中' : lang === 'en' ? 'EN' : '日'}
             </button>
           )}
-          <button
-            className="icon-btn"
-            onClick={handleQuickScan}
-            disabled={scanning}
-            title="刷新并扫描新放入的图片"
-            aria-label="刷新并扫描新放入的图片"
-          >
-            <RefreshCw size={14} className={scanning ? 'spin' : undefined} />
-          </button>
+          {showTop('btn_refresh') && (
+            <button
+              className="icon-btn"
+              onClick={handleQuickScan}
+              disabled={scanning}
+              title="刷新并扫描新放入的图片"
+              aria-label="刷新并扫描新放入的图片"
+            >
+              <RefreshCw size={14} className={scanning ? 'spin' : undefined} />
+            </button>
+          )}
 
           <button
             className={`icon-btn ${topbarOpen ? 'active' : ''}`}

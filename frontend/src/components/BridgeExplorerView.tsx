@@ -157,6 +157,12 @@ export const BridgeExplorerView: React.FC<Props> = ({
   });
   const [flattenTruncated, setFlattenTruncated] = useState(false);
   const [tagDraft, setTagDraft] = useState<string>('');
+  const flattenSubfoldersRef = useRef(flattenSubfolders);
+  flattenSubfoldersRef.current = flattenSubfolders;
+  const kindFilterRef = useRef(kindFilter);
+  kindFilterRef.current = kindFilter;
+  const hasManifestRef = useRef(hasManifest);
+  hasManifestRef.current = hasManifest;
 
   // Adobe Bridge-style Context Menu & Modals
   const [ctxMenu, setCtxMenu] = useState<
@@ -356,16 +362,17 @@ export const BridgeExplorerView: React.FC<Props> = ({
   }) => {
     if (!selected) return;
     try {
-      await api.annotateFs({ path: selected.path, ...patch, sync_manifest: hasManifest });
+      const manifestFlag = hasManifestRef.current;
+      await api.annotateFs({ path: selected.path, ...patch, sync_manifest: manifestFlag });
       const res = await api.browseFs(currentPath, false, false, {
-        flatten: flattenSubfolders,
-        mediaKind: kindFilter === 'all' ? undefined : kindFilter,
+        flatten: flattenSubfoldersRef.current,
+        mediaKind: kindFilterRef.current === 'all' ? undefined : kindFilterRef.current,
       });
       setFiles(res.files);
       const updated = res.files.find((f) => f.path === selected.path) || selected;
       setSelected(updated);
       onRefreshLibrary();
-      onNotify(hasManifest ? '已保存并同步 .studio-index.md' : '已保存标记（原文件名未改动）');
+      onNotify(manifestFlag ? '已保存并同步 .studio-index.md' : '已保存标记（原文件名未改动）');
     } catch (e: any) {
       onNotify(`保存失败: ${e.message}`);
     }
@@ -411,8 +418,8 @@ export const BridgeExplorerView: React.FC<Props> = ({
     overrideOpts?: { flatten?: boolean; kind?: 'all' | 'image' | 'video' | 'document' },
   ): Promise<boolean> => {
     const seq = ++navSeqRef.current;
-    const useFlatten = overrideOpts?.flatten ?? flattenSubfolders;
-    const useKind = overrideOpts?.kind ?? kindFilter;
+    const useFlatten = overrideOpts?.flatten ?? flattenSubfoldersRef.current;
+    const useKind = overrideOpts?.kind ?? kindFilterRef.current;
     const isSameDir = targetPath === currentPath;
     if (!isSameDir || overrideOpts) setLoading(true);
     try {
@@ -429,6 +436,8 @@ export const BridgeExplorerView: React.FC<Props> = ({
       setFolders(res.folders);
       setFiles(res.files);
       setFlattenTruncated(Boolean(res.truncated));
+      const validPaths = new Set(res.files.map((f) => f.path));
+      setSelectedPaths((prev) => prev.filter((p) => validPaths.has(p)));
       onPathChangeRef.current?.(res.current_path);
       setSelected((prev) => {
         if (isSameDir && prev) {
@@ -692,6 +701,7 @@ export const BridgeExplorerView: React.FC<Props> = ({
             } catch {
               /* 忽略 URL 清理失败 */
             }
+            if (currentPath) void navigateTo(currentPath, false);
           }}
         />
       </div>
@@ -1045,16 +1055,36 @@ export const BridgeExplorerView: React.FC<Props> = ({
             </div>
           </div>
         ) : viewMode === 'list' ? (
-          <div className="dam-canvas" style={{ padding: 0 }} onContextMenu={openBgCtx}>
+          <div
+            ref={canvasRef}
+            className="dam-canvas"
+            style={{ padding: 0 }}
+            onContextMenu={openBgCtx}
+            onScroll={(e) => {
+              if (isActive) savedScrollTopRef.current = e.currentTarget.scrollTop;
+            }}
+          >
+            {flattenSubfolders && (
+              <div style={{ padding: '7px 14px', fontSize: 11.5, color: 'var(--text-dim)', borderBottom: '1px solid var(--border)', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span>
+                  {loading
+                    ? '读取中...'
+                    : `穿透子文件夹模式 · ${visibleFiles.length} ${kindFilter === 'image' ? '张图片' : t(lang, 'files_count')}`}
+                </span>
+                {flattenTruncated && (
+                  <span style={{ color: '#fbbf24' }}>（已达单次显示上限 5000 项，建议进入更具体的子目录）</span>
+                )}
+              </div>
+            )}
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
               <thead>
                 <tr style={{ background: 'var(--surface)', borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--text-dim)' }}>
-                  <th style={{ padding: '8px 14px' }}>{t(lang, 'col_name')}</th>
-                  <th style={{ padding: '8px 10px', width: 90 }}>{t(lang, 'col_type')}</th>
-                  <th style={{ padding: '8px 10px', width: 90 }}>{t(lang, 'col_size')}</th>
-                  <th style={{ padding: '8px 10px', width: 135 }}>{t(lang, 'col_modified')}</th>
-                  <th style={{ padding: '8px 10px', width: 85 }}>{t(lang, 'col_rating')}</th>
-                  <th style={{ padding: '8px 10px' }}>{t(lang, 'col_tags')}</th>
+                  <th style={{ padding: '8px 14px', whiteSpace: 'nowrap' }}>{t(lang, 'col_name')}</th>
+                  <th style={{ padding: '8px 10px', width: 90, whiteSpace: 'nowrap' }}>{t(lang, 'col_type')}</th>
+                  <th style={{ padding: '8px 10px', width: 90, whiteSpace: 'nowrap' }}>{t(lang, 'col_size')}</th>
+                  <th style={{ padding: '8px 10px', width: 135, whiteSpace: 'nowrap' }}>{t(lang, 'col_modified')}</th>
+                  <th style={{ padding: '8px 10px', width: 85, whiteSpace: 'nowrap' }}>{t(lang, 'col_rating')}</th>
+                  <th style={{ padding: '8px 10px', minWidth: 96, whiteSpace: 'nowrap' }}>{t(lang, 'col_tags')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -1094,6 +1124,11 @@ export const BridgeExplorerView: React.FC<Props> = ({
                         renderMediaIcon(f, 15)
                       )}
                       <span>{f.name}</span>
+                      {f.rel_dir && (
+                        <span style={{ fontSize: 10.5, color: 'var(--accent)', opacity: 0.85 }} title={f.rel_dir}>
+                          📁 {f.rel_dir}
+                        </span>
+                      )}
                       <ExportHandle
                         className="studio-export-handle-inline"
                         paths={[f.path]}
@@ -1622,6 +1657,9 @@ export const BridgeExplorerView: React.FC<Props> = ({
           onConfirm={async (newName) => {
             try {
               const res = await api.renameFs(renameTarget.path, newName);
+              setSelectedPaths((prev) =>
+                prev.map((p) => (p === renameTarget.path ? res.new_path : p))
+              );
               if (selected?.path === renameTarget.path) {
                 setSelected({ ...selected, name: res.new_name, path: res.new_path });
               }

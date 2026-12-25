@@ -674,147 +674,200 @@ fn nas_script_path() -> PathBuf {
     }
 }
 
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 fn detect_nas_mount_info(target_dir: &str) -> Value {
-    let mut mounted = false;
-    let mut volume_name = String::new();
-    let mut avail_gb: f64 = 0.0;
-    let mut total_gb: f64 = 0.0;
+    #[cfg(target_os = "windows")]
+    {
+        let tp = PathBuf::from(target_dir);
+        let mounted = tp.exists() || tp.parent().map(|p| p.exists()).unwrap_or(false);
+        let volume_name = tp
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut volumes = Vec::new();
+        for letter in b'C'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            if PathBuf::from(&root).exists() {
+                volumes.push(root);
+            }
+        }
+        return json!({
+            "mounted": mounted,
+            "volume_name": volume_name,
+            "avail_gb": 0.0,
+            "total_gb": 0.0,
+            "volumes": volumes,
+        });
+    }
 
-    let tp = PathBuf::from(target_dir);
-    let comps: Vec<String> = tp
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_string())
-        .collect();
-    let check_path = if comps.len() >= 3 && comps[0] == "/" && comps[1] == "Volumes" {
-        volume_name = comps[2].clone();
-        PathBuf::from("/Volumes").join(&volume_name)
-    } else {
-        tp.parent().map(|p| p.to_path_buf()).unwrap_or(tp.clone())
-    };
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut mounted = false;
+        let mut volume_name = String::new();
+        let mut avail_gb: f64 = 0.0;
+        let mut total_gb: f64 = 0.0;
 
-    if check_path.exists() {
-        // 用 df -k 同时确认挂载与可用空间
-        if let Ok(out) = std::process::Command::new("df")
-            .arg("-k")
-            .arg(&check_path)
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                if let Some(line) = s.lines().nth(1) {
-                    let cols: Vec<&str> = line.split_whitespace().collect();
-                    if cols.len() >= 6 {
-                        let mount_point = cols[cols.len() - 1];
-                        if volume_name.is_empty() || mount_point == check_path.to_string_lossy() {
-                            mounted = true;
-                            if let Ok(kb_tot) = cols[1].parse::<u64>() {
-                                total_gb = (kb_tot as f64) / (1024.0 * 1024.0);
-                            }
-                            if let Ok(kb_avail) = cols[3].parse::<u64>() {
-                                avail_gb = (kb_avail as f64) / (1024.0 * 1024.0);
+        let tp = PathBuf::from(target_dir);
+        let comps: Vec<String> = tp
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect();
+        let check_path = if comps.len() >= 3 && comps[0] == "/" && comps[1] == "Volumes" {
+            volume_name = comps[2].clone();
+            PathBuf::from("/Volumes").join(&volume_name)
+        } else {
+            tp.parent().map(|p| p.to_path_buf()).unwrap_or(tp.clone())
+        };
+
+        if check_path.exists() {
+            // 用 df -k 同时确认挂载与可用空间
+            if let Ok(out) = std::process::Command::new("df")
+                .arg("-k")
+                .arg(&check_path)
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    if let Some(line) = s.lines().nth(1) {
+                        let cols: Vec<&str> = line.split_whitespace().collect();
+                        if cols.len() >= 6 {
+                            let mount_point = cols[cols.len() - 1];
+                            if volume_name.is_empty() || mount_point == check_path.to_string_lossy() {
+                                mounted = true;
+                                if let Ok(kb_tot) = cols[1].parse::<u64>() {
+                                    total_gb = (kb_tot as f64) / (1024.0 * 1024.0);
+                                }
+                                if let Ok(kb_avail) = cols[3].parse::<u64>() {
+                                    avail_gb = (kb_avail as f64) / (1024.0 * 1024.0);
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
 
-    // 枚举 /Volumes 下已挂载的外接/NAS 卷供参考
-    let mut volumes = Vec::new();
-    if let Ok(entries) = fs::read_dir("/Volumes") {
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name == "Macintosh HD" || name == "Recovery" || name.starts_with('.') {
-                continue;
+        // 枚举 /Volumes 下已挂载的外接/NAS 卷供参考
+        let mut volumes = Vec::new();
+        if let Ok(entries) = fs::read_dir("/Volumes") {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name == "Macintosh HD" || name == "Recovery" || name.starts_with('.') {
+                    continue;
+                }
+                volumes.push(format!("/Volumes/{}", name));
             }
-            volumes.push(format!("/Volumes/{}", name));
         }
-    }
-    volumes.sort();
+        volumes.sort();
 
-    json!({
-        "mounted": mounted,
-        "volume_name": volume_name,
-        "avail_gb": (avail_gb * 10.0).round() / 10.0,
-        "total_gb": (total_gb * 10.0).round() / 10.0,
-        "volumes": volumes,
-    })
+        json!({
+            "mounted": mounted,
+            "volume_name": volume_name,
+            "avail_gb": (avail_gb * 10.0).round() / 10.0,
+            "total_gb": (total_gb * 10.0).round() / 10.0,
+            "volumes": volumes,
+        })
+    }
 }
 
 fn is_launchd_loaded() -> bool {
-    let uid = std::process::Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    if uid.is_empty() {
-        return false;
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
     }
-    std::process::Command::new("launchctl")
-        .args(["print", &format!("gui/{}/{}", uid, NAS_LAUNCHD_LABEL)])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    #[cfg(target_os = "macos")]
+    {
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        if uid.is_empty() {
+            return false;
+        }
+        std::process::Command::new("launchctl")
+            .args(["print", &format!("gui/{}/{}", uid, NAS_LAUNCHD_LABEL)])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
 }
 
 fn sync_launchd_agent(cfg: &NasBackupConfig) -> Result<bool> {
-    let plist_path = nas_plist_path();
-    let uid = std::process::Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| "501".to_string());
-    let domain = format!("gui/{}", uid);
-
-    // 先卸载旧任务（若存在，忽略未加载错误）
-    let _ = std::process::Command::new("launchctl")
-        .args(["bootout", &format!("{}/{}", domain, NAS_LAUNCHD_LABEL)])
-        .output();
-
-    if !cfg.enabled || cfg.schedule_kind == "off" {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cfg;
         return Ok(false);
     }
 
-    let script = nas_script_path();
-    if !script.exists() {
-        bail!("未找到 NAS 备份脚本：{}", script.display());
-    }
+    #[cfg(target_os = "macos")]
+    {
+        let plist_path = nas_plist_path();
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_else(|| "501".to_string());
+        let domain = format!("gui/{}", uid);
 
-    if let Some(parent) = plist_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let log_dir = PathBuf::from("/Volumes/LQ1000/build-cache.noindex/logs");
-    let _ = fs::create_dir_all(&log_dir);
-    let log_file = if log_dir.exists() {
-        log_dir.join("oc-studio-nas-backup.log")
-    } else {
-        PathBuf::from("/tmp/oc-studio-nas-backup.log")
-    };
+        // 先卸载旧任务（若存在，忽略未加载错误）
+        let _ = std::process::Command::new("launchctl")
+            .args(["bootout", &format!("{}/{}", domain, NAS_LAUNCHD_LABEL)])
+            .output();
 
-    let studio_dir = crate::config::studio_dir().to_string_lossy().to_string();
-    let schedule_xml = match cfg.schedule_kind.as_str() {
-        "hourly" => format!(
-            "    <key>StartCalendarInterval</key>\n    <dict>\n        <key>Minute</key>\n        <integer>{}</integer>\n    </dict>",
-            cfg.minute.min(59)
-        ),
-        "weekly" => format!(
-            "    <key>StartCalendarInterval</key>\n    <dict>\n        <key>Weekday</key>\n        <integer>{}</integer>\n        <key>Hour</key>\n        <integer>{}</integer>\n        <key>Minute</key>\n        <integer>{}</integer>\n    </dict>",
-            cfg.weekday.min(6),
-            cfg.hour.min(23),
-            cfg.minute.min(59)
-        ),
-        _ => format!(
-            "    <key>StartCalendarInterval</key>\n    <dict>\n        <key>Hour</key>\n        <integer>{}</integer>\n        <key>Minute</key>\n        <integer>{}</integer>\n    </dict>",
-            cfg.hour.min(23),
-            cfg.minute.min(59)
-        ),
-    };
+        if !cfg.enabled || cfg.schedule_kind == "off" {
+            return Ok(false);
+        }
 
-    let plist_xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+        let script = nas_script_path();
+        if !script.exists() {
+            bail!("未找到 NAS 备份脚本：{}", script.display());
+        }
+
+        if let Some(parent) = plist_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let log_dir = PathBuf::from("/Volumes/LQ1000/build-cache.noindex/logs");
+        let _ = fs::create_dir_all(&log_dir);
+        let log_file = if log_dir.exists() {
+            log_dir.join("oc-studio-nas-backup.log")
+        } else {
+            PathBuf::from("/tmp/oc-studio-nas-backup.log")
+        };
+
+        let (python_bin, _python_args) = crate::config::find_python()
+            .unwrap_or_else(|| ("/usr/bin/python3".to_string(), vec![]));
+        let studio_dir = crate::config::studio_dir().to_string_lossy().to_string();
+        let schedule_xml = match cfg.schedule_kind.as_str() {
+            "hourly" => format!(
+                "    <key>StartCalendarInterval</key>\n    <dict>\n        <key>Minute</key>\n        <integer>{}</integer>\n    </dict>",
+                cfg.minute.min(59)
+            ),
+            "weekly" => format!(
+                "    <key>StartCalendarInterval</key>\n    <dict>\n        <key>Weekday</key>\n        <integer>{}</integer>\n        <key>Hour</key>\n        <integer>{}</integer>\n        <key>Minute</key>\n        <integer>{}</integer>\n    </dict>",
+                cfg.weekday.min(6),
+                cfg.hour.min(23),
+                cfg.minute.min(59)
+            ),
+            _ => format!(
+                "    <key>StartCalendarInterval</key>\n    <dict>\n        <key>Hour</key>\n        <integer>{}</integer>\n        <key>Minute</key>\n        <integer>{}</integer>\n    </dict>",
+                cfg.hour.min(23),
+                cfg.minute.min(59)
+            ),
+        };
+
+        let plist_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -822,7 +875,7 @@ fn sync_launchd_agent(cfg: &NasBackupConfig) -> Result<bool> {
     <string>{label}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/python3</string>
+        <string>{python_bin}</string>
         <string>{script}</string>
     </array>
     <key>EnvironmentVariables</key>
@@ -838,22 +891,24 @@ fn sync_launchd_agent(cfg: &NasBackupConfig) -> Result<bool> {
 </dict>
 </plist>
 "#,
-        label = NAS_LAUNCHD_LABEL,
-        script = script.display(),
-        studio_dir = studio_dir,
-        schedule_xml = schedule_xml,
-        log_file = log_file.display(),
-    );
+            label = xml_escape(NAS_LAUNCHD_LABEL),
+            python_bin = xml_escape(&python_bin),
+            script = xml_escape(&script.to_string_lossy()),
+            studio_dir = xml_escape(&studio_dir),
+            schedule_xml = schedule_xml,
+            log_file = xml_escape(&log_file.to_string_lossy()),
+        );
 
-    fs::write(&plist_path, plist_xml)?;
-    let out = std::process::Command::new("launchctl")
-        .args(["bootstrap", &domain, &plist_path.to_string_lossy()])
-        .output()?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("注册 macOS 定时任务失败: {}", err.trim());
+        fs::write(&plist_path, plist_xml)?;
+        let out = std::process::Command::new("launchctl")
+            .args(["bootstrap", &domain, &plist_path.to_string_lossy()])
+            .output()?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            bail!("注册 macOS 定时任务失败: {}", err.trim());
+        }
+        Ok(true)
     }
-    Ok(true)
 }
 
 pub fn get_nas_backup_state() -> Result<Value> {
@@ -890,12 +945,13 @@ pub fn save_nas_backup_config(mut cfg: NasBackupConfig) -> Result<Value> {
         cfg.enabled = false;
     }
 
+    // 先同步后台定时任务，成功后再落盘配置，避免失败时配置与真实调度状态不一致
+    let loaded = sync_launchd_agent(&cfg)?;
     let p = nas_config_path();
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent)?;
     }
     fs::write(&p, serde_json::to_string_pretty(&cfg)?)?;
-    let loaded = sync_launchd_agent(&cfg)?;
     let mut state = get_nas_backup_state()?;
     if let Some(obj) = state.as_object_mut() {
         obj.insert("ok".to_string(), json!(true));
@@ -909,8 +965,16 @@ pub fn run_nas_backup_now(target_override: Option<String>) -> Result<Value> {
     if !script.exists() {
         bail!("未找到 NAS 备份脚本：{}", script.display());
     }
-    let mut cmd = std::process::Command::new("/usr/bin/python3");
-    cmd.arg(&script)
+    let (python_bin, python_args) = crate::config::find_python().unwrap_or_else(|| {
+        if cfg!(target_os = "windows") {
+            ("python".to_string(), vec![])
+        } else {
+            ("/usr/bin/python3".to_string(), vec![])
+        }
+    });
+    let mut cmd = std::process::Command::new(python_bin);
+    cmd.args(&python_args)
+        .arg(&script)
         .arg("--run-now")
         .env("OC_STUDIO_DIR", crate::config::studio_dir());
     if let Some(t) = target_override {

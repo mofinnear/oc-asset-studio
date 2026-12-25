@@ -588,27 +588,36 @@ pub fn build_tree_summary(root: &Path, show_hidden: bool) -> FsTreeSummary {
     }
 
     let file_count = file_paths.len() as i64;
+    // O(N * depth) ancestor accumulation instead of O(M * N) nested scan
+    let mut direct_counts: HashMap<String, i64> = HashMap::new();
+    let mut recursive_counts: HashMap<String, i64> = HashMap::new();
+    let root_key = path_key(&root.to_string_lossy());
+    for file in &file_paths {
+        let mut cur = Path::new(file).parent();
+        let mut is_direct = true;
+        while let Some(dir) = cur {
+            let dk = path_key(&dir.to_string_lossy());
+            if dk == root_key {
+                break;
+            }
+            if is_direct {
+                *direct_counts.entry(dk.clone()).or_insert(0) += 1;
+                is_direct = false;
+            }
+            *recursive_counts.entry(dk).or_insert(0) += 1;
+            cur = dir.parent();
+        }
+    }
     let folders: Vec<FsTreeFolder> = dir_paths
         .iter()
         .map(|(path, name, depth)| {
-            let recursive_count = file_paths
-                .iter()
-                .filter(|file| path_relative_to(file, path).is_some())
-                .count() as i64;
-            let direct_count = file_paths
-                .iter()
-                .filter(|file| {
-                    path_relative_to(file, path)
-                        .map(|relative| !relative.contains('/'))
-                        .unwrap_or(false)
-                })
-                .count() as i64;
+            let pk = path_key(path);
             FsTreeFolder {
                 path: path.clone(),
                 name: name.clone(),
                 depth: *depth,
-                file_count: recursive_count,
-                direct_file_count: direct_count,
+                file_count: *recursive_counts.get(&pk).unwrap_or(&0),
+                direct_file_count: *direct_counts.get(&pk).unwrap_or(&0),
             }
         })
         .collect();
@@ -644,6 +653,9 @@ fn urlencoding_path(s: &str) -> String {
 
 /// On-the-fly cached WebP thumbnail for ANY local image browsed via Bridge Explorer
 pub fn get_or_create_fs_thumb(path_str: &str) -> Result<Vec<u8>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
     let p = PathBuf::from(path_str);
     if !p.is_file() {
         bail!("文件不存在");
@@ -657,20 +669,33 @@ pub fn get_or_create_fs_thumb(path_str: &str) -> Result<Vec<u8>> {
         .unwrap_or(0);
 
     let mut hasher = Sha256::new();
-    hasher.update(path_str.as_bytes());
+    hasher.update(path_key(path_str).as_bytes());
     hasher.update(mtime_secs.to_le_bytes());
     let key = hex::encode(hasher.finalize());
-    let cache_file = thumb_dir().join(format!("fs-{}.webp", &key[..16]));
+    let cache_dir = thumb_dir();
+    let _ = fs::create_dir_all(&cache_dir);
+    let cache_file = cache_dir.join(format!("fs-{}.webp", &key[..16]));
 
     if cache_file.exists() {
-        return Ok(fs::read(&cache_file)?);
+        if let Ok(bytes) = fs::read(&cache_file) {
+            if !bytes.is_empty() {
+                return Ok(bytes);
+            }
+        }
     }
-    let img = image::open(&p)?;
+    // Use content-sniffed format decoding so JPEG/WebP files saved with a `.png` extension still decode!
+    let img = image::ImageReader::open(&p)?
+        .with_guessed_format()?
+        .decode()?;
     let thumb = img.thumbnail(460, 460);
-    let tmp = thumb_dir().join(format!(".tmp-fs-{}.webp", &key[..16]));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = cache_dir.join(format!(".tmp-fs-{}-{}-{}.webp", &key[..16], std::process::id(), seq));
     thumb.save_with_format(&tmp, ImageFormat::WebP)?;
-    let _ = fs::rename(&tmp, &cache_file);
-    Ok(fs::read(&cache_file)?)
+    let bytes = fs::read(&tmp)?;
+    if fs::rename(&tmp, &cache_file).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(bytes)
 }
 
 /// Write a human- and AI-readable `.studio-index.md` sidecar manifest inside a directory
@@ -1070,7 +1095,7 @@ pub fn stage_delete_fs_file(path_str: &str, reason: &str) -> Result<serde_json::
     bail!("路径不存在: {}", path_str);
 }
 
-fn validate_safe_filename(name: &str) -> Result<String> {
+pub fn validate_safe_filename(name: &str) -> Result<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         bail!("文件名不能为空或为 . / ..");

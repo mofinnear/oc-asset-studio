@@ -228,6 +228,23 @@ export const api = {
     request<{ ok: boolean; path: string }>(`/api/assets/${id}/reveal`, { method: 'POST' }),
   copyAssetImage: (id: number) =>
     request<{ ok: boolean }>(`/api/assets/${id}/copy-image`, { method: 'POST' }),
+  getAssetFacets: () =>
+    request<{
+      projects: { name: string; count: number }[];
+      shots: { shot_id: string; project_name: string; count: number }[];
+      canonical_count: number;
+      missing_count: number;
+    }>('/api/assets/facets'),
+  setAssetCanonical: (id: number) =>
+    request<{ ok: boolean; asset_id: number; prev_canonical_asset_id: number | null; cleared_siblings: number }>(
+      `/api/assets/${id}/set-canonical`,
+      { method: 'POST' },
+    ),
+  rollbackAssetCanonical: (id: number) =>
+    request<{ ok: boolean; demoted_asset_id: number; restored_canonical_asset_id: number }>(
+      `/api/assets/${id}/rollback-canonical`,
+      { method: 'POST' },
+    ),
   getAgentProviders: () => request<AgentProvider[]>('/api/agent/providers'),
   saveAgentProvider: (body: Record<string, unknown>) =>
     request<{ ok: boolean; id: number }>('/api/agent/providers', {

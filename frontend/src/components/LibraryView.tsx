@@ -178,8 +178,43 @@ export const LibraryView: React.FC<Props> = ({
   // v1.8 逐张审阅面板（业主自己一张张看、一张张标记，程序不替它做取舍）
   const [reviewOpen, setReviewOpen] = useState(false);
 
-  // Toolbar & Filter Popover state
-  const [q, setQ] = useState('');
+  // 支持 URL 深链：?shot_id=S01-03 或 ?project=Moonlit_Cloud_Agency 直接跳入素材库定位
+  const [shotFilter, setShotFilter] = useState<string>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('shot_id')?.trim() || '';
+    } catch {
+      return '';
+    }
+  });
+  const [projectFilter, setProjectFilter] = useState<string>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('project')?.trim() || '';
+    } catch {
+      return '';
+    }
+  });
+  const [facets, setFacets] = useState<{
+    projects: { name: string; count: number }[];
+    shots: { shot_id: string; project_name: string; count: number }[];
+    canonical_count: number;
+    missing_count: number;
+  }>({ projects: [], shots: [], canonical_count: 0, missing_count: 0 });
+
+  const refreshFacets = () => {
+    api.getAssetFacets().then(setFacets).catch(() => {});
+  };
+  useEffect(() => {
+    refreshFacets();
+  }, []);
+
+  // Toolbar & Filter Popover state（同时支持 ?q= 深链，与 director-stage-3d 顶栏直达对齐）
+  const [q, setQ] = useState(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('q')?.trim() || '';
+    } catch {
+      return '';
+    }
+  });
   const [showFilterPopover, setShowFilterPopover] = useState(false);
   const [mediaKind, setMediaKind] = useState('all');
   const [assetType, setAssetType] = useState('all');
@@ -319,6 +354,8 @@ export const LibraryView: React.FC<Props> = ({
     (assetType !== 'all' ? 1 : 0) +
     (engine !== 'all' ? 1 : 0) +
     (aspectRatio !== 'all' ? 1 : 0) +
+    (shotFilter.trim() !== '' ? 1 : 0) +
+    (projectFilter.trim() !== '' ? 1 : 0) +
     (sort !== 'default' ? 1 : 0) +
     (hiddenExts.length > 0 ? 1 : 0);
 
@@ -401,6 +438,9 @@ export const LibraryView: React.FC<Props> = ({
     asset_type: assetType,
     engine,
     aspect_ratio: aspectRatio,
+    shot_id: shotFilter || undefined,
+    project_name: projectFilter || undefined,
+    missing_only: smartView === 'missing' ? true : undefined,
     sort,
     collapse_stacks: collapseStacks,
     // v1.10：把「不勾选」的扩展名黑名单交给服务端过滤（分页与总数一起算）
@@ -658,6 +698,8 @@ export const LibraryView: React.FC<Props> = ({
     assetType,
     engine,
     aspectRatio,
+    shotFilter,
+    projectFilter,
     sort,
     collapseStacks,
     hiddenExts.join(','),
@@ -1464,7 +1506,39 @@ export const LibraryView: React.FC<Props> = ({
           ) : a.media_kind === 'video' ? (
             <FileVideo size={36} color="#a78bfa" />
           ) : a.media_kind === 'audio' ? (
-            <FileAudio size={36} color="#34d399" />
+            <div
+              style={{
+                width: '100%',
+                height: '100%',
+                padding: '10px 8px',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 8,
+                background: 'linear-gradient(145deg, rgba(16,185,129,0.12), rgba(15,23,42,0.85))',
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#34d399', fontSize: 11.5, fontWeight: 600 }}>
+                <FileAudio size={20} color="#34d399" />
+                <span>
+                  {a.asset_type === 'voice'
+                    ? '配音 / 声线'
+                    : a.asset_type === 'sfx'
+                      ? '音效 SFX'
+                      : a.asset_type === 'bgm'
+                        ? '背景音乐 BGM'
+                        : '音频'}
+                </span>
+              </div>
+              <audio
+                src={a.raw_url}
+                controls
+                preload="none"
+                style={{ width: '94%', height: 28 }}
+              />
+            </div>
           ) : a.media_kind === 'vector' ? (
             <FileCode size={36} color="#38bdf8" />
           ) : a.media_kind === 'model3d' ? (
@@ -1475,11 +1549,18 @@ export const LibraryView: React.FC<Props> = ({
           <div className="dam-tile-check" onClick={(e) => toggleCheck(a.id, e)}>
             {isChecked && <Check size={13} strokeWidth={3} />}
           </div>
-          {(a.status === 'final' || a.status === 'rejected' || a.stack_count > 1) && (
+          {(a.is_canonical || a.status === 'final' || a.status === 'rejected' || a.stack_count > 1 || a.on_disk === false) && (
             <div className="dam-tile-top-right">
-              {a.status === 'final' && <span className="dam-pill final">定稿</span>}
+              {a.on_disk === false && (
+                <span className="dam-pill rejected" title="文件已缺失或被移动">⚠ 缺失</span>
+              )}
+              {a.is_canonical ? (
+                <span className="dam-pill final" title="唯一真源定稿">★ 真源 V{a.version_num}</span>
+              ) : (
+                a.status === 'final' && <span className="dam-pill final">定稿</span>
+              )}
               {a.status === 'rejected' && <span className="dam-pill rejected">废弃</span>}
-              {a.stack_count > 1 && <span className="dam-pill stack">{a.stack_count}版</span>}
+              {a.stack_count > 1 && <span className="dam-pill stack">共{a.stack_count}版</span>}
             </div>
           )}
           <ExportHandle paths={exportPathsFor(a)} title={exportHandleTitle(a)} />
@@ -1501,8 +1582,10 @@ export const LibraryView: React.FC<Props> = ({
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{a.filename}</span>
             </div>
             <div className="dam-tile-sub">
-              <span>{a.characters[0]?.name_zh || a.aspect_ratio}</span>
-              <span>{a.rating > 0 ? '★'.repeat(a.rating) : `${a.width}×${a.height}`}</span>
+              <span>
+                {[a.characters[0]?.name_zh, a.shot_id, a.project_name].filter(Boolean).join(' · ') || a.aspect_ratio}
+              </span>
+              <span>{a.rating > 0 ? '★'.repeat(a.rating) : a.width > 0 ? `${a.width}×${a.height}` : a.asset_type}</span>
             </div>
           </div>
         )}
@@ -1541,6 +1624,22 @@ export const LibraryView: React.FC<Props> = ({
                 >
                   <span className="sidebar-item-left"><Images size={13} /><span className="sidebar-item-label">全部素材</span></span>
                   <span className="sidebar-count">{summary?.total_assets ?? 0}</span>
+                </button>
+                <button
+                  className={`sidebar-item ${smartView === 'canonical' ? 'active' : ''}`}
+                  onClick={() => selectSmartView('canonical')}
+                  title="每个版本组/镜号设正后的唯一真源定稿"
+                >
+                  <span className="sidebar-item-left"><Star size={13} color="#fbbf24" /><span className="sidebar-item-label">唯一真源定稿</span></span>
+                  <span className="sidebar-count">{facets.canonical_count}</span>
+                </button>
+                <button
+                  className={`sidebar-item ${smartView === 'missing' ? 'active' : ''}`}
+                  onClick={() => selectSmartView('missing')}
+                  title="磁盘上已缺失或被移动的素材（标红预警）"
+                >
+                  <span className="sidebar-item-left"><span style={{ color: '#f87171', fontSize: 12 }}>⚠</span><span className="sidebar-item-label">缺失 / 已移动</span></span>
+                  <span className="sidebar-count" style={facets.missing_count > 0 ? { color: '#f87171' } : undefined}>{facets.missing_count}</span>
                 </button>
                 <button
                   className={`sidebar-item ${smartView === 'finals' ? 'active' : ''}`}
@@ -2040,15 +2139,50 @@ export const LibraryView: React.FC<Props> = ({
                     <span>资产类型</span>
                     <select className="select" value={assetType} onChange={(e) => setAssetType(e.target.value)}>
                       <option value="all">全部</option>
-                      <option value="sheet">定妆设定表</option>
+                      <option value="sheet">定妆设定表 / 立绘</option>
                       <option value="expression">表情设定</option>
                       <option value="outfit">服装设计</option>
                       <option value="pose">动作姿态</option>
                       <option value="concept">概念设定</option>
                       <option value="wallpaper">角色场景图</option>
+                      <option value="blocking">3D 导演台控图</option>
                       <option value="pilot">画风实验</option>
-                      <option value="document">文档</option>
+                      <option value="voice">配音 / 声线</option>
+                      <option value="sfx">音效 (SFX)</option>
+                      <option value="bgm">背景音乐 (BGM)</option>
+                      <option value="script">剧本 / 台本</option>
+                      <option value="document">通用文档</option>
                     </select>
+                  </div>
+                  {facets.projects.length > 0 && (
+                    <div className="popover-row">
+                      <span>所属项目</span>
+                      <select className="select" value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)}>
+                        <option value="">全部项目</option>
+                        {facets.projects.map((p) => (
+                          <option key={p.name} value={p.name}>
+                            {p.name} ({p.count})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <div className="popover-row">
+                    <span>场次镜号</span>
+                    <input
+                      className="input"
+                      list="studio-shot-options"
+                      placeholder="如 S01-03（留空全部）"
+                      value={shotFilter}
+                      onChange={(e) => setShotFilter(e.target.value)}
+                    />
+                    <datalist id="studio-shot-options">
+                      {facets.shots.map((s) => (
+                        <option key={s.shot_id} value={s.shot_id}>
+                          {s.project_name ? `${s.shot_id} (${s.project_name} · ${s.count})` : `${s.shot_id} (${s.count})`}
+                        </option>
+                      ))}
+                    </datalist>
                   </div>
                   <div className="popover-row">
                     <span>生图引擎</span>
@@ -2743,6 +2877,63 @@ export const LibraryView: React.FC<Props> = ({
                   )
                 ) : (
                   <img src={detail.asset.raw_url} alt={detail.asset.filename} />
+                )}
+              </div>
+
+              {/* 唯一真源定稿 + 场次镜号 + 缺失预警栏 */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '8px 0', borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
+                {detail.asset.on_disk === false && (
+                  <div style={{ fontSize: 11.5, color: '#fca5a5', background: 'rgba(239,68,68,0.14)', border: '1px solid rgba(239,68,68,0.4)', borderRadius: 6, padding: '5px 8px' }}>
+                    ⚠ 源文件在磁盘上已缺失或被移动：{detail.asset.primary_path}
+                  </div>
+                )}
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                  {detail.asset.is_canonical ? (
+                    <span className="chip chip-accent">★ 当前唯一真源定稿 (V{detail.asset.version_num})</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={async () => {
+                        try {
+                          const r = await api.setAssetCanonical(detail.asset.id);
+                          onNotify(`已设为唯一真源定稿（同步清理 ${r.cleared_siblings} 个同组旧标）`);
+                          await loadDetail(detail.asset.id);
+                          await loadAssets(false);
+                          refreshFacets();
+                        } catch (e: any) {
+                          onNotify(`设正失败: ${e.message}`);
+                        }
+                      }}
+                    >
+                      ★ 设为唯一真源定稿
+                    </button>
+                  )}
+                  {detail.asset.is_canonical && detail.asset.prev_canonical_asset_id && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={async () => {
+                        try {
+                          const r = await api.rollbackAssetCanonical(detail.asset.id);
+                          onNotify(`已回滚真源至资产 #${r.restored_canonical_asset_id}`);
+                          await loadDetail(detail.asset.id);
+                          await loadAssets(false);
+                          refreshFacets();
+                        } catch (e: any) {
+                          onNotify(`回滚失败: ${e.message}`);
+                        }
+                      }}
+                    >
+                      ↩ 回滚上一真源 (#{detail.asset.prev_canonical_asset_id})
+                    </button>
+                  )}
+                </div>
+                {(detail.asset.project_name || detail.asset.shot_id) && (
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', fontSize: 11, color: 'var(--text-muted)' }}>
+                    {detail.asset.project_name && <span className="chip">项目: {detail.asset.project_name}</span>}
+                    {detail.asset.shot_id && <span className="chip">镜号: {detail.asset.shot_id}</span>}
+                  </div>
                 )}
               </div>
 

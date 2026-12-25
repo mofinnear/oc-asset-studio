@@ -188,6 +188,11 @@ pub struct AssetItem {
     pub color_label: String,
     /// v1.8：1 = 业主已经判定过（保留或废弃）；0 = 还没判定
     pub reviewed: i64,
+    pub on_disk: bool,
+    pub shot_id: String,
+    pub project_name: String,
+    pub is_canonical: bool,
+    pub prev_canonical_asset_id: Option<i64>,
     pub stack_key: String,
     pub version_num: i64,
     pub stack_count: i64,
@@ -259,6 +264,9 @@ pub struct UpdateAssetReq {
     pub rating: Option<i64>,
     pub color_label: Option<String>,
     pub stack_key: Option<String>,
+    pub shot_id: Option<String>,
+    pub project_name: Option<String>,
+    pub is_canonical: Option<bool>,
     pub version_num: Option<i64>,
     pub iteration_note: Option<String>,
     /// v1.8：置 1 表示已判定；置 0 表示撤销判定
@@ -307,6 +315,8 @@ pub struct BatchUpdateReq {
     pub color_label: Option<String>,
     pub asset_type: Option<String>,
     pub stack_key: Option<String>,
+    pub shot_id: Option<String>,
+    pub project_name: Option<String>,
     /// v1.8：批量标记「已判定 / 未判定」
     pub reviewed: Option<i64>,
 }

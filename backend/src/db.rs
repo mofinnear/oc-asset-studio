@@ -411,6 +411,24 @@ pub fn init_db_on_conn(conn: &Connection) -> Result<()> {
     if !has_on_disk {
         conn.execute("ALTER TABLE assets ADD COLUMN on_disk INTEGER NOT NULL DEFAULT 1", [])?;
     }
+    // v0.1.48（路线 A 全媒体总库）：增量追加场次镜号 (shot_id)、所属项目 (project_name)、唯一真源定稿 (is_canonical) 与回滚指针 (prev_canonical_asset_id)
+    let asset_cols: HashSet<String> = conn
+        .prepare("PRAGMA table_info(assets)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|x| x.ok())
+        .collect();
+    if !asset_cols.contains("shot_id") {
+        conn.execute("ALTER TABLE assets ADD COLUMN shot_id TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !asset_cols.contains("project_name") {
+        conn.execute("ALTER TABLE assets ADD COLUMN project_name TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !asset_cols.contains("is_canonical") {
+        conn.execute("ALTER TABLE assets ADD COLUMN is_canonical INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    if !asset_cols.contains("prev_canonical_asset_id") {
+        conn.execute("ALTER TABLE assets ADD COLUMN prev_canonical_asset_id INTEGER", [])?;
+    }
     // Create indexes on migrated columns AFTER migrations so fresh & legacy DBs both succeed cleanly
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_assets_media_kind ON assets(is_removed, media_kind);
@@ -418,6 +436,9 @@ pub fn init_db_on_conn(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_world_locations_wl ON world_locations(world_line_code);
          CREATE INDEX IF NOT EXISTS idx_assets_reviewed ON assets(is_removed, reviewed);
          CREATE INDEX IF NOT EXISTS idx_assets_on_disk ON assets(is_removed, on_disk);
+         CREATE INDEX IF NOT EXISTS idx_assets_shot_id ON assets(is_removed, shot_id);
+         CREATE INDEX IF NOT EXISTS idx_assets_project_name ON assets(is_removed, project_name);
+         CREATE INDEX IF NOT EXISTS idx_assets_canonical ON assets(is_removed, is_canonical);
          CREATE TABLE IF NOT EXISTS topics (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
@@ -813,8 +834,8 @@ pub fn rebuild_fts(conn: &Connection) -> Result<()> {
         SELECT
             a.id,
             a.filename,
-            a.folder_name,
-            a.stack_key,
+            a.folder_name || ' ' || COALESCE(a.project_name, ''),
+            a.stack_key || ' ' || COALESCE(a.shot_id, ''),
             a.iteration_note,
             COALESCE(GROUP_CONCAT(DISTINCT p.prompt_text), ''),
             COALESCE(GROUP_CONCAT(DISTINCT c.name_zh || ' ' || c.slug), '')
@@ -1596,10 +1617,15 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
             (SELECT COUNT(*) FROM prompt_records p WHERE p.asset_id = a.id) AS prompt_count,
             COALESCE(a.media_kind, 'image') AS media_kind,
             COALESCE(a.color_label, '') AS color_label,
-            COALESCE(a.reviewed, 0) AS reviewed
+            COALESCE(a.reviewed, 0) AS reviewed,
+            COALESCE(a.on_disk, 1) AS on_disk,
+            COALESCE(a.shot_id, '') AS shot_id,
+            COALESCE(a.project_name, '') AS project_name,
+            COALESCE(a.is_canonical, 0) AS is_canonical,
+            a.prev_canonical_asset_id
         FROM assets a
-        WHERE a.is_removed = 0 AND a.on_disk = 1 AND a.id IN ({})
-        ORDER BY (a.status = 'final') DESC, a.rating DESC, a.version_num DESC, a.created_at DESC
+        WHERE a.is_removed = 0 AND a.id IN ({})
+        ORDER BY COALESCE(a.is_canonical, 0) DESC, (a.status = 'final') DESC, a.rating DESC, a.version_num DESC, a.created_at DESC
         "#,
         placeholders
     );
@@ -1628,6 +1654,11 @@ pub fn load_assets_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<AssetIte
                 rating: r.get(13)?,
                 color_label: r.get(23)?,
                 reviewed: r.get(24)?,
+                on_disk: r.get::<_, i64>(25)? != 0,
+                shot_id: r.get(26)?,
+                project_name: r.get(27)?,
+                is_canonical: r.get::<_, i64>(28)? != 0,
+                prev_canonical_asset_id: r.get(29)?,
                 stack_key: r.get(14)?,
                 version_num: r.get(15)?,
                 stack_count: 1,
@@ -1668,6 +1699,10 @@ pub struct AssetFilter {
     pub engine: Option<String>,
     pub status: Option<String>,
     pub aspect_ratio: Option<String>,
+    pub shot_id: Option<String>,
+    pub project_name: Option<String>,
+    pub is_canonical: Option<bool>,
+    pub missing_only: bool,
     pub unclaimed_only: bool,
     pub collapse_stacks: bool,
     /// v1.8：Some(0) 只看未判定（未审阅），Some(1) 只看已判定。
@@ -1680,7 +1715,12 @@ pub struct AssetFilter {
 }
 
 pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<AssetItem>, i64)> {
-    let mut where_clauses = vec!["a.is_removed = 0 AND a.on_disk = 1".to_string()];
+    let want_missing = filter.missing_only || filter.smart_view.as_deref() == Some("missing");
+    let mut where_clauses = if want_missing {
+        vec!["a.is_removed = 0 AND COALESCE(a.on_disk, 1) = 0".to_string()]
+    } else {
+        vec!["a.is_removed = 0 AND COALESCE(a.on_disk, 1) = 1".to_string()]
+    };
     let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
 
     if let Some(ref q) = filter.q {
@@ -1746,6 +1786,8 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
             "unreviewed" => where_clauses.push("COALESCE(a.reviewed,0) = 0".to_string()),
             "reviewed" => where_clauses.push("COALESCE(a.reviewed,0) = 1".to_string()),
             "rejected" => where_clauses.push("a.status = 'rejected'".to_string()),
+            "canonical" => where_clauses.push("COALESCE(a.is_canonical, 0) = 1".to_string()),
+            "missing" => {} // already handled in base where_clauses
             _ => {}
         }
     }
@@ -1795,6 +1837,24 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
             where_clauses.push("a.aspect_ratio = ?".to_string());
             bind_vals.push(rusqlite::types::Value::Text(v.clone()));
         }
+    }
+    if let Some(ref v) = filter.shot_id {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() && trimmed != "all" {
+            where_clauses.push("COALESCE(a.shot_id, '') = ?".to_string());
+            bind_vals.push(rusqlite::types::Value::Text(trimmed.to_string()));
+        }
+    }
+    if let Some(ref v) = filter.project_name {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() && trimmed != "all" {
+            where_clauses.push("COALESCE(a.project_name, '') = ?".to_string());
+            bind_vals.push(rusqlite::types::Value::Text(trimmed.to_string()));
+        }
+    }
+    if let Some(canon) = filter.is_canonical {
+        where_clauses.push("COALESCE(a.is_canonical, 0) = ?".to_string());
+        bind_vals.push(rusqlite::types::Value::Integer(if canon { 1 } else { 0 }));
     }
     if let Some(ref v) = filter.color_label {
         if !v.is_empty() && v != "all" {
@@ -1887,7 +1947,12 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
             (SELECT COUNT(*) FROM prompt_records p WHERE p.asset_id = a.id) AS prompt_count,
             COALESCE(a.media_kind, 'image') AS media_kind,
             COALESCE(a.color_label, '') AS color_label,
-            COALESCE(a.reviewed, 0) AS reviewed
+            COALESCE(a.reviewed, 0) AS reviewed,
+            COALESCE(a.on_disk, 1) AS on_disk,
+            COALESCE(a.shot_id, '') AS shot_id,
+            COALESCE(a.project_name, '') AS project_name,
+            COALESCE(a.is_canonical, 0) AS is_canonical,
+            a.prev_canonical_asset_id
         FROM assets a
         WHERE {}
         ORDER BY {}{}
@@ -1919,6 +1984,11 @@ pub fn query_assets(conn: &Connection, filter: &AssetFilter) -> Result<(Vec<Asse
                 rating: r.get(13)?,
                 color_label: r.get(23)?,
                 reviewed: r.get(24)?,
+                on_disk: r.get::<_, i64>(25)? != 0,
+                shot_id: r.get(26)?,
+                project_name: r.get(27)?,
+                is_canonical: r.get::<_, i64>(28)? != 0,
+                prev_canonical_asset_id: r.get(29)?,
                 stack_key: r.get(14)?,
                 version_num: r.get(15)?,
                 stack_count: 1,
@@ -2259,6 +2329,173 @@ pub fn list_template_entities(conn: &Connection, slug: &str) -> Result<Vec<Templ
     Ok(list)
 }
 
+/// 一键设为「唯一真源定稿」：自动清理同版本组（stack_key / 同题材 / 同 shot_id+asset_type）内的旧真源标记，
+/// 并记录 prev_canonical_asset_id 供随时一键回滚。
+pub fn set_canonical_asset(conn: &Connection, asset_id: i64) -> Result<serde_json::Value> {
+    let now = utc_now_iso();
+    let (stack_key, shot_id, asset_type): (String, String, String) = conn
+        .query_row(
+            "SELECT COALESCE(stack_key, ''), COALESCE(shot_id, ''), COALESCE(asset_type, '') FROM assets WHERE id = ?1 AND is_removed = 0",
+            [asset_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| anyhow::anyhow!("资产 #{} 不存在或已移除", asset_id))?;
+
+    // 收集同组兄弟资产 ID（优先 stack_key，其次同 topic_assets，其次同 shot_id+asset_type）
+    let mut sibling_ids: HashSet<i64> = HashSet::new();
+    if !stack_key.trim().is_empty() {
+        let mut st = conn.prepare(
+            "SELECT id FROM assets WHERE is_removed = 0 AND stack_key = ?1 AND id != ?2",
+        )?;
+        for id in st.query_map(params![stack_key, asset_id], |r| r.get::<_, i64>(0))?.flatten() {
+            sibling_ids.insert(id);
+        }
+    }
+    {
+        let mut st = conn.prepare(
+            "SELECT DISTINCT ta2.asset_id FROM topic_assets ta1
+             JOIN topic_assets ta2 ON ta2.topic_id = ta1.topic_id
+             WHERE ta1.asset_id = ?1 AND ta2.asset_id != ?1",
+        )?;
+        for id in st.query_map([asset_id], |r| r.get::<_, i64>(0))?.flatten() {
+            sibling_ids.insert(id);
+        }
+    }
+    if !shot_id.trim().is_empty() {
+        let mut st = conn.prepare(
+            "SELECT id FROM assets WHERE is_removed = 0 AND shot_id = ?1 AND asset_type = ?2 AND id != ?3",
+        )?;
+        for id in st
+            .query_map(params![shot_id, asset_type, asset_id], |r| r.get::<_, i64>(0))?
+            .flatten()
+        {
+            sibling_ids.insert(id);
+        }
+    }
+
+    // 找出组内原来的真源 ID 以便支持回滚
+    let mut prev_canonical: Option<i64> = None;
+    for &sid in &sibling_ids {
+        let is_c: i64 = conn
+            .query_row("SELECT COALESCE(is_canonical, 0) FROM assets WHERE id = ?1", [sid], |r| r.get(0))
+            .unwrap_or(0);
+        if is_c != 0 {
+            prev_canonical = Some(sid);
+            break;
+        }
+    }
+
+    let tx = conn.unchecked_transaction()?;
+    for &sid in &sibling_ids {
+        tx.execute(
+            "UPDATE assets SET is_canonical = 0, updated_at = ?1 WHERE id = ?2 AND COALESCE(is_canonical, 0) != 0",
+            params![now, sid],
+        )?;
+    }
+    tx.execute(
+        "UPDATE assets SET is_canonical = 1, status = 'final', manual_locked = 1, prev_canonical_asset_id = COALESCE(?1, prev_canonical_asset_id), updated_at = ?2 WHERE id = ?3",
+        params![prev_canonical, now, asset_id],
+    )?;
+    tx.commit()?;
+
+    let _ = sync_fts_for_asset(conn, asset_id);
+    Ok(serde_json::json!({
+        "ok": true,
+        "asset_id": asset_id,
+        "prev_canonical_asset_id": prev_canonical,
+        "cleared_siblings": sibling_ids.len(),
+    }))
+}
+
+/// 回滚「唯一真源定稿」到上一次被替换的真源版本（prev_canonical_asset_id）。
+pub fn rollback_canonical_asset(conn: &Connection, asset_id: i64) -> Result<serde_json::Value> {
+    let now = utc_now_iso();
+    let prev_id: Option<i64> = conn
+        .query_row(
+            "SELECT prev_canonical_asset_id FROM assets WHERE id = ?1 AND is_removed = 0",
+            [asset_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| anyhow::anyhow!("资产 #{} 不存在或已移除", asset_id))?;
+
+    let Some(target_prev) = prev_id else {
+        anyhow::bail!("当前资产没有可回滚的上一真源记录");
+    };
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM assets WHERE id = ?1 AND is_removed = 0",
+        [target_prev],
+        |r| r.get(0),
+    )?;
+    if exists == 0 {
+        anyhow::bail!("上一真源资产 #{} 已被移除，无法回滚", target_prev);
+    }
+
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE assets SET is_canonical = 0, updated_at = ?1 WHERE id = ?2",
+        params![now, asset_id],
+    )?;
+    tx.execute(
+        "UPDATE assets SET is_canonical = 1, status = 'final', prev_canonical_asset_id = ?1, updated_at = ?2 WHERE id = ?3",
+        params![asset_id, now, target_prev],
+    )?;
+    tx.commit()?;
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "demoted_asset_id": asset_id,
+        "restored_canonical_asset_id": target_prev,
+    }))
+}
+
+/// 返回全库项目、场次镜号、真源定稿与缺失文件统计，供顶部多维筛选使用。
+pub fn list_asset_facets(conn: &Connection) -> Result<serde_json::Value> {
+    let mut proj_stmt = conn.prepare(
+        "SELECT project_name, COUNT(*) FROM assets WHERE is_removed = 0 AND COALESCE(on_disk, 1) = 1 AND COALESCE(project_name, '') != '' GROUP BY project_name ORDER BY COUNT(*) DESC, project_name ASC",
+    )?;
+    let projects: Vec<serde_json::Value> = proj_stmt
+        .query_map([], |r| {
+            Ok(serde_json::json!({
+                "name": r.get::<_, String>(0)?,
+                "count": r.get::<_, i64>(1)?,
+            }))
+        })?
+        .flatten()
+        .collect();
+
+    let mut shot_stmt = conn.prepare(
+        "SELECT shot_id, MAX(COALESCE(project_name, '')), COUNT(*) FROM assets WHERE is_removed = 0 AND COALESCE(on_disk, 1) = 1 AND COALESCE(shot_id, '') != '' GROUP BY shot_id ORDER BY shot_id ASC",
+    )?;
+    let shots: Vec<serde_json::Value> = shot_stmt
+        .query_map([], |r| {
+            Ok(serde_json::json!({
+                "shot_id": r.get::<_, String>(0)?,
+                "project_name": r.get::<_, String>(1)?,
+                "count": r.get::<_, i64>(2)?,
+            }))
+        })?
+        .flatten()
+        .collect();
+
+    let canonical_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND COALESCE(on_disk, 1) = 1 AND COALESCE(is_canonical, 0) = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let missing_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM assets WHERE is_removed = 0 AND COALESCE(on_disk, 1) = 0",
+        [],
+        |r| r.get(0),
+    )?;
+
+    Ok(serde_json::json!({
+        "projects": projects,
+        "shots": shots,
+        "canonical_count": canonical_count,
+        "missing_count": missing_count,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2303,5 +2540,56 @@ mod tests {
         assert_eq!(items[0].color_label, "green");
         assert_eq!(items[0].ai_tags.len(), 1);
         assert_eq!(items[0].ai_tags[0].name, "cyberpunk_neon");
+    }
+
+    #[test]
+    fn test_canonical_set_and_rollback_with_shot_id() {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        init_db_on_conn(&conn).expect("init_db_on_conn");
+        let now = utc_now_iso();
+
+        conn.execute(
+            "INSERT INTO assets (sha256, primary_path, filename, folder_name, media_kind, asset_type, stack_key, shot_id, project_name, version_num, created_at, updated_at)
+             VALUES ('sha_v1', '/tmp/s01_v1.wav', 's01_v1.wav', 'voice', 'audio', 'voice', 'shot:S01-03:voice', 'S01-03', 'Moonlit_Cloud_Agency', 1, ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let v1 = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO assets (sha256, primary_path, filename, folder_name, media_kind, asset_type, stack_key, shot_id, project_name, version_num, created_at, updated_at)
+             VALUES ('sha_v2', '/tmp/s01_v2.wav', 's01_v2.wav', 'voice', 'audio', 'voice', 'shot:S01-03:voice', 'S01-03', 'Moonlit_Cloud_Agency', 2, ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let v2 = conn.last_insert_rowid();
+
+        set_canonical_asset(&conn, v1).unwrap();
+        let r2 = set_canonical_asset(&conn, v2).unwrap();
+        assert_eq!(r2["prev_canonical_asset_id"].as_i64(), Some(v1));
+
+        let (canon_items, total) = query_assets(&conn, &AssetFilter {
+            shot_id: Some("S01-03".to_string()),
+            project_name: Some("Moonlit_Cloud_Agency".to_string()),
+            is_canonical: Some(true),
+            limit: 10,
+            offset: 0,
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(canon_items[0].id, v2);
+        assert!(canon_items[0].is_canonical);
+        assert_eq!(canon_items[0].prev_canonical_asset_id, Some(v1));
+
+        // Rollback v2 -> v1
+        let rb = rollback_canonical_asset(&conn, v2).unwrap();
+        assert_eq!(rb["restored_canonical_asset_id"].as_i64(), Some(v1));
+        let (canon_after, _) = query_assets(&conn, &AssetFilter {
+            shot_id: Some("S01-03".to_string()),
+            is_canonical: Some(true),
+            limit: 10,
+            offset: 0,
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(canon_after.len(), 1);
+        assert_eq!(canon_after[0].id, v1);
     }
 }

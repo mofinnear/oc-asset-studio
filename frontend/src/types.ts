@@ -246,6 +246,11 @@ export interface AssetItem {
   created_at: string;
   /** v1.8：1=业主已显式判定过（保留/废弃）；0=尚未判定。翻看不自动置位。 */
   reviewed: number;
+  on_disk?: boolean;
+  shot_id?: string;
+  project_name?: string;
+  is_canonical?: boolean;
+  prev_canonical_asset_id?: number | null;
 }
 
 export interface AssetAlias {

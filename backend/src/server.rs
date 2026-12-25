@@ -17,9 +17,9 @@ use crate::db::{
     delete_scan_root, extension_counts, get_asset_detail, get_lineage_graph, get_summary, init_db,
     list_agent_providers, list_ai_tags_summary, list_characters, list_collections, list_packs,
     list_pending_deletes, list_scan_roots, list_tags, list_template_entities,
-    list_workspace_templates, open_conn, query_assets, scan_root_asset_stats,
-    scan_roots_asset_stats, sync_fts_for_asset, sync_fts_for_assets, toggle_workspace_template,
-    update_scan_root, utc_now_iso, AssetFilter,
+    list_asset_facets, list_workspace_templates, open_conn, query_assets, rollback_canonical_asset,
+    scan_root_asset_stats, scan_roots_asset_stats, set_canonical_asset, sync_fts_for_asset,
+    sync_fts_for_assets, toggle_workspace_template, update_scan_root, utc_now_iso, AssetFilter,
 };
 use crate::document_text::extract_document_text;
 use crate::drag_import::import_paths;
@@ -728,6 +728,11 @@ struct AgentIngestItem {
     note: Option<String>,
     tags: Option<Vec<AgentTagSpec>>,
     prompt: Option<String>,
+    shot_id: Option<String>,
+    project_name: Option<String>,
+    asset_type: Option<String>,
+    stack_key: Option<String>,
+    set_canonical: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -737,6 +742,8 @@ struct AgentIngestTopicBody {
     character_name: Option<String>,
     topic_name: Option<String>,
     topic_description: Option<String>,
+    project_name: Option<String>,
+    shot_id: Option<String>,
     set_cover_path: Option<String>,
     items: Vec<AgentIngestItem>,
 }
@@ -849,6 +856,51 @@ async fn api_agent_ingest_topic(Json(body): Json<AgentIngestTopicBody>) -> Respo
                     "UPDATE assets SET version_num = ?1, updated_at = ?2 WHERE id = ?3",
                     params![ver, now, aid],
                 )?;
+            }
+            let item_shot = item
+                .shot_id
+                .as_deref()
+                .or(body.shot_id.as_deref())
+                .unwrap_or("")
+                .trim();
+            if !item_shot.is_empty() {
+                conn.execute(
+                    "UPDATE assets SET shot_id = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![item_shot, now, aid],
+                )?;
+            }
+            let item_proj = item
+                .project_name
+                .as_deref()
+                .or(body.project_name.as_deref())
+                .unwrap_or("")
+                .trim();
+            if !item_proj.is_empty() {
+                conn.execute(
+                    "UPDATE assets SET project_name = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![item_proj, now, aid],
+                )?;
+            }
+            if let Some(ref atype) = item.asset_type {
+                let at = atype.trim();
+                if !at.is_empty() {
+                    conn.execute(
+                        "UPDATE assets SET asset_type = ?1, manual_locked = 1, updated_at = ?2 WHERE id = ?3",
+                        params![at, now, aid],
+                    )?;
+                }
+            }
+            if let Some(ref sk) = item.stack_key {
+                let s = sk.trim();
+                if !s.is_empty() {
+                    conn.execute(
+                        "UPDATE assets SET stack_key = ?1, manual_locked = 1, updated_at = ?2 WHERE id = ?3",
+                        params![s, now, aid],
+                    )?;
+                }
+            }
+            if item.set_canonical.unwrap_or(false) {
+                let _ = set_canonical_asset(&conn, aid);
             }
 
             if let Some(ref pr) = item.prompt {
@@ -1188,6 +1240,10 @@ struct AssetsQuery {
     engine: Option<String>,
     status: Option<String>,
     aspect_ratio: Option<String>,
+    shot_id: Option<String>,
+    project_name: Option<String>,
+    is_canonical: Option<bool>,
+    missing_only: Option<bool>,
     unclaimed_only: Option<bool>,
     collapse_stacks: Option<bool>,
     reviewed: Option<i64>,
@@ -1215,6 +1271,10 @@ async fn api_assets(Query(q): Query<AssetsQuery>) -> Response {
         engine: q.engine,
         status: q.status,
         aspect_ratio: q.aspect_ratio,
+        shot_id: q.shot_id,
+        project_name: q.project_name,
+        is_canonical: q.is_canonical,
+        missing_only: q.missing_only.unwrap_or(false),
         unclaimed_only: q.unclaimed_only.unwrap_or(false),
         collapse_stacks: q.collapse_stacks.unwrap_or(false),
         reviewed: q.reviewed,
@@ -1257,6 +1317,45 @@ async fn api_asset_detail(AxumPath(id): AxumPath<i64>) -> Response {
     }
 }
 
+async fn api_asset_facets() -> Response {
+    match tokio::task::spawn_blocking(|| {
+        let conn = open_conn()?;
+        list_asset_facets(&conn)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => db_err_resp(e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_set_canonical(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        set_canonical_asset(&conn, id)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn api_rollback_canonical(AxumPath(id): AxumPath<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let conn = open_conn()?;
+        rollback_canonical_asset(&conn, id)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 async fn api_update_asset(AxumPath(id): AxumPath<i64>, Json(req): Json<UpdateAssetReq>) -> Response {
     match tokio::task::spawn_blocking(move || -> anyhow::Result<Option<crate::models::AssetDetail>> {
         let conn = open_conn()?;
@@ -1281,6 +1380,19 @@ async fn api_update_asset(AxumPath(id): AxumPath<i64>, Json(req): Json<UpdateAss
         }
         if let Some(v) = req.stack_key {
             conn.execute("UPDATE assets SET stack_key=?1, manual_locked=1, updated_at=?2 WHERE id=?3", params![v, now, id])?;
+        }
+        if let Some(v) = req.shot_id {
+            conn.execute("UPDATE assets SET shot_id=?1, updated_at=?2 WHERE id=?3", params![v.trim(), now, id])?;
+        }
+        if let Some(v) = req.project_name {
+            conn.execute("UPDATE assets SET project_name=?1, updated_at=?2 WHERE id=?3", params![v.trim(), now, id])?;
+        }
+        if let Some(canon) = req.is_canonical {
+            if canon {
+                let _ = set_canonical_asset(&conn, id);
+            } else {
+                conn.execute("UPDATE assets SET is_canonical=0, updated_at=?1 WHERE id=?2", params![now, id])?;
+            }
         }
         if let Some(v) = req.version_num {
             conn.execute("UPDATE assets SET version_num=?1, manual_locked=1, updated_at=?2 WHERE id=?3", params![v.max(1), now, id])?;
@@ -3712,11 +3824,14 @@ pub async fn serve_on_listener(
         .route("/api/collections/{id}/assets", post(api_collection_assets))
         .route("/api/collections/{id}/export", post(api_export_collection))
         .route("/api/assets", get(api_assets))
+        .route("/api/assets/facets", get(api_asset_facets))
         .route("/api/assets/batch-update", post(api_batch_update))
         // v1.14：静态段 reconcile 要排在 /api/assets/{id} 之前（axum 静态段优先匹配）
         .route("/api/assets/reconcile", post(api_reconcile_assets))
         .route("/api/assets/{id}", get(api_asset_detail))
         .route("/api/assets/{id}", patch(api_update_asset))
+        .route("/api/assets/{id}/set-canonical", post(api_set_canonical))
+        .route("/api/assets/{id}/rollback-canonical", post(api_rollback_canonical))
         .route("/api/assets/{id}/prompts", post(api_add_prompt))
         .route("/api/assets/{id}/safe-remove", post(api_safe_remove))
         .route("/api/assets/{id}/reveal", post(api_reveal_in_finder))

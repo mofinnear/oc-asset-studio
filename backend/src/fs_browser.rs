@@ -94,7 +94,7 @@ pub fn classify_media_kind(ext: &str) -> &'static str {
     match ext.to_ascii_lowercase().as_str() {
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif" | "tif" | "tiff" => "image",
         "mp4" | "mov" | "webm" | "mkv" | "m4v" | "avi" => "video",
-        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "aac" => "audio",
+        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "aac" | "opus" => "audio",
         "svg" | "ai" | "eps" | "psd" => "vector",
         "glb" | "gltf" | "obj" | "fbx" | "stl" | "blend" => "model3d",
         "dwg" | "dxf" => "cad",

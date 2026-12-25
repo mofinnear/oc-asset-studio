@@ -214,14 +214,14 @@ pub fn ext_lower(path: &Path) -> String {
 /// 可在文件浏览中做正文预览的文档扩展名。
 /// `pdf` 走浏览器内嵌渲染，其余走正文抽取。
 pub const DOCUMENT_PREVIEW_EXTS: &[&str] = &[
-    "pdf", "md", "txt", "json", "yaml", "yml", "csv", "doc", "docx", "rtf", "odt",
+    "pdf", "md", "txt", "json", "yaml", "yml", "csv", "doc", "docx", "rtf", "odt", "fountain", "fdx",
 ];
 
 /// 允许进入素材库的文档扩展名。
 /// 与预览集的差别是 `json` / `yaml` / `yml`：它们在扫描根里是模型元数据、训练配置等
 /// 机器数据产物（实测单文件最大约 9MB），入库是噪声，故只在文件浏览里展示、不进素材库。
 pub const DOCUMENT_INDEXABLE_EXTS: &[&str] = &[
-    "pdf", "md", "txt", "csv", "doc", "docx", "rtf", "odt",
+    "pdf", "md", "txt", "csv", "doc", "docx", "rtf", "odt", "fountain", "fdx",
 ];
 
 /// 扩展名（字符串）是否属于可预览文档。
@@ -245,7 +245,7 @@ pub fn is_supported_media_ext(path: &Path) -> bool {
         e.as_str(),
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
             | "mp4" | "mov" | "webm" | "mkv" | "m4v"
-            | "mp3" | "wav" | "flac" | "m4a" | "ogg"
+            | "mp3" | "wav" | "flac" | "m4a" | "ogg" | "aac" | "opus"
             | "svg" | "psd" | "ai" | "eps"
             | "glb" | "gltf" | "obj" | "fbx" | "stl"
             | "dwg" | "dxf"

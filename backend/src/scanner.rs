@@ -315,16 +315,78 @@ pub(crate) fn is_light_or_transparent_backdrop(img: &image::DynamicImage) -> boo
 }
 
 pub(crate) fn infer_asset_type_with_backdrop(path: &Path, is_white_backdrop: bool) -> String {
-    // 文档类一律标记为 document，避免落入 wallpaper/sheet/pilot 的角色关联与版本栈逻辑
-    if is_indexable_document_ext(path) {
-        return "document".to_string();
-    }
     let full = path.to_string_lossy();
     let lower = full.to_ascii_lowercase();
     let fname = path
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mkind = classify_media_kind(&ext);
+
+    // 音频细分：配音/声线 (voice) | 音效 (sfx) | 背景音乐 (bgm) | 通用音频 (audio)
+    if mkind == "audio" {
+        if lower.contains("voice")
+            || lower.contains("vocal")
+            || lower.contains("dialogue")
+            || lower.contains("tts")
+            || lower.contains("dub")
+            || full.contains("配音")
+            || full.contains("声线")
+            || full.contains("台词")
+            || full.contains("人声")
+        {
+            return "voice".to_string();
+        }
+        if lower.contains("sfx")
+            || lower.contains("foley")
+            || fname.starts_with("se_")
+            || fname.starts_with("sfx_")
+            || full.contains("音效")
+        {
+            return "sfx".to_string();
+        }
+        if lower.contains("bgm")
+            || lower.contains("ost")
+            || lower.contains("music")
+            || lower.contains("soundtrack")
+            || full.contains("配乐")
+            || full.contains("背景音乐")
+            || full.contains("音乐")
+        {
+            return "bgm".to_string();
+        }
+        return "audio".to_string();
+    }
+
+    // 文档细分：剧本 (script) | 通用文档 (document)
+    if is_indexable_document_ext(path) {
+        if matches!(ext.as_str(), "fountain" | "fdx")
+            || lower.contains("script")
+            || lower.contains("screenplay")
+            || full.contains("剧本")
+            || full.contains("台本")
+            || full.contains("分镜脚本")
+        {
+            return "script".to_string();
+        }
+        return "document".to_string();
+    }
+
+    // 3D 导演台控图细分
+    if fname.contains("blocking_clean")
+        || fname.contains("blocking_annotated")
+        || fname.contains("blocking_topdown")
+        || lower.contains("director-stage")
+        || full.contains("3d控图")
+        || full.contains("导演台")
+    {
+        return "blocking".to_string();
+    }
 
     static NUM_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
     let num_re = NUM_PREFIX_RE.get_or_init(|| Regex::new(r"^\d{2}-[a-z]+").unwrap());

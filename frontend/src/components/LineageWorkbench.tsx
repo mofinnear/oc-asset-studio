@@ -1019,7 +1019,7 @@ export const LineageWorkbench: React.FC<Props> = ({
           </div>
           {(() => {
             const currentTagIds = new Set((detail.asset.tags || []).map((t) => t.id));
-            const preferredOrder = ['角色设定', '画面类型', '版本'];
+            const preferredOrder = ['角色设定', '画面类型', '角度', '版本'];
             const grouped = new Map<string, TagItem[]>();
             for (const tg of tags) {
               const g = tg.group_name || '通用';

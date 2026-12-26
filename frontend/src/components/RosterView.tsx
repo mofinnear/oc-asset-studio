@@ -74,7 +74,7 @@ function readTagOrder(): Record<string, number[]> {
   return {};
 }
 
-const PREFERRED_GROUP_ORDER = ['角色设定', '画面类型', '版本', '画风', '场景', '构图', '工作流'];
+const PREFERRED_GROUP_ORDER = ['角色设定', '画面类型', '角度', '版本', '画风', '场景', '构图', '工作流'];
 const TAG_COLOR_SWATCHES = ['#67E8F9', '#FBBF24', '#F472B6', '#34D399', '#A78BFA', '#60A5FA', '#FB923C', '#F87171', '#94A3B8'];
 const EXCLUSIVE_TAG_GROUPS = new Set(['角色设定', '画面类型', '版本']);
 

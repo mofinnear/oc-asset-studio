@@ -680,6 +680,13 @@ fn seed_starter_taxonomy(conn: &Connection) -> Result<()> {
         ("V4", "#F472B6", "版本"),
         ("V5", "#FBBF24", "版本"),
         ("定稿", "#34D399", "版本"),
+        // 3D 导演台（director-stage-3d v2.3）6 角度锚点只读自动匹配标准标签组
+        ("正面", "#38BDF8", "角度"),
+        ("3/4侧", "#67E8F9", "角度"),
+        ("正侧", "#818CF8", "角度"),
+        ("俯视", "#A78BFA", "角度"),
+        ("仰视", "#F472B6", "角度"),
+        ("背面", "#94A3B8", "角度"),
     ];
     for (name, color, grp) in system_core_tags {
         conn.execute(

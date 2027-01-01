@@ -1,21 +1,103 @@
-MIT License
+AI Equilibrium License 1.0 (AEL-1.0)
+(A Source-Available, Conditional Open License)
 
 Copyright (c) 2026 mofinnear
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+PREAMBLE (Informative)
+This License accelerates the broad, decentralized diffusion of AI capabilities
+to individuals, researchers, and ordinary businesses under MIT-style freedoms,
+while preventing large centralized monopolies from extracting public work into
+closed, non-reciprocal systems.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. COVERED WORK
+"Covered Work" means the software, source code, documentation, configurations,
+prompts, datasets, benchmarks, model architectures, and weights distributed
+under this License, solely to the extent owned or licensable by the Copyright
+Holder (excluding third-party materials governed by their own licenses).
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+2. MIT-STYLE GRANT & UNIVERSAL SAFE HARBOR
+Subject to Sections 3 through 6, permission is hereby granted, free of charge,
+to any person or organization obtaining a copy of the Covered Work, to deal in
+the Covered Work without restriction—including the rights to use, copy, modify,
+merge, publish, distribute, sublicense, and/or sell copies of the Covered Work.
+
+Universal Safe Harbor: Any individual, non-profit, academic institution, or
+commercial entity (consolidated with its parent and controlled affiliates) is
+automatically exempt from Section 3—and may rely on this License as an
+unrestricted MIT-style grant—for as long as it does not meet any threshold in
+Section 3(a) at the time the relevant activity occurs. If an entity later
+crosses a threshold in Section 3(a), its prior compliant uses remain valid, and
+Section 3 applies prospectively to new restricted activities. Standard business
+practices—such as user authentication, paid subscriptions, rate limiting, or
+ordinary closed-source applications—do not trigger Section 3.
+
+3. ANTI-MONOPOLY & NO-CAPTURE RESTRICTION
+(a) Restricted Entity Definition:
+A "Restricted Entity" means any commercial entity or corporate group
+(calculated on a consolidated basis across parent companies, subsidiaries, and
+controlled affiliates, based on the most recent fiscal year's public financial
+statements or verifiable public records) that meets ANY of the following:
+  (i)   consolidated annual global revenue of USD $10 billion or more; OR
+  (ii)  100 million or more monthly active users (MAU) on proprietary AI
+        services (averaged over the preceding twelve months); OR
+  (iii) a single proprietary, closed-weight AI model training run exceeding
+        10^25 FLOPs.
+
+(b) Restricted Activities:
+Unless exempt under Section 4 or separately authorized in writing by the
+Copyright Holder, a Restricted Entity may NOT—directly or indirectly through
+contractors, data vendors, shell entities, or third-party distillation—use the
+Covered Work to train, fine-tune, distill, evaluate, scrape, or incorporate
+into any closed-weight model or closed centralized AI platform.
+
+(c) Machine-Readable TDM Reservation:
+With respect to Restricted Entities not exempt under Section 4, the Copyright
+Holder expressly reserves all text and data mining (TDM) rights under applicable
+laws (including Article 4(3) of the EU DSM Directive), together with any
+companion machine-readable metadata (such as tdmrep.json or robots.txt)
+distributed with the Covered Work.
+
+4. RECIPROCAL OPENNESS SAFE HARBOR (OPEN ESCAPE HATCH)
+A Restricted Entity receives a conditional research and training license under
+Section 2—and full exemption from Section 3(b)—with respect to a specific model
+or system, provided that prior to any commercial deployment or public release—
+and in any event within twelve (12) months of commencing sustained internal
+production use—it:
+  (a) publicly releases the resulting model weights and necessary inference
+      specifications—at the same full capability as commercially deployed or
+      used in production, without substituting a reduced or degraded variant—
+      under AEL-1.0 or an OSI-approved open-source license permitting free
+      local/self-hosted execution and commercial use; AND
+  (b) provides portable, non-discriminatory access without single-point lock-in
+      or restrictions targeting open-source AI research.
+If research or training is abandoned without deployment or release, the entity
+satisfies this Section by ceasing all use and permanently deleting all
+non-public artifacts derived from the Covered Work.
+
+5. DOWNSTREAM GOOD-FAITH PROTECTION & SUBLICENSING
+(a) No Sublicensing to Restricted Entities: No licensee may knowingly
+    sublicense or act as a pass-through conduit to transfer Covered Work or
+    derivative training artifacts to a non-exempt Restricted Entity.
+(b) Good-Faith Downstream Protection: Ordinary downstream recipients (excluding
+    any party directly violating Section 3 or 5(a)) have no duty to audit
+    upstream or downstream compliance and incur no liability for another party's
+    violation of Section 3 unless acting with actual knowledge of that violation.
+
+6. CONDITIONS, TERMINATION & CURE PERIOD
+(a) Conditions: The copyright notice and Sections 1 through 7 of this License
+    shall be included in all copies or substantial portions of the Covered Work.
+(b) Automatic Termination & Reinstatement: Any violation of Section 3 or
+    Section 5(a) automatically terminates the violating party's rights under
+    this License upon the occurrence of the violation (without affecting prior
+    compliant uses by third parties). Terminated rights are automatically
+    reinstated if the violating party fully cures the violation within sixty
+    (60) days of receiving written notice from the Copyright Holder.
+
+7. NO WARRANTY
+THE COVERED WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+COVERED WORK.
